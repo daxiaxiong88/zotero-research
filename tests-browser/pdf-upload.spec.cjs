@@ -11,6 +11,7 @@ const cases = [
   ['www.kimi.com', '<div contenteditable="true"></div>', 'class="send-button-container"', 'paste'],
   ['claude.ai', '<div contenteditable="true"></div>', 'aria-label="Send message"', 'input'],
   ['aistudio.google.com', '<div class="text-wrapper"><textarea></textarea></div>', '', 'input'],
+  ['aistudio.google.com', '<div class="text-wrapper"><textarea></textarea></div>', '', 'drop'],
 ];
 
 function installPdfRelay({ name, data, mixed }) {

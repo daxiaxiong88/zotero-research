@@ -2529,7 +2529,7 @@ function pdfFixture(t) {
   const wait = connector.waitForValue.bind(connector);
   connector.waitForValue = (check, timeout) => wait(check, timeout === 15000 ? 45 : timeout);
   const execute = (file = paper) => connector.executeTask({ id: 'pdf-test', messages: [{ type: 'text', text: '阅读附件' }, file] });
-  const card = (name = paper.name) => {
+  const card = (name = fileInput.files?.[0]?.name || paper.name) => {
     const node = document.createElement('div');
     node.className = 'file-card';
     node.textContent = name;
@@ -2631,7 +2631,8 @@ test('a second PDF in the task uses the same channel when a picker becomes avail
   });
   const files = ['z12ab34.pdf', 'z56cd78.pdf'].map(name => ({ ...paper, name }));
   await h.connector.executeTask({ id: 'two-pdfs', messages: files });
-  assert.deepEqual(dropped, files.map(file => file.name));
+  assert.equal(new Set(dropped).size, 2);
+  assert.ok(dropped.every(name => /^z[0-9a-f]{6}\.pdf$/.test(name)));
   assert.equal(h.log.deliveries, 2);
   assert.equal(h.log.sends, 1);
   assert.deepEqual(h.log.errors, []);
