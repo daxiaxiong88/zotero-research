@@ -2462,6 +2462,14 @@
         && !node.matches(history) && !node.querySelector(history)
         && ![...node.querySelectorAll(this.config.input.text.selector)].some(other =>
           other !== editor && !other.contains(editor) && !editor.contains(other));
+      if (this.config.name === 'Gemini') {
+        // Gemini can render the attachment tray above the inner editor and send button.
+        let composer = null;
+        for (let node = editor.parentElement; bounded(node); node = node.parentElement) {
+          if (node.matches('input-area-v2, input-area, .input-area-container, .input-area, form')) { composer = node; }
+        }
+        if (composer) { return composer; }
+      }
       if (bounded(scope) && scope !== editor && scope.contains(editor) && scope.querySelector(this.config.input.send)) {
         return scope;
       }
@@ -2518,6 +2526,79 @@
       if (unexpected.size) { fail(); }
     }
 
+    // Gemini's document tile can consist solely of a PDF badge, a remove
+    // control and a shortened basename. The tooltip may live outside the form.
+    geminiPdfTiles(scope, editor) {
+      const skip = this.conversationTurnSelector() + ', [role="tooltip"], [role="menu"], [role="listbox"], [role="alert"]';
+      const badges = [];
+      const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
+      while (walker.nextNode()) {
+        const part = walker.currentNode;
+        if (!/^pdf$/i.test(part.nodeValue.trim()) || editor.contains(part) || part.parentElement.closest(skip)) { continue; }
+        const formatButton = part.parentElement.closest('button, [role="button"]');
+        if (!formatButton || !/^pdf$/i.test(formatButton.textContent.trim())) { badges.push(part); }
+      }
+      const tiles = [];
+      for (const badge of badges) {
+        for (let tile = badge.parentElement; tile && tile !== scope && !tile.contains(editor); tile = tile.parentElement) {
+          if (badges.some(other => other !== badge && tile.contains(other))) { break; }
+          if (!tile.matches('uploader-file-preview, file-preview, button, [role="button"]')
+            && !tile.querySelector('button, [role="button"], [aria-label*="remove" i], [aria-label*="移除"], [aria-label*="删除"]')) { continue; }
+          const text = [];
+          const reader = document.createTreeWalker(tile, NodeFilter.SHOW_TEXT);
+          while (reader.nextNode()) {
+            const part = reader.currentNode;
+            const value = part.nodeValue.trim();
+            if (value && part !== badge && !/^(?:x|×|✕|✖|close|cancel|remove|delete|clear|关闭|移除|删除)$/i.test(value)
+              && !part.parentElement.closest('svg, mat-icon, [role="tooltip"]')) { text.push(value); }
+          }
+          // A header can contain the type and close button while the filename
+          // is its sibling. Keep walking until the tile includes the label.
+          if (!text.length) { continue; }
+          const attributes = ['data-filename', 'data-file-name', 'title', 'mattooltip', 'data-tooltip', 'aria-description', 'aria-label'];
+          const selector = attributes.concat(['aria-describedby', 'aria-labelledby']).map(attr => '[' + attr + ']').join(',');
+          const labels = [];
+          for (const el of [tile, ...tile.querySelectorAll(selector)]) {
+            for (const attr of attributes) {
+              const label = el.getAttribute(attr);
+              if (label) { labels.push(label); }
+            }
+            for (const attr of ['aria-describedby', 'aria-labelledby']) {
+              for (const id of (el.getAttribute(attr) || '').split(/\s+/).filter(Boolean)) {
+                const label = document.getElementById(id)?.textContent;
+                if (label) { labels.push(label); }
+              }
+            }
+          }
+          tiles.push({ tile, text, labels });
+          break;
+        }
+      }
+      return tiles;
+    }
+
+    geminiTileMatches({ text, labels }, name) {
+      const normalize = value => value.normalize().replace(/\s+/g, ' ').trim();
+      const stripAction = value => value.replace(/^(?:(?:remove|delete|uploaded?)\s+(?:(?:attachment|file)\s*[:：]?\s*)?|(?:移除|删除)(?:附件|文件)?\s*[:：]?\s*)/i, '');
+      const expected = normalize(name);
+      const fullNames = labels.map(normalize).filter(value => /\.pdf$/i.test(value) && !/…|\.{3}/.test(value));
+      if (fullNames.length) { return fullNames.every(value => value === expected || stripAction(value) === expected); }
+      const values = [...labels, ...text, text.join('')].map(normalize);
+      if (values.includes(expected)) { return true; }
+      const fullText = text.map(normalize).filter(value => /\.pdf$/i.test(value) && !/…|\.{3}/.test(value));
+      if (fullText.length) { return false; }
+      const compact = value => value.replace(/\s+/g, '');
+      const stem = compact(expected.replace(/\.pdf$/i, ''));
+      return values.some(value => {
+        const display = compact(value.replace(/\.pdf$/i, ''));
+        if (display === stem) { return true; }
+        const ends = display.split(/…|\.{3}/);
+        return ends.length === 2 && ends[0].length >= 2 && ends[1].length >= 2
+          && ends[0].length + ends[1].length >= 8 && ends[0].length + ends[1].length < stem.length
+          && stem.startsWith(ends[0]) && stem.endsWith(ends[1]);
+      });
+    }
+
     /** Count physical cards, independently of how many labels each card exposes. */
     pdfCards(scope, editor, name, existingNodes) {
       const selector = [
@@ -2543,8 +2624,14 @@
         }
         return label.startsWith(name) && /^\s+(?:uploading|processing|upload failed|上传中|处理中|上传失败|PDF|\d+(?:\.\d+)?\s*[KMGT]?B)$/i.test(label.slice(name.length));
       };
+      const tiles = this.config.name === 'Gemini' ? this.geminiPdfTiles(scope, editor) : [];
       const cards = [];
+      for (const entry of tiles) {
+        existingNodes?.add(entry.tile);
+        if (name === undefined || this.geminiTileMatches(entry, name)) { cards.push(entry.tile); }
+      }
       for (const node of scope.querySelectorAll(selector)) {
+        if (tiles.some(({ tile }) => tile.contains(node) || node.contains(tile))) { continue; }
         if (cards.some(card => card.contains(node)) || editor.contains(node) || node.contains(editor)
           || node.matches('input, img, [data-testid*="list" i], [data-testid*="container" i]')
           || node.closest(this.conversationTurnSelector() + ', [role="tooltip"], [role="alert"], [role="listbox"], [role="menu"]')) { continue; }
@@ -2586,6 +2673,7 @@
       const alertText = node => [node.textContent, node.getAttribute('aria-label'), node.title].join(' ').split(file.name).join('');
       const priorAlerts = new Map(alerts().filter(node => this.controlIsVisible(node)).map(node => [node, alertText(node)]));
       const failure = /upload failed|failed to upload|upload error|file too large|unsupported (?:file|format)|上传失败|上传出错|文件太大|不支持.{0,6}(?:文件|格式)/i;
+      let sawGeminiTile = false;
       const inspect = () => {
         if (this.currentTaskId !== taskId || !this.isRunning) { return { error: 'PDF 任务已取消。' }; }
         const input = this.taskEditor();
@@ -2594,7 +2682,11 @@
           && this.controlIsVisible(node))) { return { error: '网页报告 PDF 上传失败，请查看网页错误提示后重试。' }; }
         const current = this.pdfCards(scope, input, name).filter(node => this.controlIsVisible(node));
         const fresh = current.filter(node => !existingNodes.has(node));
-        if (current.length <= beforeCount || !fresh.length) { return null; }
+        if (current.length <= beforeCount || !fresh.length) {
+          if (this.config.name === 'Gemini' && this.pdfCards(scope, input).some(node =>
+            !existingNodes.has(node) && this.controlIsVisible(node))) { sawGeminiTile = true; }
+          return null;
+        }
         let pending = false;
         for (const node of fresh) {
           const status = [node, ...node.querySelectorAll('[aria-label],[title],[data-state],[data-status]')].map(el =>
@@ -2614,6 +2706,9 @@
       const confirmed = async () => {
         const match = await this.waitForValue(inspect, 15000);
         if (match?.error) { throw new Error(match.error); }
+        if (!match && sawGeminiTile) {
+          throw new Error('Gemini 草稿已出现 PDF，但文件名尚未核对成功。请检查网页中的附件并手动发送本轮问题。');
+        }
         if (!match) { return false; }
         await this.notifySidebar('已确认本轮 PDF 文件卡。');
         let readySince = null;

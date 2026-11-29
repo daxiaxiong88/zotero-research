@@ -2747,3 +2747,64 @@ test('a truncated PDF card with a type badge is a draft until the user removes i
   assert.equal(h.log.errors.length, 1);
   assert.equal(h.log.sends, 1);
 });
+
+
+function geminiPaperTile(t) {
+  const api = setup('https://gemini.google.com/app',
+    '<input-area-v2><section class="tray"></section><div class="input-area">'
+    + '<rich-textarea><div class="textarea" contenteditable="true"></div></rich-textarea>'
+    + '<button class="send-button">Send</button></div></input-area-v2><aside role="tooltip" id="hint"></aside>');
+  const { document } = api.window;
+  t.after(() => api.window.close());
+  const editor = document.querySelector('.textarea');
+  const scope = api.connector.pdfScope(editor);
+  const name = 'An all-in-one network for earthquake monitoring.pdf';
+  function addCard() {
+    const tile = document.createElement('div');
+    tile.innerHTML = '<header><span>PDF</span><button aria-label="移除">&times;</button></header>'
+      + '<p><span>An all-</span><span>in-...</span><span>monitorin</span><span>g</span></p>';
+    document.querySelector('.tray').append(tile);
+    return tile;
+  }
+  return { ...api, document, scope, editor, name, addCard };
+}
+
+test('Gemini ties the filename to the draft PDF tile, including a linked tooltip outside the composer', t => {
+  const h = geminiPaperTile(t);
+  const tile = h.addCard();
+  const cards = () => [...h.connector.pdfCards(h.scope, h.editor, h.name)];
+  assert.equal(h.scope.localName, 'input-area-v2');
+  assert.deepEqual(cards(), [tile]);
+  tile.querySelector('p').textContent = 'An all-in-…monitoring';
+  assert.deepEqual(cards(), [tile]);
+  const hint = h.document.getElementById('hint');
+  hint.textContent = 'An all-in-different earthquake monitoring.pdf';
+  tile.setAttribute('aria-describedby', 'hint');
+  assert.deepEqual(cards(), [], 'an explicit conflicting file must win over matching endpoints');
+  tile.querySelector('p').textContent = '不显示文件名';
+  hint.textContent = h.name;
+  assert.deepEqual(cards(), [tile]);
+  tile.removeAttribute('aria-describedby');
+  assert.deepEqual(cards(), [], 'a floating tooltip is insufficient without a reference from the tile');
+  tile.querySelector('p').textContent = 'An all-in-…forecasting';
+  assert.deepEqual(cards(), []);
+});
+
+test('an unmatched PDF in the Gemini draft ends the first transport without a second drop', async t => {
+  const h = geminiPaperTile(t);
+  const events = [];
+  h.editor.addEventListener('paste', () => {
+    events.push('paste');
+    const tile = h.addCard();
+    tile.querySelector('p').textContent = 'Another paper…monitoring';
+  });
+  h.editor.addEventListener('dragenter', () => events.push('dragenter'));
+  h.connector.currentTaskId = 'pdf';
+  h.connector.isRunning = true;
+  h.connector.notifySidebar = async () => {};
+  const wait = h.connector.waitForValue.bind(h.connector);
+  h.connector.waitForValue = check => wait(check, 60);
+  const file = new h.window.File(['%PDF'], h.name, { type: 'application/pdf' });
+  await assert.rejects(h.connector.deliverPdf(file, 'pdf', []), /草稿已出现 PDF/);
+  assert.deepEqual(events, ['paste']);
+});
