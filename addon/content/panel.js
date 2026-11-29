@@ -925,6 +925,10 @@
           || (event.error ? '未收到完整的网页回答。' : '网页 AI 返回了空回答。');
         message.pending = false;
         message.error = text(event.error, '');
+        if (message.webPdfRequested && !message.error && event.text) {
+          var question = state.messages[state.messages.indexOf(message) - 1];
+          if (question?.role === 'user') question.contextNotice = '已随本轮发送 PDF';
+        }
         if (state.pendingTaskId === event.id) state.pendingTaskId = null;
         setStatus(message.error ? '网页联动失败；请查看上方提示。' : '回答已接收。');
         persistSession();
@@ -1100,6 +1104,7 @@
             },
           });
           if (webPdf) {
+            assistant.webPdfRequested = true;
             refs.attachPdf.checked = false;
             assistant.notice = 'PDF 已读取，等待网页确认上传…';
           }

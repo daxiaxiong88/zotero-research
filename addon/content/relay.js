@@ -6,6 +6,8 @@
   const TOKEN_PATTERN = /[a-z0-9]+|[㐀-䶿一-鿿]/gi;
   const MAX_TEXT_LENGTH = 200000;
   const MAX_QUEUE = 8;
+  const MAX_PDF_BYTES = 32 * 1024 * 1024;
+  const PDF_SCRIPT_UPDATE = '当前网页脚本不支持上传 PDF。请更新篡改猴中的网页连接脚本并刷新网页，再发送本题。';
   // A claimed task whose page stops sending updates (crash, refresh, silent
   // failure) must not wedge the sidebar's pending state forever.
   const STALE_CLAIM_MS = 90000;
@@ -189,6 +191,7 @@
       // A fresh connect supersedes an old page; the old page sees SESSION_EXPIRED.
       session = {
         secret,
+        supportsPDF: Array.isArray(payload.capabilities) && payload.capabilities.includes('pdf-upload'),
         ai: String(payload.ai || 'web-ai').slice(0, 100),
         url: String(payload.url || '').slice(0, 500),
         connectedAt: now(),
@@ -212,7 +215,7 @@
         const id = queue.shift();
         const task = tasks.get(id);
         if (task && !task.complete) {
-          const mismatch = providerMismatch(task.meta);
+          const mismatch = deliveryError(task.meta, task.messages);
           if (mismatch) failTask(id, mismatch);
           else return task;
         }
@@ -220,7 +223,10 @@
       return null;
     }
 
-    function providerMismatch(meta) {
+    function deliveryError(meta, messages) {
+      if (session && !session.supportsPDF && messages.some(message => message?.type === 'file')) {
+        return PDF_SCRIPT_UPDATE;
+      }
       const provider = String(meta?.provider || '').toLowerCase();
       if (!session || !provider) return '';
       const active = session.ai.toLowerCase().replace(/[^a-z]/g, '');
@@ -238,6 +244,14 @@
       }
     }
 
+    function claim(task) {
+      task.claimedAt = now();
+      task.claimedSession = session.secret;
+      const messages = task.messages;
+      task.messages = [];
+      return { task: { id: task.id, messages } };
+    }
+
     function poll(payload, waitMs) {
       const error = sessionError(String((payload && payload.sessionSecret) || ''));
       if (error) return Promise.resolve(error);
@@ -247,10 +261,9 @@
       reclaimStaleClaims();
       const task = nextQueuedTask();
       if (task) {
-        task.claimedAt = now();
-        task.claimedSession = session.secret;
+        const result = claim(task);
         armWatchdog();
-        return Promise.resolve({ task: { id: task.id, messages: task.messages } });
+        return Promise.resolve(result);
       }
       if (waitMs === 0) return Promise.resolve({});
       return new Promise((resolve) => {
@@ -350,7 +363,7 @@
 
     function enqueueTask({ messages, meta }) {
       if (!Array.isArray(messages) || !messages.length) throw new Error('任务内容不能为空。');
-      const mismatch = providerMismatch(meta);
+      const mismatch = deliveryError(meta, messages);
       if (mismatch) throw new Error(mismatch);
       reclaimStaleClaims();
       if (Array.from(tasks.values()).filter(task => !task.complete).length >= MAX_QUEUE) {
@@ -364,6 +377,21 @@
       const task = {
         id, sequence, claimedSession: null, completionReason: '',
         messages: messages.map((message) => {
+          if (message?.type === 'file') {
+            const { mediaType, data, name } = message;
+            if (mediaType !== 'application/pdf' || typeof name !== 'string' || !name.trim()
+              || name.length > 255 || /[\\/\x00-\x1f]/.test(name)) {
+              throw new Error('论文附件缺少有效的 PDF 文件名或类型。');
+            }
+            if (typeof data !== 'string' || !data.length || data.length % 4 !== 0) {
+              throw new Error('PDF 数据不完整，请重新读取附件。');
+            }
+            const padding = data.endsWith('==') ? 2 : Number(data.endsWith('='));
+            if (data.length / 4 * 3 - padding > MAX_PDF_BYTES) {
+              throw new Error('PDF 为空或超过 32 MiB 的网页传输上限。');
+            }
+            return { type: 'file', mediaType, name, data };
+          }
           if (message && message.type === 'image') {
             const data = String(message.data || '');
             if (!data || data.length > 6_000_000) {
@@ -390,11 +418,9 @@
         // A page is already waiting inside poll(); hand the task over now.
         const waiting = nextQueuedTask();
         if (waiting) {
-          waiting.claimedAt = now();
-          waiting.claimedSession = session.secret;
           const waiter = pollWaiters.shift();
           cancel(waiter.timer);
-          waiter.resolve({ task: { id: waiting.id, messages: waiting.messages } });
+          waiter.resolve(claim(waiting));
         }
       }
       armWatchdog();
@@ -458,7 +484,7 @@
     };
   }
 
-  const api = { createRelayStore, rankEvidence, overviewMaterial, tokenize, splitText };
+  const api = { MAX_PDF_BYTES, createRelayStore, rankEvidence, overviewMaterial, tokenize, splitText };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.ZoteroResearchRelay = api;
 })(globalThis);

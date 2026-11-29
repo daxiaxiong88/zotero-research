@@ -497,3 +497,37 @@ test('selected provider must match the connected page, including late connection
   const studio = store.enqueueTask({ messages: [{ text: 'Q' }], meta: { provider: 'aistudio' } });
   assert.equal((await store.poll({ sessionSecret: SECRET }, 0)).task.id, studio);
 });
+
+test('PDFs require a capable web client even when queued before connecting', async () => {
+  const { store } = makeStore();
+  const messages = [{ type: 'file', mediaType: 'application/pdf', name: '论文.pdf', data: 'JVBERg==' }];
+  const id = store.enqueueTask({ messages, meta: { provider: 'gemini' } });
+  const events = [];
+  store.subscribe(event => events.push(event));
+  connect(store);
+  assert.deepEqual(await store.poll({ sessionSecret: SECRET }, 0), {});
+  assert.match(events.find(event => event.id === id).error, /更新.*脚本/);
+  assert.deepEqual(store._tasks.get(id).messages, []);
+  assert.throws(() => store.enqueueTask({ messages }), /更新.*脚本/);
+  const textID = store.enqueueTask({ messages: [{ text: '普通追问' }] });
+  assert.equal((await store.poll({ sessionSecret: SECRET }, 0)).task.id, textID);
+});
+
+test('queued or immediately claimed paper retains exact name and bytes only in its delivery payload', async () => {
+  const { store } = makeStore();
+  store.connect({ sessionSecret: SECRET, ai: 'Gemini', capabilities: ['pdf-upload'] });
+  const file = { type: 'file', mediaType: 'application/pdf', name: '论文 (1).pdf', data: 'JVBERg==' };
+  for (const waiting of [true, false]) {
+    const pendingPoll = waiting && store.poll({ sessionSecret: SECRET });
+    const id = store.enqueueTask({ messages: [{ type: 'text', text: '看附件' }, file] });
+    const result = await (pendingPoll || store.poll({ sessionSecret: SECRET }, 0));
+    assert.deepEqual(result.task.messages[1], file);
+    assert.deepEqual(store._tasks.get(id).messages, []);
+    store.update({ sessionSecret: SECRET, id, isDone: true });
+  }
+  for (const override of [{ mediaType: 'text/html' }, { name: 'C:/local/paper.pdf' }, { data: '' }]) {
+    assert.throws(() => store.enqueueTask({ messages: [{ ...file, ...override }] }), /PDF/);
+  }
+  const oversized = 'A'.repeat(4 * Math.ceil((relay.MAX_PDF_BYTES + 1) / 3));
+  assert.throws(() => store.enqueueTask({ messages: [{ ...file, data: oversized }] }), /32 MiB/);
+});

@@ -250,7 +250,7 @@ async function runSyntheticNativeChecks(paper, pdf) {
     let abandonedReply;
     const abandoned = relayRequest({ action: 'poll', sessionSecret })
       .then(result => { abandonedReply = result; });
-    await relayRequest({ action: 'connect', sessionSecret, ai: 'synthetic-no-network' });
+    await relayRequest({ action: 'connect', sessionSecret, ai: 'synthetic-no-network', capabilities: ['pdf-upload'] });
     await waitFor(() => abandonedReply, 'same-page reconnect retires old poll', 1000);
     check(!abandonedReply.task, 'abandoned poll must not claim a task');
     await abandoned;
@@ -261,12 +261,21 @@ async function runSyntheticNativeChecks(paper, pdf) {
     await waitFor(() => retriedReply, 'poll retry retires prior waiter', 1000);
     check(!retriedReply.task, 'superseded poll must not claim a task');
     await retried;
+    const localPDF = await registrations.adapter.getWebPDFAttachment(pdf.key);
+    const originalPath = await pdf.getFilePathAsync();
+    const originalBytes = await IOUtils.read(originalPath);
     const taskID = registrations.adapter.relay.enqueueTask({
-      messages: [{ text: 'synthetic relay request; no web page is opened' }],
+      messages: [{ text: 'synthetic relay request; no web page is opened' }, localPDF],
       meta: { source: 'native-smoke' },
     });
     const polled = await currentPoll;
     check(polled.task?.id === taskID, 'relay poll delivered queued task');
+    const documentFile = polled.task.messages[1];
+    check(documentFile.name === PathUtils.filename(originalPath) && documentFile.type === 'file'
+      && documentFile.mediaType === 'application/pdf', 'web attachment has the original PDF basename and type');
+    const decoded = Zotero.getMainWindow().atob(documentFile.data);
+    check(decoded.length === originalBytes.length && originalBytes.every((byte, i) => byte === decoded.charCodeAt(i)),
+      'original PDF bytes survive local relay transport');
     check(connected.capabilities.includes('dom-wake'), 'packaged endpoint advertises DOM wake');
     const wake = await relayRequest({ action: 'domWake', sessionSecret, id: taskID });
     check(wake.ok === true && wake.complete === false, 'packaged endpoint wakes a hidden reader without ending its task');

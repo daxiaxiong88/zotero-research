@@ -597,6 +597,8 @@ test('网页 PDF 只在发送时读取，与选文和截图同轮发送，上传
   assert.match(byId('webai-chat-status').textContent, /网页已确认 PDF 上传就绪/);
   harness.relay.emit({ type: 'answer', id: 'task-1', text: '选段解释' });
   assert.equal(saved.length, 1);
+  assert.match(byId('webai-chat-message-0').textContent, /已随本轮发送 PDF/);
+  assert.equal(saved[0].messages[0].contextNotice, '已随本轮发送 PDF');
   assert.doesNotMatch(JSON.stringify(saved), /JVBERi1URVNU|c2hvdA==|测试论文\.pdf/);
   assert.match(saved[0].messages[0].sourceContext, /当轮请求附上全文 PDF/);
 

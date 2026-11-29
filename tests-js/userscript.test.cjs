@@ -2539,6 +2539,19 @@ function pdfFixture(t) {
   return { connector, document, fileInput, cards, editor, card, execute, log };
 }
 
+test('a newly opened web page may claim the PDF before the composer mounts', async t => {
+  const h = pdfFixture(t);
+  const form = h.editor.closest('form');
+  form.remove();
+  h.fileInput.addEventListener('change', () => h.card());
+  const sending = h.execute();
+  h.document.defaultView.setTimeout(() => h.document.body.append(form), 30);
+  await sending;
+  assert.equal(h.log.deliveries, 1);
+  assert.equal(h.log.sends, 1);
+  assert.deepEqual(h.log.errors, []);
+});
+
 test('PDF rejects a redrawn same-name history card, screenshot and unrelated composer changes', async t => {
   const h = pdfFixture(t);
   const old = h.card();

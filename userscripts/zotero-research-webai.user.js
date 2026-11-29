@@ -2107,7 +2107,18 @@
           if (!editor) { throw new Error('未找到可上传 PDF 的网页输入框。'); }
           if (this.readText(editor).trim()) { throw new Error('网页输入框已有草稿，请先处理草稿后重试。'); }
         };
-        protectDraft(this.taskEditor());
+        let editor = this.taskEditor();
+        if (pdfs.length && !this.pdfScope(editor)) {
+          // A newly opened page can claim the queued task before its editor mounts.
+          await this.notifySidebar('正在等待网页加载附件输入区…');
+          await this.waitForValue(() => {
+            if (this.currentTaskId !== task.id || !this.isRunning) { return true; }
+            return this.pdfScope(this.taskEditor());
+          }, SEND_BUTTON_WAIT_MS);
+          if (this.currentTaskId !== task.id || !this.isRunning) { return; }
+          editor = this.taskEditor();
+        }
+        protectDraft(editor);
         if (!prompt && !images.length && !pdfs.length) {
           this.isSendingUpdate = false;
           this.onNewData('', true);

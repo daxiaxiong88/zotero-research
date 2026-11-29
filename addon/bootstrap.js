@@ -104,7 +104,7 @@ function zraCreateAddon(data) {
     return {
       item, key: item.key, id: item.id, libraryID: item.libraryID,
       parentKey: parent?.key || null, editable: library.editable === true,
-      isPDF: true,
+      isPDF: true, size: stat.size,
       stamp: zraHash(JSON.stringify([path, stat.size, stat.lastModified])),
     };
   }
@@ -488,11 +488,8 @@ function zraCreateAddon(data) {
     Zotero.Prefs.set('researchAssistant.uiFontSize', size);
   }
 
-  /** Base64 of the attachment file for direct-API document blocks. */
-  async function getAttachmentBase64(attachmentKey) {
-    const info = await attachment(attachmentKey);
-    const path = await info.item.getFilePathAsync();
-    const bytes = await IOUtils.read(path);
+  function encodeAttachment(bytes) {
+    if (typeof bytes.toBase64 === 'function') return bytes.toBase64();
     let binary = '';
     const CHUNK = 0x8000;
     for (let offset = 0; offset < bytes.length; offset += CHUNK) {
@@ -500,7 +497,24 @@ function zraCreateAddon(data) {
         null, bytes.subarray(offset, offset + CHUNK),
       );
     }
-    return btoa(binary);
+    return typeof btoa === 'function' ? btoa(binary) : Zotero.getMainWindow().btoa(binary);
+  }
+
+  async function getAttachmentBase64(attachmentKey) {
+    const info = await attachment(attachmentKey);
+    return encodeAttachment(await IOUtils.read(await info.item.getFilePathAsync()));
+  }
+
+  async function getWebPDFAttachment(attachmentKey) {
+    const info = await attachment(attachmentKey);
+    const limit = ZoteroResearchRelay.MAX_PDF_BYTES;
+    if (info.size > limit) throw new Error('当前 PDF 超过 32 MiB 的网页传输上限。');
+    const path = await info.item.getFilePathAsync();
+    const bytes = await IOUtils.read(path, { maxBytes: limit + 1 });
+    if (!bytes.length || bytes.length > limit || bytes.length !== info.size) {
+      throw new Error('PDF 为空或在读取期间发生了变化，请检查附件后重试。');
+    }
+    return { type: 'file', mediaType: 'application/pdf', name: PathUtils.filename(path), data: encodeAttachment(bytes) };
   }
 
   function getAttachmentMediaType(attachmentKey) {
@@ -1724,6 +1738,7 @@ function zraCreateAddon(data) {
           getAPIConfig,
           callModelAPI,
           getAttachmentBase64,
+          getWebPDFAttachment,
           getAttachmentMediaType,
           getFontSize,
           setFontSize,
