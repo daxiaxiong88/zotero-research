@@ -17,8 +17,7 @@
     ['partial-summary', '部分总结', '请总结我在 PDF 中选中的这段文字，并说明它与论文主题的关系。'],
     ['full-summary', '全文总结', '请给出这篇论文的结构化全文概览：问题、方法、结果、结论和局限。'],
     ['fill-note', '填充笔记', '请把当前论文要点整理成可直接粘贴到 Zotero 笔记中的 Markdown。'],
-    // Web relay only: the browser file picker needs a human hand anyway.
-    ['upload-material', '上传材料', '请保持当前对话上下文；我将上传论文相关材料（附件/截图/笔记），上传完成后结合材料回答我的后续问题。'],
+    ['upload-material', '上传材料', '勾选本次附上当前 PDF，输入问题后发送。'],
     ['distill', '知识沉淀', ''],
     ['deep-parse', '深度解析', ''],
   ];
@@ -36,7 +35,6 @@
     'partial-summary': '优先解释选中的原文：它说了什么、关键术语是什么、论证如何成立。再根据已有上下文说明它在论文中的作用。不能用其他检索片段替代选段；跨段缺失处明确指出。',
     'full-summary': '按研究动机与缺口、方法设计与关键假设、主要结果、证据强度、局限与适用范围组织，最后给出一句最值得记住的结论。结果尽量说明对照、样本、条件和量级；区分作者自述局限与分析判断。若只收到摘录，则给出基于摘录的概览，不声称已逐页阅读全文。',
     'fill-note': '输出可直接保存的 Markdown 阅读笔记：核心问题、方法与假设、关键发现及来源、局限、可迁移的方法、待核实问题。合并重复信息，不机械填满无依据栏目；用户没有提供研究方向时，不替用户编造与其课题的关系。',
-    'upload-material': '现在只需简短确认等待上传；收到文件后再分析。不要把上传意图说成已经收到附件，也不要提前生成论文结论。',
     distill: '只整理本次提供的阅读对话，直接输出 Markdown，不加代码围栏或额外说明。结构包含“核心知识点”“方法论”“理解上的纠正”“我的困惑与解答”“尚未解决的问题”“可迁移的方法”。同类问题按主题合并，覆盖可见的用户问题；保留理解如何改变、后续修正与分歧。不能因为 AI 回答过就标为已解决；只有明确确认或可核对依据才标已解决，否则标待核实。区分论文原文与对话中的推断，保留能核对的页码；不要把旧的沉淀文档反复当成新对话。',
   };
   var MATERIAL_CHAR_LIMIT = 60000;
@@ -48,9 +46,9 @@
     return source.length <= limit ? source : source.slice(0, limit) + '\n[此处截断，后续内容未提供]';
   }
 
-  function materialPrompt(material, selected, hasPdf) {
+  function materialPrompt(material, selected, hasPdf, webPdf) {
     var scope = material.kind || 'retrieved';
-    if (scope === 'none' || scope === 'conversation' || scope === 'upload') {
+    if (scope === 'none' || scope === 'conversation') {
       return { content: '', sources: '', spans: [] };
     }
     var labels = {
@@ -60,7 +58,6 @@
       'full-pdf': '全文 PDF 附件', conversation: '本次阅读对话',
       image: '用户粘贴的截图（本轮随消息提供，可能是页面或图表）',
       selection: '已选原文',
-      upload: '等待用户上传材料',
     };
     var lines = scope === 'selection' ? []
       : scope === 'image' ? ['本轮附带截图。'] : ['材料范围：' + (labels[scope] || labels.retrieved)];
@@ -94,7 +91,7 @@
     if (!sources.length && !hasPdf && scope !== 'image') {
       lines.push('本轮没有可用原文；可结合已有对话解释背景，但不要据此判断论文没有相关内容。');
     }
-    var pastAttachment = hasPdf
+    var pastAttachment = webPdf ? '当轮请求附上全文 PDF，文件内容未保存在会话中。' : hasPdf
       ? '当轮附带了全文 PDF；这条历史记录不包含文件内容，不代表本轮重新附带。'
       : '';
     return {
@@ -232,7 +229,6 @@
       deepParsing: false,
       deepTimer: null,
       restoring: false,
-      attachPdf: false,
       fontSize: 'm',
       messages: [],
       health: null,
@@ -538,13 +534,13 @@
         });
       } else refs.timelineHost.hidden = true;
 
-      var attachRow = createElement(document, 'div', { className: 'zrp-attach-row' });
+      var attachRow = createElement(document, 'label', { className: 'zrp-attach-row' });
       refs.attachPdf = createElement(document, 'input', {
         type: 'checkbox', 'data-testid': 'attach-pdf',
       });
       attachRow.appendChild(refs.attachPdf);
-      attachRow.appendChild(createElement(document, 'label', { className: 'zrp-hint' }, '附带全文 PDF（需 Anthropic 协议）'));
-      refs.attachRow = attachRow;
+      refs.attachLabel = createElement(document, 'span', { className: 'zrp-hint' });
+      attachRow.appendChild(refs.attachLabel);
 
       // Pasted-screenshot chip: shows what will ride along with the next send.
       var imageChip = createElement(document, 'div', { className: 'zrp-image-chip' });
@@ -629,8 +625,8 @@
       refs.webaiClear.disabled = !state.messages.length;
       refs.webaiOpen.disabled = isApiMode();
       refs.webaiProvider.disabled = busy;
-      refs.attachRow.hidden = !isApiMode();
-      refs.attachPdf.disabled = busy;
+      setText(refs.attachLabel, isApiMode() ? '附带全文 PDF（需 Anthropic 协议）' : '本次附上当前 PDF');
+      refs.attachPdf.disabled = !hasContext || busy;
       refs.chatInput.disabled = !hasContext || busy;
     }
 
@@ -653,14 +649,15 @@
       var relayState = null;
       try { relayState = typeof relayAdapter.state === 'function' ? relayAdapter.state() : null; }
       catch (_) { relayState = null; }
+      var showConnection = !state.queueing && !state.pendingTaskId;
       if (relayState && relayState.connected) {
         var ai = text(relayState.ai, '网页 AI');
-        setStatus('已连接 ' + ai + '；在侧栏发送问题会自动填入网页。');
+        if (showConnection) setStatus('已连接 ' + ai + '；在侧栏发送问题会自动填入网页。');
         refs.healthStatus.classList.remove('zrp-health-bad');
         refs.healthStatus.classList.add('zrp-health-ok');
         setText(refs.healthStatus, ai + ' 已连接');
       } else {
-        setStatus('未连接网页：打开网页 AI 页面并安装/启用配套油猴脚本。');
+        if (showConnection) setStatus('未连接网页：打开网页 AI 页面并安装/启用配套油猴脚本。');
         refs.healthStatus.classList.remove('zrp-health-ok');
         refs.healthStatus.classList.add('zrp-health-bad');
         setText(refs.healthStatus, '等待网页连接');
@@ -672,7 +669,7 @@
         message.role,
         message.pending ? 1 : 0,
         message.error ? 1 : 0,
-        message.notice ? 1 : 0,
+        message.notice || '',
         message.contextNotice ? 1 : 0,
         message.distill ? 1 : 0,
         Array.isArray(message.evidence) ? message.evidence.length : 0,
@@ -909,7 +906,7 @@
       if (event.type === 'progress') {
         message.content = stripWebAIInternalCitations(event.text);
         message.pending = true;
-        message.notice = text(event.notice, '') || message.notice || '';
+        message.notice = text(event.notice, '') || (message.content ? '' : message.notice);
         // Network chunks can arrive many times per second; one rebuild per
         // 150ms keeps streaming visible without a render storm.
         if (renderThrottleTimer === null) {
@@ -956,7 +953,9 @@
       var scopePage = Boolean(options && options.scopePage);
       var distill = Boolean(options && options.distill);
       var task = (options && options.task) || (distill ? 'distill' : 'ask');
-      var hasPdf = isApiMode() && Boolean(refs.attachPdf && refs.attachPdf.checked);
+      // Quick reading commands run separately from the composer's web PDF opt-in.
+      var webPdf = !isApiMode() && !options && refs.attachPdf.checked;
+      var hasPdf = webPdf || (isApiMode() && refs.attachPdf.checked);
       var image = pendingImage;
       var material = { kind: 'retrieved', spans: [] };
       var selected = task === 'ask' || task === 'partial-summary' ? currentSelection() : null;
@@ -967,7 +966,7 @@
       var outgoing = { role: 'user', content: clean, distillRequest: distill };
       var assistant = { role: 'assistant', content: '', pending: true, notice: '', taskId: null, evidence: [], distill: distill };
       state.messages.push(outgoing, assistant);
-      refs.chatInput.value = '';
+      if (!options || isApiMode() || !refs.attachPdf.checked) refs.chatInput.value = '';
       setError('');
       renderMessages();
       Promise.resolve()
@@ -981,8 +980,8 @@
         })
         .then(function gatherEvidence() {
           if (destroyed || generation !== contextGeneration) return [];
-          if (distill || task === 'upload-material') {
-            material.kind = distill ? 'conversation' : 'upload';
+          if (distill) {
+            material.kind = 'conversation';
             return [];
           }
           if (hasPdf && !scopePage) {
@@ -1038,7 +1037,7 @@
           if (typeof adapter.retrieveEvidence !== 'function') return [];
           return adapter.retrieveEvidence(attachmentKey, clean, 8);
         })
-        .then(function dispatch(evidence) {
+        .then(async function dispatch(evidence) {
           if (destroyed || generation !== contextGeneration) return;
           var spans = Array.isArray(evidence) ? evidence : [];
           if (spans.some(function fallbackSpan(span) { return span.retrieval_fallback; })) {
@@ -1048,7 +1047,7 @@
           }
           material.spans = spans;
           if (image) material.kind = 'image';
-          var prepared = materialPrompt(material, selected, hasPdf);
+          var prepared = materialPrompt(material, selected, hasPdf, webPdf);
           assistant.evidence = prepared.spans;
           // Keep original material for follow-up grounding, not a duplicate of
           // the entire task prompt or a claim that a former PDF is still attached.
@@ -1078,6 +1077,19 @@
               mediaType: image.mediaType,
             });
           }
+          if (webPdf) {
+            if (typeof adapter.getWebPDFAttachment !== 'function') throw new Error('当前环境无法读取网页任务的 PDF 附件。');
+            assistant.notice = '正在读取当前 PDF…';
+            setStatus(assistant.notice);
+            renderMessages();
+            var file = await adapter.getWebPDFAttachment(attachmentKey);
+            if (destroyed || generation !== contextGeneration) return;
+            if (!file || file.type !== 'file' || file.mediaType !== 'application/pdf'
+              || typeof file.name !== 'string' || !file.name.trim() || typeof file.data !== 'string' || !file.data.length) {
+              throw new Error('未能读取完整的 PDF 附件，请重试。');
+            }
+            taskMessages.push(file);
+          }
           var taskId = relayAdapter.enqueueTask({
             messages: taskMessages,
             meta: {
@@ -1087,6 +1099,10 @@
               attachment_key: attachmentKey,
             },
           });
+          if (webPdf) {
+            refs.attachPdf.checked = false;
+            assistant.notice = 'PDF 已读取，等待网页确认上传…';
+          }
           pendingImage = null;
           renderImageChip();
           assistant.taskId = taskId;
@@ -1105,6 +1121,7 @@
           // Give the question back so a failed send never costs the typing.
           if (!refs.chatInput.value) refs.chatInput.value = clean;
           renderMessages();
+          if (webPdf) setStatus('本次 PDF 消息发送失败。');
           setError(text(error && error.message, '消息发送失败。'));
         });
     }
@@ -1252,8 +1269,6 @@
     }
 
     function openWebAI() {
-      var provider = refs.webaiProvider.value;
-      state.provider = PROVIDERS[provider] ? provider : 'gemini';
       setError('');
       if (isApiMode()) return;
       openBrowserPage(webConversationURL()).catch(function failed(error) {
@@ -1272,6 +1287,7 @@
 
     function clearChat() {
       contextGeneration += 1;
+      refs.attachPdf.checked = false;
       resetDeepParseUI();
       discardPendingImage();
       state.restoring = false;
@@ -1311,6 +1327,13 @@
     function runQuick(command) {
       var entry = QUICK_ACTIONS.find(function find(item) { return item[0] === command; });
       if (!entry) return;
+      if (command === 'upload-material') {
+        if (!isApiMode() && !refs.attachPdf.disabled) {
+          refs.attachPdf.checked = true;
+          refs.chatInput.focus();
+        }
+        return;
+      }
       if (command === 'partial-summary' && !currentSelection()) {
         setError('请先在 PDF 中选中文本，再使用“部分总结”。');
         return;
@@ -1495,7 +1518,12 @@
     function onChange(event) {
       if (event.target !== refs.webaiProvider) return;
       var next = event.target.value;
+      if (refs.webaiProvider.disabled) {
+        refs.webaiProvider.value = state.provider;
+        return;
+      }
       if (PROVIDERS[next]) {
+        if (next !== state.provider) refs.attachPdf.checked = false;
         state.provider = next;
         if (rpcAdapter && typeof rpcAdapter.setProvider === 'function') {
           try { rpcAdapter.setProvider(next); } catch (_) { /* preference is best-effort */ }
@@ -1663,7 +1691,8 @@
       setContext(nextContext) {
         var changed = !state.context || !nextContext
           || state.context.item_key !== nextContext.item_key
-          || state.context.attachment_key !== nextContext.attachment_key;
+          || state.context.attachment_key !== nextContext.attachment_key
+          || state.context.library_id !== nextContext.library_id;
         state.context = nextContext ? {
           item_key: nextContext.item_key,
           title: nextContext.title,
@@ -1674,6 +1703,8 @@
         else if (!state.selection || state.selection.attachment_key !== state.context.attachment_key) state.selection = null;
         if (changed) {
           contextGeneration += 1;
+          refs.attachPdf.checked = false;
+          state.selection = null;
           resetDeepParseUI();
           discardPendingImage();
           state.restoring = false;

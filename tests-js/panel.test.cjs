@@ -521,6 +521,169 @@ test('A−/A+ 调节字号并持久化到适配器', async () => {
   panel.destroy();
 });
 
+const WEB_PDF = {
+  type: 'file', mediaType: 'application/pdf', name: '测试论文.pdf', data: 'JVBERi1URVNU',
+};
+
+function setupWebPDF(t, overrides) {
+  const harness = makeRelayHarness();
+  const { root, panel, dom } = setup(makeAdapter(harness, overrides));
+  t.after(() => { panel.destroy(); dom.window.close(); });
+  const byId = id => root.querySelector('[data-testid="' + id + '"]');
+  const input = byId('webai-chat-input');
+  panel.setContext(CONTEXT);
+  return {
+    harness, dom, panel, byId, input, checkbox: byId('attach-pdf'),
+    send(question) {
+      input.value = question;
+      byId('webai-chat-send').click();
+    },
+  };
+}
+
+test('网页 PDF 只在发送时读取，与选文和截图同轮发送，上传就绪由网页报告', async t => {
+  const keys = [];
+  const saved = [];
+  let finishRead;
+  const { harness, dom, panel, byId, input, checkbox, send } = setupWebPDF(t, {
+    getWebPDFAttachment(key) {
+      keys.push(key);
+      return new Promise(resolve => { finishRead = resolve; });
+    },
+    saveChatSession: (_key, session) => saved.push(session),
+    openWebAI() {},
+  });
+  assert.equal(checkbox.checked, false);
+  assert.match(checkbox.labels[0].textContent, /本次附上当前 PDF/);
+  input.value = '解释图中的选段';
+  byId('quick-upload-material').click();
+  assert.equal(checkbox.checked, true);
+  assert.equal(dom.window.document.activeElement, input);
+  byId('webai-open').click();
+  panel.setContext(CONTEXT);
+  panel.setSelection({ attachment_key: CONTEXT.attachment_key, page: 5, text: '唯一选段' });
+  await settle();
+  assert.equal(input.value, '解释图中的选段');
+  assert.deepEqual(keys, []);
+  assert.equal(harness.relay.calls.length, 0);
+
+  const paste = new dom.window.Event('paste', { bubbles: true, cancelable: true });
+  const snapshot = new dom.window.File(['shot'], 'shot.png', { type: 'image/png' });
+  paste.clipboardData = { items: [{ kind: 'file', getAsFile: () => snapshot }] };
+  input.dispatchEvent(paste);
+  await settle();
+  byId('webai-chat-send').click();
+  await settle();
+  assert.deepEqual(keys, ['ATT-1']);
+  assert.match(byId('webai-chat-status').textContent, /正在读取/);
+  assert.equal(harness.relay.calls.length, 0);
+  finishRead(WEB_PDF);
+  await settle();
+  const messages = harness.relay.calls[0].request.messages;
+  assert.equal(messages.length, 3);
+  assert.deepEqual(messages.find(part => part.type === 'file'), WEB_PDF);
+  assert.equal(messages.find(part => part.type === 'image').data, 'c2hvdA==');
+  assert.match(messages[0].text, /本轮附带截图/);
+  assert.match(messages[0].text, /已附带论文全文 PDF/);
+  assert.match(messages[0].text, /第5页.*唯一选段/);
+  assert.doesNotMatch(messages[0].text, /等待上传|我将上传/);
+  assert.equal(checkbox.checked, false);
+  assert.match(byId('webai-chat-status').textContent, /等待网页确认/);
+  harness.relay.emit({ type: 'session', connected: true });
+  assert.match(byId('webai-chat-status').textContent, /等待网页确认/);
+  harness.relay.emit({ type: 'progress', id: 'task-1', notice: '网页已确认 PDF 上传就绪' });
+  await new Promise(resolve => setTimeout(resolve, 180));
+  assert.match(byId('webai-chat-message-1').textContent, /网页已确认 PDF 上传就绪/);
+  assert.match(byId('webai-chat-status').textContent, /网页已确认 PDF 上传就绪/);
+  harness.relay.emit({ type: 'answer', id: 'task-1', text: '选段解释' });
+  assert.equal(saved.length, 1);
+  assert.doesNotMatch(JSON.stringify(saved), /JVBERi1URVNU|c2hvdA==|测试论文\.pdf/);
+  assert.match(saved[0].messages[0].sourceContext, /当轮请求附上全文 PDF/);
+
+  send('请继续');
+  await settle();
+  assert.deepEqual(keys, ['ATT-1']);
+  const followUp = harness.relay.calls[1].request.messages;
+  assert.equal(followUp.length, 1);
+  assert.doesNotMatch(followUp[0].text, /附带论文全文 PDF|本轮附带截图/);
+});
+
+test('PDF 读取失败保留问题，空附件不会降级为纯文本发送，显式重试才入队', async t => {
+  let attempts = 0;
+  const { harness, byId, input, checkbox, send } = setupWebPDF(t, {
+    async getWebPDFAttachment() {
+      attempts++;
+      if (attempts === 1) throw new Error('本地 PDF 无法读取');
+      return attempts === 2 ? { ...WEB_PDF, data: '' } : WEB_PDF;
+    },
+  });
+  checkbox.checked = true;
+  send('保留我的问题');
+  await settle();
+  assert.match(byId('error').textContent, /本地 PDF 无法读取/);
+  assert.match(byId('webai-chat-status').textContent, /失败/);
+  assert.equal(input.value, '保留我的问题');
+  assert.equal(checkbox.checked, true);
+  byId('webai-chat-send').click();
+  await settle();
+  assert.match(byId('error').textContent, /完整的 PDF/);
+  assert.equal(harness.relay.calls.length, 0);
+  byId('webai-chat-send').click();
+  await settle();
+  assert.equal(attempts, 3);
+  assert.equal(harness.relay.calls.length, 1);
+  harness.relay.emit({ type: 'answer', id: 'task-1', error: '网页拒绝了附件' });
+  assert.match(byId('webai-chat-message-1').textContent, /网页拒绝了附件/);
+  assert.match(byId('webai-chat-status').textContent, /失败/);
+});
+
+test('仅输入框发送会消耗 PDF 勾选，切换提供商或模式会清除勾选', async t => {
+  let reads = 0;
+  const { harness, byId, dom, input, checkbox } = setupWebPDF(t, {
+    getWebPDFAttachment() { reads++; return WEB_PDF; },
+  });
+  checkbox.checked = true;
+  input.value = '待发送的草稿';
+  byId('quick-full-summary').click();
+  await settle();
+  assert.equal(reads, 0);
+  assert.equal(harness.relay.calls[0].request.messages.length, 1);
+  harness.relay.emit({ type: 'answer', id: 'task-1', text: '摘要' });
+  assert.equal(input.value, '待发送的草稿');
+  assert.equal(checkbox.checked, true);
+  for (const mode of ['claude', 'api', 'gemini']) {
+    checkbox.checked = true;
+    const provider = byId('webai-provider');
+    provider.value = mode;
+    provider.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+    assert.equal(checkbox.checked, false);
+  }
+  assert.equal(reads, 0);
+});
+
+for (const change of ['切换附件', '清空会话']) {
+  test('PDF 读取中' + change + '会丢弃迟到的文件', async t => {
+    let finishRead;
+    const { harness, panel, byId, checkbox, send } = setupWebPDF(t, {
+      getWebPDFAttachment: () => new Promise(resolve => { finishRead = resolve; }),
+    });
+    checkbox.checked = true;
+    send('旧问题');
+    await settle();
+    if (change === '切换附件') panel.setContext({ ...CONTEXT, attachment_key: 'ATT-2' });
+    else byId('webai-clear').click();
+    assert.equal(checkbox.checked, false);
+    send('新问题');
+    await settle();
+    finishRead(WEB_PDF);
+    await settle();
+    assert.equal(harness.relay.calls.length, 1);
+    const request = harness.relay.calls[0].request;
+    assert.equal(request.meta.question, '新问题');
+    assert.equal(request.messages.length, 1);
+  });
+}
+
 test('API 模式显示附件行并随 PDF 发送 document block', async () => {
   const harness = makeRelayHarness();
   const adapter = makeAdapter(harness, {
