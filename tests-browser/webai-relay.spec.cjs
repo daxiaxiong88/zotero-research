@@ -357,8 +357,10 @@ test(`${scenario.provider}/${scenario.upload}/${scenario.capture || 'dom'}/${sce
   await input.press('Enter');
   if (scenario.pdf) {
     expect(await web.evaluate(() => window.fixtureCapabilities)).toEqual(expect.arrayContaining(['pdf-upload']));
-    await expect.poll(() => web.evaluate(() => pdfReceipt.files), { timeout: 20000 })
-      .toEqual([{ name: PDF_NAME, type: 'application/pdf', bytes: [...PDF_BYTES] }]);
+    await expect.poll(() => web.evaluate(() => pdfReceipt.files.length), { timeout: 20000 }).toBe(1);
+    const name = scenario.provider === 'gemini' ? expect.stringMatching(/^z[0-9a-f]{6}\.pdf$/) : PDF_NAME;
+    expect(await web.evaluate(() => pdfReceipt.files)).toEqual([{ name, type: 'application/pdf', bytes: [...PDF_BYTES] }]);
+    expect(await web.evaluate(() => fixtureTask.messages.find(message => message.type === 'file').name)).toBe(PDF_NAME);
     if (scenario.pdf === 'failed') {
       await expect(sidebar.locator('.zrp-message-assistant .zrp-error-inline')).toContainText(/失败|出错|upload failed/i, { timeout: 15000 });
       await expect(input).toBeEnabled();
@@ -439,7 +441,7 @@ test(`${scenario.provider}/${scenario.upload}/${scenario.capture || 'dom'}/${sce
     await expect(sidebar.locator('.zrp-message-assistant')).toContainText('完整回答的最后一句。');
     const receipt = await web.evaluate(() => pdfReceipt);
     expect(receipt.files).toHaveLength(1);
-    expect(receipt.sends).toEqual([{ state: 'ready', name: PDF_NAME, prompt: expect.stringContaining(PDF_QUESTION) }]);
+    expect(receipt.sends).toEqual([{ state: 'ready', name: receipt.files[0].name, prompt: expect.stringContaining(PDF_QUESTION) }]);
   } else {
     expect(await web.evaluate(() => ({ uploads, sends, imagePastes }))).toEqual({ uploads: 1, sends: 1, imagePastes: scenario.upload === 'file' ? 0 : 1 });
   }
