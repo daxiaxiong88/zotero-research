@@ -11,6 +11,34 @@ const cases = [
   ['aistudio.google.com', '<div class="text-wrapper"><textarea></textarea></div>', '', 'input'],
 ];
 
+function installPdfRelay({ name, mixed }) {
+  const bytes = '%PDF-1.4\nsynthetic fixture\n%%EOF';
+  const prompt = '阅读这份合成测试附件';
+  const messages = [{ type: 'text', text: prompt }, { type: 'file', name, mediaType: 'application/pdf', data: btoa(bytes) }];
+  if (mixed) messages.push({ type: 'image', mediaType: 'image/png', data: btoa('fixture image') });
+  const result = window.result = { files: [], sends: [], notices: [], errors: [] };
+  const values = new Map();
+  let task = { id: 'local-pdf-fixture', messages };
+  window.retryWithoutPdf = id => { task = { id, messages: [{ type: 'text', text: '本轮只发文字' }] }; };
+  window.unsafeWindow = window;
+  window.GM_getValue = (key, fallback) => values.get(key) ?? fallback;
+  window.GM_setValue = (key, value) => values.set(key, value);
+  window.GM_addValueChangeListener = window.GM_registerMenuCommand = window.GM_notification = () => {};
+  window.GM_info = { script: { version: 'fixture' } };
+  window.GM_xmlhttpRequest = options => {
+    const payload = JSON.parse(options.data);
+    let body = {};
+    if (payload.action === 'connect') body = { status: 'connected' };
+    if (payload.action === 'poll') { body = { task }; task = null; }
+    if (payload.notice) result.notices.push(payload.notice);
+    if (payload.failed) result.errors.push(payload.failed);
+    // Empty long polls must yield so the browser can observe a terminal failure.
+    const delay = payload.action === 'poll' && !body.task ? 100 : 0;
+    const timer = setTimeout(() => options.onload({ status: 200, responseText: JSON.stringify(body) }), delay);
+    return { abort() { clearTimeout(timer); } };
+  };
+}
+
 for (const [host, editor, button, channel, retry] of [...cases, [...cases[0], true]]) {
   const title = retry ? 'a deselected PDF cannot leak from a failed upload into the retry'
     : host + ' receives the PDF through ' + channel + ' before sending';
@@ -22,31 +50,9 @@ for (const [host, editor, button, channel, retry] of [...cases, [...cases[0], tr
       + '<ms-run-button><button type="button" ' + button + '>Send</button></ms-run-button></form>';
     await context.route('**/*', route => route.fulfill({ contentType: 'text/html', body: html }));
     await page.goto('https://' + host + '/');
-    await page.evaluate(({ channel, mixed, retry }) => {
-      const name = '示例 (1).pdf', bytes = '%PDF-1.4\nsynthetic fixture\n%%EOF';
-      const prompt = '阅读这份合成测试附件';
-      const messages = [{ type: 'text', text: prompt }, { type: 'file', name, mediaType: 'application/pdf', data: btoa(bytes) }];
-      if (mixed) messages.push({ type: 'image', mediaType: 'image/png', data: btoa('fixture image') });
-      const result = window.result = { files: [], sends: [], notices: [], errors: [] };
-      const values = new Map();
-      let task = { id: 'local-pdf-fixture', messages };
-      window.retryWithoutPdf = id => { task = { id, messages: [{ type: 'text', text: '本轮只发文字' }] }; };
-      window.unsafeWindow = window;
-      window.GM_getValue = (key, fallback) => values.get(key) ?? fallback;
-      window.GM_setValue = (key, value) => values.set(key, value);
-      window.GM_addValueChangeListener = window.GM_registerMenuCommand = window.GM_notification = () => {};
-      window.GM_info = { script: { version: 'fixture' } };
-      window.GM_xmlhttpRequest = options => {
-        const payload = JSON.parse(options.data);
-        let body = {};
-        if (payload.action === 'connect') body = { status: 'connected' };
-        if (payload.action === 'poll') { body = { task }; task = null; }
-        if (payload.notice) result.notices.push(payload.notice);
-        if (payload.failed) result.errors.push(payload.failed);
-        queueMicrotask(() => options.onload({ status: 200, responseText: JSON.stringify(body) }));
-        return { abort() {} };
-      };
-
+    await page.evaluate(installPdfRelay, { name: '示例 (1).pdf', mixed });
+    await page.evaluate(({ channel, retry }) => {
+      const result = window.result;
       const cards = document.querySelector('#cards');
       const editor = document.querySelector('textarea,[contenteditable]');
       const receive = async (file, via) => {
@@ -95,7 +101,7 @@ for (const [host, editor, button, channel, retry] of [...cases, [...cases[0], tr
         editor.value = editor.textContent = '';
         document.querySelector('main').innerHTML = '<user-query><user-query-content>阅读附件</user-query-content></user-query>';
       });
-    }, { channel, mixed, retry });
+    }, { channel, retry });
     await page.addScriptTag({ path: userscript });
     await expect.poll(() => page.evaluate(() => result.sends.length + result.errors.length), { timeout: 24000 }).toBe(1);
     if (retry) {
@@ -122,5 +128,92 @@ for (const [host, editor, button, channel, retry] of [...cases, [...cases[0], tr
     expect(result.files).toEqual([{ via: channel, name: '示例 (1).pdf', type: 'application/pdf', bytes: '%PDF-1.4\nsynthetic fixture\n%%EOF' }]);
     expect(result.sends).toEqual([{ prompt: '阅读这份合成测试附件', pending: false, images: mixed ? 1 : 0, pdfs: 1 }]);
     expect(result.notices).toEqual(['正在上传 PDF…', '已确认本轮 PDF 文件卡。', 'PDF 已就绪。']);
+  });
+}
+
+const geminiPdfName = 'An all-in-one seismic phase picking, location, and association network for multi-task multi-station earthquake monitoring.pdf';
+for (const conflictingDescription of [false, true]) {
+  const title = conflictingDescription ? 'rejects a conflicting full filename without uploading again'
+    : 'sends once after a truncated sibling card finishes uploading without hover';
+  test('Gemini PDF card ' + title, async ({ page, context }) => {
+    // Old clients try paste and then drop, spending up to 15 seconds on each.
+    test.setTimeout(50000);
+    const html = '<!doctype html><meta charset="utf-8"><main></main><input-area-v2>'
+      + '<div class="input-area"><rich-textarea><div contenteditable="true" class="textarea"></div></rich-textarea>'
+      + '<button type="button" class="send-button">发送</button></div></input-area-v2>';
+    await context.route('**/*', route => route.fulfill({ contentType: 'text/html', body: html }));
+    await page.goto('https://gemini.google.com/app');
+    await page.evaluate(installPdfRelay, { name: geminiPdfName });
+    await page.evaluate(({ conflictingDescription }) => {
+      window.__ZRA_TEST__ = {};
+      const result = window.result;
+      result.hovers = 0;
+      const editor = document.querySelector('[contenteditable]');
+      const inputArea = document.querySelector('.input-area');
+      const receive = (file, via) => {
+        result.files.push({ via, name: file.name, type: file.type });
+        const card = document.createElement('div');
+        card.innerHTML = '<div><span>An all-in-</span><span>...</span><span>monitoring</span></div>'
+          + '<span>PDF</span><button type="button" aria-label="移除文件">×</button><progress></progress>';
+        const fullName = conflictingDescription ? 'An all-in-one coastal monitoring.pdf' : file.name;
+        if (conflictingDescription) {
+          const description = document.createElement('div');
+          description.hidden = true;
+          description.id = 'description-' + result.files.length;
+          description.textContent = fullName;
+          document.body.append(description);
+          card.setAttribute('aria-describedby', description.id);
+        }
+        const reveal = () => {
+          result.hovers++;
+          if (document.querySelector('[role="tooltip"]')) return;
+          const tooltip = document.createElement('div');
+          tooltip.setAttribute('role', 'tooltip');
+          tooltip.textContent = fullName;
+          document.body.append(tooltip);
+        };
+        for (const event of ['pointerover', 'pointerenter', 'mouseover', 'mouseenter']) {
+          card.addEventListener(event, reveal, true);
+        }
+        inputArea.before(card);
+        const progress = card.querySelector('progress');
+        setTimeout(() => progress.remove(), 3000);
+      };
+      editor.addEventListener('paste', event => {
+        event.preventDefault();
+        const files = event.clipboardData.files;
+        if (files.length) {
+          for (const file of files) receive(file, 'paste');
+        } else {
+          editor.textContent = event.clipboardData.getData('text/plain');
+        }
+      });
+      document.addEventListener('drop', event => {
+        event.preventDefault();
+        for (const file of event.dataTransfer.files) receive(file, 'drop');
+      });
+      document.querySelector('.send-button').addEventListener('click', () => {
+        result.sends.push({ prompt: editor.textContent, pending: !!document.querySelector('input-area-v2 progress') });
+        editor.textContent = '';
+        document.querySelector('main').innerHTML = '<user-query><user-query-content>阅读附件</user-query-content></user-query>';
+      });
+    }, { conflictingDescription });
+    await page.addScriptTag({ path: userscript });
+    const receipt = { via: 'paste', name: geminiPdfName, type: 'application/pdf' };
+    await expect.poll(() => page.evaluate(() => window.result)).toMatchObject({ files: [receipt], sends: [] });
+    await expect.poll(() => page.evaluate(() =>
+      result.errors[0] || window.__ZRA_TEST__.connector?.lastTask?.sendAcknowledged
+    ), { timeout: 42000 }).toBeTruthy();
+    const result = await page.evaluate(() => window.result);
+    if (conflictingDescription) {
+      expect(result.errors).toHaveLength(1);
+      expect(result.errors[0]).toMatch(/附件|PDF/);
+      expect(result.sends).toEqual([]);
+    } else {
+      expect(result.errors).toEqual([]);
+      expect(result.sends).toEqual([{ prompt: '阅读这份合成测试附件', pending: false }]);
+    }
+    expect(result.files).toEqual([receipt]);
+    expect(result.hovers).toBe(0);
   });
 }
