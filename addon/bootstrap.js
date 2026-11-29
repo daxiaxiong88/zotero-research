@@ -1733,6 +1733,7 @@ function zraCreateAddon(data) {
             enqueueTask: (request) => relayStore.enqueueTask(request),
             cancelTask: (id) => relayStore.cancelTask(id),
             finishPartialTask: (id) => relayStore.finishPartialTask(id),
+            completedAnswer: (id) => relayStore.completedAnswer(id),
             subscribe: (listener) => relayStore.subscribe(listener),
             state: () => relayStore.state(),
           },

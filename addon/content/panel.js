@@ -215,6 +215,7 @@
     // DOM nodes are cached and re-attached until something changes.
     var messageDomCache = new Map();
     var renderThrottleTimer = null;
+    var completionTimer = null;
     var timeline = null;
     var timelineApi = view.ZoteroResearchTimeline || global.ZoteroResearchTimeline;
     var updateApi = view.ZoteroResearchUpdates || global.ZoteroResearchUpdates;
@@ -904,6 +905,20 @@
       return null;
     }
 
+    function stopCompletionCheck() {
+      if (completionTimer !== null) view.clearTimeout(completionTimer);
+      completionTimer = null;
+    }
+
+    // The store may already have committed the final answer even if this
+    // mounted panel missed its notification. Never infer completion from idle text.
+    function checkRelayCompletion(id) {
+      if (destroyed || state.pendingTaskId !== id || typeof relayAdapter.completedAnswer !== 'function') return;
+      var answer = relayAdapter.completedAnswer(id);
+      if (answer) onRelayEvent(answer);
+      else completionTimer = view.setTimeout(function recheck() { checkRelayCompletion(id); }, 2000);
+    }
+
     function onRelayEvent(event) {
       if (destroyed || !isObject(event)) return;
       if (event.type === 'session') {
@@ -945,7 +960,10 @@
           var question = state.messages[state.messages.indexOf(message) - 1];
           if (question?.role === 'user') question.contextNotice = '已随本轮发送 PDF';
         }
-        if (state.pendingTaskId === event.id) state.pendingTaskId = null;
+        if (state.pendingTaskId === event.id) {
+          state.pendingTaskId = null;
+          stopCompletionCheck();
+        }
         var status = message.error ? '网页联动失败；请查看上方提示。' : '回答已接收。';
         setStatus(event.keptPartial ? '已保留当前回答，可以继续提问。' : status);
         renderControls();
@@ -1131,6 +1149,7 @@
           assistant.taskId = taskId;
           state.pendingTaskId = taskId;
           state.queueing = false;
+          checkRelayCompletion(taskId);
           renderMessages();
         })
         .catch(function queueError(error) {
@@ -1300,6 +1319,7 @@
     }
 
     function cancelPendingRelayTask() {
+      stopCompletionCheck();
       var id = state.pendingTaskId;
       state.pendingTaskId = null;
       if (!id || typeof relayAdapter.cancelTask !== 'function') return;

@@ -433,6 +433,11 @@
         ...(task.completionReason === 'kept-partial' ? { keptPartial: true } : {}) };
     }
 
+    function completedAnswer(id) {
+      const task = tasks.get(id);
+      return task?.complete ? terminalAnswer(task) : null;
+    }
+
     function closeTask(task, reason, error) {
       task.complete = true;
       task.completionReason = reason;
@@ -500,7 +505,7 @@
 
     return {
       connect, disconnect, poll, update, domWake,
-      enqueueTask, failTask, cancelTask, finishPartialTask, subscribe, state, prune, destroy,
+      enqueueTask, failTask, cancelTask, completedAnswer, finishPartialTask, subscribe, state, prune, destroy,
       _tasks: tasks, _queue: queue, _pollWaiters: pollWaiters,
     };
   }

@@ -40,6 +40,7 @@ for (const scenario of [
   { provider: 'gemini', upload: 'paste', capture: 'dom-pulse', fault: 'background-no-worker' },
   { provider: 'gemini', upload: 'paste', capture: 'dom-pulse', fault: 'background-held-acks' },
   { provider: 'gemini', upload: 'paste', capture: 'dom-pulse', fault: 'background-manual-finish' },
+  { provider: 'gemini', upload: 'paste', capture: 'dom-pulse', fault: 'background-missed-panel-event' },
   { provider: 'gemini', upload: 'paste', capture: 'xhr-dom', fault: 'background-retry' },
 ]) {
 const outcome = scenario.pdf === 'failed' ? 'PDF upload failure → sidebar error without sending'
@@ -74,8 +75,11 @@ test(`${scenario.provider}/${scenario.upload}/${scenario.capture || 'dom'}/${sce
     window.events = [];
     store.subscribe(event => events.push({ ...event, receivedAt: Date.now() }));
     const host = document.createElement('div'); host.style.width = '360px'; document.body.append(host);
+    const relay = scenario.fault === 'background-missed-panel-event'
+      ? { ...store, subscribe: listener => store.subscribe(event => { if (event.type !== 'answer') listener(event); }) }
+      : store;
     window.panel = ZoteroResearchPanel.mount(host, {
-      relay: store, getProvider: () => scenario.provider, retrieveEvidence: async () => [],
+      relay, getProvider: () => scenario.provider, retrieveEvidence: async () => [],
       async getWebPDFAttachment(key) {
         if (key !== 'PDF00001') throw Error('Unexpected attachment key: ' + key);
         return pdf;
@@ -411,6 +415,11 @@ test(`${scenario.provider}/${scenario.upload}/${scenario.capture || 'dom'}/${sce
     await web.evaluate(() => window.finishFixtureStream());
   }
   await expect.poll(() => sidebar.evaluate(() => events.filter(event => event.type === 'answer' && !event.error).length), { timeout: 45000 }).toBe(1);
+  if (scenario.fault === 'background-missed-panel-event') {
+    await expect(input).toBeEnabled();
+    await expect(sidebar.locator('.zrp-message-assistant')).toContainText('完整回答的最后一句。');
+    await expect(sidebar.getByRole('button', { name: /结束等待/ })).toHaveCount(0);
+  }
   const result = await sidebar.evaluate(() => ({
     answer: events.findLast(event => event.type === 'answer'),
     notices: events.filter(event => event.notice),
