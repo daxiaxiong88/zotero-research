@@ -1694,6 +1694,7 @@
         const res = await gmRequest({
           action: 'connect',
           ai: this.config.name,
+          capabilities: ['pdf-upload'],
           url: location.href,
           sessionSecret: secret,
           version: GM_info.script.version,
@@ -2094,16 +2095,35 @@
         const textMessages = (task.messages || []).filter((m) => m.type !== 'file' && m.type !== 'image');
         const prompt = textMessages.map((m) => m.text).join('\n\n');
         const images = (task.messages || []).filter((m) => m.type === 'image' && m.data);
-        if (!prompt && !images.length) {
+        const files = (task.messages || []).filter(message => message.type === 'file');
+        const pdfs = files.map(message => this.buildPdfFile(message));
+        const inputConfig = this.config.input.text;
+        const receipts = [];
+        const protectDraft = pdfs.length ? editor => {
+          if (this.currentTaskId !== task.id || !this.isRunning) { throw new Error('PDF 任务已取消。'); }
+          if (!editor) { throw new Error('未找到可上传 PDF 的网页输入框。'); }
+          if (this.readText(editor).trim()) { throw new Error('网页输入框已有草稿，请先处理草稿后重试。'); }
+        } : null;
+        protectDraft?.(this.taskEditor());
+        if (!prompt && !images.length && !pdfs.length) {
           this.isSendingUpdate = false;
           this.onNewData('', true);
           return;
         }
-        // Deliver images through the site's real upload channel, then verify
-        // an attachment actually registered before sending text. On any doubt
-        // the text stays in the input and the user pastes manually — a wrong
-        // auto-send is worse than one extra click.
-        if (images.length) {
+        if (pdfs.length) {
+          this.setTaskPhase('uploading');
+          // Track each screenshot independently: a later upload can replace its preview.
+          for (const image of images) {
+            const receipt = await this.deliverImages([image], true);
+            if (this.currentTaskId !== task.id) { return; }
+            if (!receipt) { throw new Error('网页未确认本轮截图，请检查附件后重试。'); }
+            receipts.push(receipt);
+          }
+          for (const pdf of pdfs) {
+            receipts.push(await this.deliverPdf(pdf, task.id));
+            if (this.currentTaskId !== task.id) { return; }
+          }
+        } else if (images.length) {
           this.setTaskPhase('uploading');
           const channel = await this.deliverImages(images);
           if (this.currentTaskId !== task.id) { return; }
@@ -2120,11 +2140,13 @@
             return;
           }
         }
-        const inputConfig = this.config.input.text;
+        if (this.currentTaskId !== task.id) { return; }
         this.setTaskPhase('filling');
-        let filled = prompt ? await this.fillInput(inputConfig, prompt) : true;
+        let filled = prompt ? await this.fillInput(inputConfig, prompt, protectDraft) : true;
+        if (this.currentTaskId !== task.id) { return; }
         if (prompt && (!filled || !this.inputAccepts(inputConfig, prompt))) {
-          filled = await this.refillByReplace(inputConfig, prompt);
+          protectDraft?.(this.taskEditor());
+          filled = await this.refillByReplace(inputConfig, prompt, protectDraft);
         }
         if (this.currentTaskId !== task.id) { return; }
         if (this.taskStartedAt) {
@@ -2136,7 +2158,16 @@
           return;
         }
         this.setTaskPhase('sending');
-        const sent = await this.handleSend(this.config.input.send, this.config.input.message);
+        const checkAttachments = pdfs.length ? () => {
+          for (const receipt of receipts) {
+            const state = receipt();
+            if (state !== 'ready') { throw new Error(state); }
+          }
+          if (prompt ? !this.inputAccepts(inputConfig, prompt) : this.readText(this.taskEditor()).trim()) {
+            throw new Error('网页草稿已更改，请检查问题和附件后重试。');
+          }
+        } : null;
+        const sent = await this.handleSend(this.config.input.send, this.config.input.message, checkAttachments);
         if (this.currentTaskId !== task.id) { return; }
         if (!sent) {
           this.isSendingUpdate = false;
@@ -2249,12 +2280,13 @@
       return event;
     }
 
-    async fillInput(inputConfig, text) {
+    async fillInput(inputConfig, text, protectDraft) {
       if (!inputConfig) { return false; }
       const taskId = this.currentTaskId;
       const el = await this.waitForCondition(() => this.findUsable(inputConfig.selector), 5000)
         || document.querySelector(inputConfig.selector);
       if (!el || this.currentTaskId !== taskId) { return false; }
+      protectDraft?.(el);
       el.focus();
       if (inputConfig.method === 'gemini' && !('value' in el)) {
         const selection = window.getSelection();
@@ -2313,7 +2345,7 @@
             return true;
           }
         }
-        return this.refillByReplace(inputConfig, text);
+        return this.refillByReplace(inputConfig, text, protectDraft);
       }
       try {
         switch (inputConfig.method) {
@@ -2382,6 +2414,159 @@
       const bytes = new Uint8Array(binary.length);
       for (let index = 0; index < binary.length; index += 1) { bytes[index] = binary.charCodeAt(index); }
       return bytes;
+    }
+
+    buildPdfFile(message) {
+      if (message.mediaType !== 'application/pdf') { throw new Error('网页文件上传仅支持 PDF。'); }
+      if (typeof message.name !== 'string' || !message.name.trim()) { throw new Error('PDF 缺少文件名，无法核对网页附件。'); }
+      if (typeof message.data !== 'string' || !message.data.trim()) { throw new Error('PDF 文件内容为空，请重新选择附件。'); }
+      let bytes;
+      try { bytes = this.base64ToBytes(message.data); }
+      catch (_) { throw new Error('PDF 数据解码失败，请重新选择附件。'); }
+      return new File([bytes], message.name, { type: message.mediaType });
+    }
+
+    taskEditor() {
+      const selector = this.config.input.text.selector;
+      return this.findUsable(selector) || document.querySelector(selector);
+    }
+
+    /** Use a bounded editor region even on sites with no form or named composer. */
+    pdfScope(editor) {
+      if (!editor) { return null; }
+      const scope = this.composerWatchScope();
+      const history = '[data-message-author-role], [data-turn], user-query, model-response, ms-chat-turn, article, main, '
+        + this.config.input.message;
+      const bounded = node => node && node !== document.body && node !== document.documentElement
+        && !node.matches(history) && !node.querySelector(history)
+        && ![...node.querySelectorAll(this.config.input.text.selector)].some(other =>
+          other !== editor && !other.contains(editor) && !editor.contains(other));
+      if (bounded(scope) && scope !== editor && scope.contains(editor) && scope.querySelector(this.config.input.send)) {
+        return scope;
+      }
+      for (let node = editor.parentElement; bounded(node); node = node.parentElement) {
+        if (node.querySelector(this.config.input.send)) { return node; }
+      }
+      return bounded(scope) && scope !== editor && scope.contains(editor) ? scope : null;
+    }
+
+    attachmentFileInput(scope, editor, type) {
+      const candidates = [...document.querySelectorAll('input[type=file]')].filter(node =>
+        !node.disabled && !node.files?.length && (scope.contains(node) || (node.form && node.form === editor.closest('form'))));
+      const accepts = node => node.accept.toLowerCase().split(',').map(value => value.trim());
+      const group = type.split('/')[0] + '/*';
+      const extension = '.' + type.split('/')[1];
+      return candidates.find(node => accepts(node).some(token => [type, extension, group].includes(token)))
+        || candidates.find(node => accepts(node).some(token => ['', '*/*'].includes(token)));
+    }
+
+    /** Count physical cards, independently of how many labels each card exposes. */
+    pdfCards(scope, editor, name, existingNodes) {
+      const selector = [
+        '[data-testid*="attachment" i]', '[data-testid*="file-" i]', '[data-testid*="file_" i]',
+        '[data-testid="file" i]', '[data-file-name]', '[data-filename]',
+        '[class~="attachment" i]', '[class*="attachment-card" i]', '[class*="attachment-item" i]',
+        '[class*="file-card" i]', '[class*="file-item" i]', '[class*="file-pill" i]', '[class*="file-chip" i]',
+        '[class*="file-preview" i]', '[class*="upload-preview" i]', '[class*="filePreview" i]', '[class*="fileCard" i]',
+        '[class*="attachmentPreview" i]', '[class*="attachment-chip" i]', '[class~="group/attachment"]',
+        '[class*="file-info" i]', 'uploader-file-preview', 'file-preview', 'ms-file-chip',
+        'button[aria-label*="remove" i]', 'button[aria-label*="移除"]', 'button[aria-label*="删除"]',
+      ].join(',');
+      const matchesName = (value, removeLabel = false) => {
+        const label = (value || '').normalize().trim();
+        if (label === name) { return true; }
+        if (removeLabel && label.endsWith(name)) {
+          const prefix = label.slice(0, -name.length);
+          return /^(?:(?:remove|delete)\s+(?:(?:attachment|file)\s*[:：]?\s+)?|(?:移除|删除)\s*(?:附件|文件)?\s*[:：]?\s*)$/i.test(prefix);
+        }
+        return label.startsWith(name) && /^\s+(?:uploading|processing|upload failed|上传中|处理中|上传失败|PDF|\d+(?:\.\d+)?\s*[KMGT]?B)$/i.test(label.slice(name.length));
+      };
+      const cards = [];
+      for (const node of scope.querySelectorAll(selector)) {
+        if (cards.some(card => card.contains(node)) || editor.contains(node) || node.contains(editor)
+          || node.matches('input, img, [data-testid*="list" i], [data-testid*="container" i]')
+          || node.closest('[data-message-author-role], article, user-query, model-response, [role="tooltip"], [role="alert"], [role="listbox"], [role="menu"]')) { continue; }
+        existingNodes?.add(node);
+        const labels = [node, ...node.querySelectorAll('[title], [aria-label], [data-file-name], [data-filename]')];
+        let match = labels.some(el => ['title', 'aria-label', 'data-file-name', 'data-filename'].some(key =>
+          matchesName(el.getAttribute(key), (key === 'aria-label' || key === 'title') && el.matches('button, [role="button"]'))));
+        const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+        while (!match && walker.nextNode()) { match = matchesName(walker.currentNode.nodeValue); }
+        if (match) { cards.push(node); }
+      }
+      return cards;
+    }
+
+    async deliverPdf(file, taskId) {
+      await this.notifySidebar('正在上传 PDF…');
+      if (this.currentTaskId !== taskId || !this.isRunning) { throw new Error('PDF 任务已取消。'); }
+      const editor = this.taskEditor();
+      if (this.readText(editor).trim()) { throw new Error('网页已有草稿，请先处理草稿再上传 PDF。'); }
+      const scope = this.pdfScope(editor);
+      if (!scope) { throw new Error('未找到可核对 PDF 附件的网页编辑区，请打开对话输入框后重试。'); }
+      if (typeof DataTransfer !== 'function') { throw new Error('当前浏览器无法传递 PDF 文件，请检查网页上传控件。'); }
+      const transfer = new DataTransfer();
+      transfer.items.add(file);
+      const name = file.name.normalize();
+      const existingNodes = new Set();
+      const beforeCount = this.pdfCards(scope, editor, name, existingNodes).length;
+      const alerts = () => [
+        ...document.querySelectorAll('[role="alert"], [role="status"], [aria-live="assertive"]'),
+        ...scope.querySelectorAll('[class*="error" i], [data-state="error"], [data-status="failed"], [data-testid*="error" i]'),
+      ];
+      const alertText = node => [node.textContent, node.getAttribute('aria-label'), node.title].join(' ').split(file.name).join('');
+      const priorAlerts = new Map(alerts().filter(node => this.controlIsVisible(node)).map(node => [node, alertText(node)]));
+      const failure = /upload failed|failed to upload|upload error|file too large|unsupported (?:file|format)|上传失败|上传出错|文件太大|不支持.{0,6}(?:文件|格式)/i;
+      const inspect = () => {
+        if (this.currentTaskId !== taskId || !this.isRunning) { return { error: 'PDF 任务已取消。' }; }
+        const input = this.taskEditor();
+        if (this.pdfScope(input) !== scope) { return { error: '网页编辑区已切换，请检查 PDF 附件后重试。' }; }
+        if (alerts().some(node => priorAlerts.get(node) !== alertText(node) && failure.test(alertText(node))
+          && this.controlIsVisible(node))) { return { error: '网页报告 PDF 上传失败，请查看网页错误提示后重试。' }; }
+        const current = this.pdfCards(scope, input, name).filter(node => this.controlIsVisible(node));
+        const fresh = current.filter(node => !existingNodes.has(node));
+        if (current.length <= beforeCount || !fresh.length) { return null; }
+        let pending = false;
+        for (const node of fresh) {
+          const status = [node, ...node.querySelectorAll('[aria-label],[title],[data-state],[data-status]')].map(el =>
+            ['aria-label', 'title', 'data-state', 'data-status'].map(key => el.getAttribute(key)).join(' ')).join(' ')
+            + ' ' + node.textContent;
+          const evidence = status.split(file.name).join('');
+          if (failure.test(evidence) || /\b(?:failed|error)\b|失败|出错/i.test(evidence)
+            || node.querySelector('[data-state="error"], [data-status="failed"]')) {
+            return { error: '网页报告 PDF 上传失败，请检查文件大小、格式和附件状态。' };
+          }
+          if (/\b(?:uploading|pending|processing|scanning|loading)\b|上传中|正在上传|处理中|正在处理/i.test(evidence)) { pending = true; }
+        }
+        const busy = '[aria-busy="true"], [role="progressbar"], progress, mat-progress-spinner';
+        if (pending || [...scope.querySelectorAll(busy)].some(el => this.controlIsVisible(el))) { return { pending: true }; }
+        return { ready: true };
+      };
+      const confirmed = async () => {
+        const match = await this.waitForValue(inspect, 15000);
+        if (match?.error) { throw new Error(match.error); }
+        if (!match) { return false; }
+        await this.notifySidebar('已确认本轮 PDF 文件卡。');
+        let readySince = null;
+        const result = await this.waitForValue(() => {
+          const state = inspect();
+          if (state?.error) { return state; }
+          if (!state?.ready) { readySince = null; return null; }
+          readySince ??= Date.now();
+          return Date.now() - readySince >= 750 ? state : null;
+        }, 60000);
+        if (result?.error) { throw new Error(result.error); }
+        if (!result) { throw new Error('PDF 文件卡已出现，但未确认上传完成，请检查网页附件状态。'); }
+        return true;
+      };
+      const channel = await this.deliverTransfer(transfer, editor, this.attachmentFileInput(scope, editor, file.type), confirmed, taskId);
+      if (!channel) { throw new Error('未找到与本轮文件名匹配的新 PDF 附件，请检查网页是否支持上传此文件。'); }
+      if (this.currentTaskId !== taskId) { throw new Error('PDF 任务已取消。'); }
+      await this.notifySidebar('PDF 已就绪。');
+      return () => {
+        const state = inspect();
+        return state?.ready ? 'ready' : state?.error || '本轮 PDF 文件卡已消失或仍在处理，请检查附件后重试。';
+      };
     }
 
     /** Build transfer files from task images; extension matches media type. */
@@ -2490,7 +2675,7 @@
       return peek;
     }
 
-    async deliverImages(images) {
+    async deliverImages(images, requireReceipt = false) {
       const transfer = this.buildImageFiles(images);
       if (!transfer) { return null; }
       const before = this.attachmentSnapshot();
@@ -2510,69 +2695,86 @@
         attempt.ready = true;
         return channel;
       };
-      const assertActive = () => {
-        if (this.currentTaskId !== taskId || (taskId && !this.isRunning)) { throw new Error('图片任务已取消。'); }
-      };
-        const fileInput = this.pickFileInput();
-        if (fileInput) {
-          let dispatched = false;
-          try {
-            assertActive();
-            fileInput.files = transfer.files;
-            fileInput.dispatchEvent(new Event('input', { bubbles: true }));
-            fileInput.dispatchEvent(new Event('change', { bubbles: true }));
-            dispatched = true;
-          } catch (error) {
-            console.warn('[Zotero relay] file-input channel failed', error);
-          }
-          if (dispatched && await confirmed('file-input')) { return 'file-input'; }
-        }
+      const input = this.findUsable(this.config.input.text.selector)
+        || document.querySelector(this.config.input.text.selector)
+        || document.querySelector('textarea, [contenteditable="true"]');
+      const picker = requireReceipt && input
+        ? this.attachmentFileInput(before.scope, input, transfer.files[0].type) : this.pickFileInput();
+      const channel = await this.deliverTransfer(transfer, input, picker, confirmed, taskId);
+      if (!channel || !requireReceipt) { return channel; }
+      const imageName = transfer.files[0].name;
+      const imageKeys = () => new Set(this.newAttachments(before).filter(node => this.controlIsVisible(node)).map(node => {
+        const src = node.getAttribute('src');
+        if (node.matches('img') && /^(?:blob:|data:image\/)/i.test(src)) { return src; }
+        const background = node.style.backgroundImage;
+        if (/url\(["']?(?:blob:|data:image\/)/i.test(background)) { return background; }
+        const labels = [node.textContent, node.getAttribute('aria-label'), node.title];
+        return labels.some(label => label?.includes(imageName)) ? imageName : null;
+      }).filter(Boolean));
+      const keys = imageKeys();
+      if (!keys.size) { throw new Error('网页未显示可核对的本轮截图预览，请检查附件后重试。'); }
+      return () => [...imageKeys()].some(key => keys.has(key)) ? 'ready' : '截图附件已消失，请检查网页后重试。';
+    }
 
-        const input = this.findUsable(this.config.input.text.selector)
-          || document.querySelector(this.config.input.text.selector)
-          // Site redesign fallback: any visible composer still accepts drops.
-          || document.querySelector('textarea, [contenteditable="true"]');
-        if (input) {
-          input.focus();
-          let pasted = false;
-          try {
-            assertActive();
-            input.dispatchEvent(this.pasteEvent(transfer));
-            pasted = true;
-          } catch (error) {
-            console.warn('[Zotero relay] paste channel failed', error);
-          }
-          if (pasted && await confirmed('paste')) { return 'paste'; }
-          let dropped = false;
-          let dropTarget = input;
-          const rect = input.getBoundingClientRect();
-          const point = { clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2 };
-          const drag = (target, type) => target.dispatchEvent(new DragEvent(type, {
-            bubbles: true, cancelable: true, dataTransfer: transfer, ...point,
-          }));
-          const liveDropTarget = () => document.elementFromPoint?.(point.clientX, point.clientY) || input;
-          try {
-            assertActive();
-            drag(input, 'dragenter');
-            // React/Angular mount the full-page drop surface asynchronously.
-            // Dropping immediately on the old editor leaves that surface stuck.
-            await sleep(120);
-            assertActive();
-            dropTarget = liveDropTarget(); drag(dropTarget, 'dragover');
-            await sleep(120);
-            assertActive();
-            dropTarget = liveDropTarget(); drag(dropTarget, 'drop');
-            dropped = true;
-          } catch (error) {
-            console.warn('[Zotero relay] drop channel failed', error);
-          } finally {
-            for (const target of new Set([dropTarget, input])) {
-              try { drag(target, 'dragleave'); drag(target, 'dragend'); } catch (_) { /* detached surface */ }
-            }
-          }
-          if (dropped && await confirmed('drop')) { return 'drop'; }
+    async deliverTransfer(transfer, input, fileInput, confirmed, taskId) {
+      const assertActive = () => {
+        if (this.currentTaskId !== taskId || (taskId && !this.isRunning)) { throw new Error('附件任务已取消。'); }
+      };
+      if (fileInput) {
+        let dispatched = false;
+        try {
+          assertActive();
+          fileInput.files = transfer.files;
+          fileInput.dispatchEvent(new Event('input', { bubbles: true }));
+          fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+          dispatched = true;
+        } catch (error) {
+          console.warn('[Zotero relay] file-input channel failed', error);
         }
-        return null;
+        if (dispatched && await confirmed('file-input')) { return 'file-input'; }
+      }
+
+      if (input) {
+        input.focus();
+        let pasted = false;
+        try {
+          assertActive();
+          input.dispatchEvent(this.pasteEvent(transfer));
+          pasted = true;
+        } catch (error) {
+          console.warn('[Zotero relay] paste channel failed', error);
+        }
+        if (pasted && await confirmed('paste')) { return 'paste'; }
+        let dropped = false;
+        let dropTarget = input;
+        const rect = input.getBoundingClientRect();
+        const point = { clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2 };
+        const drag = (target, type) => target.dispatchEvent(new DragEvent(type, {
+          bubbles: true, cancelable: true, dataTransfer: transfer, ...point,
+        }));
+        const liveDropTarget = () => document.elementFromPoint?.(point.clientX, point.clientY) || input;
+        try {
+          assertActive();
+          drag(input, 'dragenter');
+          // React/Angular mount the full-page drop surface asynchronously.
+          // Dropping immediately on the old editor leaves that surface stuck.
+          await sleep(120);
+          assertActive();
+          dropTarget = liveDropTarget(); drag(dropTarget, 'dragover');
+          await sleep(120);
+          assertActive();
+          dropTarget = liveDropTarget(); drag(dropTarget, 'drop');
+          dropped = true;
+        } catch (error) {
+          console.warn('[Zotero relay] drop channel failed', error);
+        } finally {
+          for (const target of new Set([dropTarget, input])) {
+            try { drag(target, 'dragleave'); drag(target, 'dragend'); } catch (_) { /* detached surface */ }
+          }
+        }
+        if (dropped && await confirmed('drop')) { return 'drop'; }
+      }
+      return null;
     }
 
     /** Prefer an input accepting images; any file input beats none. */
@@ -2831,10 +3033,11 @@
     }
 
     /** Select-all + insertText, forcing frameworks to accept the text. */
-    async refillByReplace(inputConfig, text) {
-      if (inputConfig.method === 'gemini') { return this.fillInput(inputConfig, text); }
+    async refillByReplace(inputConfig, text, protectDraft) {
+      if (inputConfig.method === 'gemini') { return this.fillInput(inputConfig, text, protectDraft); }
       const el = this.findUsable(inputConfig.selector) || document.querySelector(inputConfig.selector);
       if (!el) { return false; }
+      protectDraft?.(el);
       el.focus();
       if ('value' in el) {
         const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -2961,7 +3164,7 @@
         || this.hasStreamingControl();
     }
 
-    async handleSend(send, messageSelector) {
+    async handleSend(send, messageSelector, checkAttachments) {
       const taskId = this.currentTaskId;
       const cancelled = () => this.currentTaskId !== taskId || (taskId && !this.isRunning);
       if (this.config.name === 'ChatGPT' && !this.chatGPTBaseline) { this.captureChatGPTTurn(); }
@@ -3014,11 +3217,13 @@
         const ready = await this.waitForCondition(() => {
           if (cancelled()) { return { cancelled: true }; }
           if (gemini ? sendConfirmed() : this.observedManualSend(baseline)) { return { manual: true }; }
-          const button = this.findUsable(send, gemini ? this.composerWatchScope() : document);
+          const scope = checkAttachments ? this.pdfScope(this.taskEditor()) : gemini ? this.composerWatchScope() : document;
+          const button = scope && this.findUsable(send, scope);
           if (gemini && button && this.sendButtonAccepted(button)) { return null; }
           return button ? { button } : null;
         }, SEND_BUTTON_WAIT_MS);
         if (cancelled()) { return false; }
+        checkAttachments?.();
         if (ready?.manual) {
           this.manualBaseline = baseline;
           this.awaitingManualSend = true;
@@ -3028,6 +3233,7 @@
         const button = ready?.button;
         sentButton = button;
         if (!button) {
+          if (checkAttachments) { throw new Error('PDF 已就绪，但网页发送按钮仍不可用，请检查附件状态后重试。'); }
           this.manualBaseline = baseline;
           this.awaitingManualSend = true;
           this.startDomWatcher();
@@ -3047,6 +3253,8 @@
         this.recordDiagnostic('send-click');
         button.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
         button.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+        if (cancelled()) { return false; }
+        checkAttachments?.();
         button.click();
         await this.waitForValue(() => (cancelled() || sendConfirmed(button) ? true : null), 15000);
       } else {

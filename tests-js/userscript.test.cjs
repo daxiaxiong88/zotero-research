@@ -1192,6 +1192,7 @@ test('automatic browser handshake passes the Zotero 10 request gate', async (t) 
   t.after(() => h.dom.window.close());
   await settleBrowser();
   assert.match(h.dom.window.document.getElementById('zra-relay-status').textContent, /已连接/);
+  assert.deepEqual(h.requests.find(r => r.payload.action === 'connect').payload.capabilities, ['pdf-upload']);
   assert.equal(h.requests.find(r => r.payload.action === 'poll').headers['X-Zotero-Connector-API-Version'], '3');
 });
 
@@ -2500,4 +2501,163 @@ test('blocked timer worker policy leaves the page default policy alone', (t) => 
   t.after(() => api.window.close());
   assert.deepEqual(names, ['zotero-research-timer']);
   assert.equal(api.connector.diagnosticReport().transport.workerTimerAvailable, false);
+});
+
+
+const paper = { type: 'file', name: '研究 (1).pdf', mediaType: 'application/pdf', data: 'JVBERi0xLjQ=' };
+
+function pdfFixture(t) {
+  const api = setup('https://chat.deepseek.com/', '<main><article></article></main><form>'
+    + '<input type="file" accept=".pdf"><textarea></textarea><section id="cards"></section>'
+    + '<button class="_52c986b" type="button">发送</button></form>');
+  const { document } = api.window;
+  t.after(() => api.window.close());
+  api.window.Element.prototype.getBoundingClientRect = () => ({ width: 120, height: 30 });
+  const connector = api.connector;
+  connector.isRunning = true;
+  const log = { notices: [], errors: [], sends: 0, deliveries: 0 };
+  const cards = document.querySelector('#cards');
+  const editor = document.querySelector('textarea');
+  const fileInput = document.querySelector('input');
+  Object.defineProperty(fileInput, 'files', { writable: true, value: null });
+  fileInput.addEventListener('change', () => log.deliveries++);
+  editor.addEventListener('paste', () => log.deliveries++);
+  editor.addEventListener('drop', () => log.deliveries++);
+  document.querySelector('button').addEventListener('click', () => { log.sends++; editor.value = ''; });
+  connector.reportFailure = async error => log.errors.push(error);
+  connector.notifySidebar = async message => log.notices.push(message);
+  const wait = connector.waitForValue.bind(connector);
+  connector.waitForValue = (check, timeout) => wait(check, timeout === 15000 ? 45 : timeout);
+  const execute = (file = paper) => connector.executeTask({ id: 'pdf-test', messages: [{ type: 'text', text: '阅读附件' }, file] });
+  const card = (name = paper.name) => {
+    const node = document.createElement('div');
+    node.className = 'file-card';
+    node.textContent = name;
+    cards.append(node);
+    return node;
+  };
+  return { connector, document, fileInput, cards, editor, card, execute, log };
+}
+
+test('PDF rejects a redrawn same-name card, screenshot, history and unrelated composer changes', async t => {
+  const h = pdfFixture(t);
+  const old = h.card();
+  h.fileInput.addEventListener('change', () => {
+    const clone = old.cloneNode(true);
+    clone.insertAdjacentHTML('beforeend', '<button aria-label="Remove file 研究 (1).pdf">×</button>');
+    old.replaceWith(clone);
+    h.card('old-' + paper.name);
+    h.card(paper.name + '.bak');
+    h.cards.insertAdjacentHTML('beforeend', '<img src="blob:screenshot"><span>研究 (1).pdf</span>');
+    h.document.querySelector('article').append(h.card());
+  });
+  await h.execute();
+  assert.equal(h.log.sends, 0);
+  assert.equal(h.editor.value, '');
+  assert.match(h.log.errors[0], /文件名/);
+  assert.equal(h.log.notices.length, 1);
+});
+
+test('PDF upload error before a matching preview stops transport fallback', async t => {
+  const h = pdfFixture(t);
+  h.fileInput.addEventListener('change', () => {
+    h.document.body.insertAdjacentHTML('beforeend', '<aside role="alert">Unsupported file format</aside>');
+  });
+  await h.execute();
+  assert.equal(h.log.deliveries, 1);
+  assert.equal(h.log.sends, 0);
+  assert.match(h.log.errors[0], /上传失败/);
+});
+
+test('PDF reports a delayed card error without trying a second channel', async t => {
+  const h = pdfFixture(t);
+  h.fileInput.addEventListener('change', () => {
+    const node = h.card();
+    node.insertAdjacentHTML('beforeend', '<progress></progress>');
+    setTimeout(() => node.insertAdjacentHTML('beforeend', '<span>上传失败</span>'), 50);
+  });
+  await h.execute();
+  assert.equal(h.log.deliveries, 1);
+  assert.equal(h.log.sends, 0);
+  assert.match(h.log.errors[0], /上传失败/);
+});
+
+test('removing a confirmed PDF while Send is disabled prevents a text-only click', async t => {
+  const h = pdfFixture(t);
+  const button = h.document.querySelector('button');
+  button.disabled = true;
+  h.fileInput.addEventListener('change', () => h.card());
+  h.editor.addEventListener('input', () => setTimeout(() => {
+    h.cards.replaceChildren();
+    button.disabled = false;
+  }, 250));
+  await h.execute();
+  assert.equal(h.log.sends, 0);
+  assert.match(h.log.errors[0], /PDF 文件卡/);
+});
+
+test('changing tasks while the PDF is processing leaves the replacement draft alone', async t => {
+  const h = pdfFixture(t);
+  h.fileInput.addEventListener('change', () => {
+    h.card().setAttribute('aria-busy', 'true');
+    setTimeout(() => { h.connector.currentTaskId = 'new-task'; h.editor.value = '新草稿'; }, 30);
+  });
+  await h.execute();
+  assert.equal(h.log.deliveries, 1);
+  assert.equal(h.log.sends, 0);
+  assert.deepEqual(h.log.errors, []);
+  assert.equal(h.editor.value, '新草稿');
+  assert.equal(h.log.notices.some(text => text.includes('就绪')), false);
+});
+
+test('a PDF task preserves an existing draft and one typed during upload', async t => {
+  const h = pdfFixture(t);
+  h.editor.value = '原草稿';
+  await h.execute();
+  assert.equal(h.log.deliveries, 0);
+  assert.equal(h.editor.value, '原草稿');
+  h.editor.value = '';
+  h.fileInput.addEventListener('change', () => { h.card(); h.editor.value = '刚输入的草稿'; });
+  await h.execute();
+  assert.equal(h.log.sends, 0);
+  assert.equal(h.editor.value, '刚输入的草稿');
+  assert.match(h.log.errors[1], /草稿/);
+});
+
+test('invalid PDF data fails before changing the editor or sending the prompt', async t => {
+  const h = pdfFixture(t);
+  for (const data of ['', 'not base64!']) await h.execute({ ...paper, data });
+  assert.equal(h.log.errors.length, 2);
+  assert.equal(h.log.deliveries, 0);
+  assert.equal(h.log.sends, 0);
+  assert.equal(h.editor.value, '');
+});
+
+
+test('a PDF-only turn requires an additional physical same-name card and sends once', async t => {
+  const h = pdfFixture(t);
+  h.card();
+  h.fileInput.addEventListener('change', () => h.card());
+  h.document.querySelector('button').addEventListener('click', () => {
+    h.document.querySelector('main').insertAdjacentHTML('beforeend', '<div class="_4f9bf79">附件</div>');
+  });
+  await h.connector.executeTask({ id: 'pdf-only', messages: [paper] });
+  assert.equal(h.cards.children.length, 2);
+  assert.equal(h.log.deliveries, 1);
+  assert.deepEqual(h.log.errors, []);
+  assert.equal(h.log.sends, 1);
+});
+
+test('a mixed request stops if the PDF upload replaces the screenshot', async t => {
+  const h = pdfFixture(t);
+  const imagePicker = h.document.createElement('input');
+  imagePicker.type = 'file'; imagePicker.accept = 'image/*';
+  h.fileInput.before(imagePicker);
+  Object.defineProperty(imagePicker, 'files', { writable: true, value: null });
+  imagePicker.addEventListener('change', () => h.cards.insertAdjacentHTML('beforeend', '<img src="blob:fixture">'));
+  h.fileInput.addEventListener('change', () => { h.cards.replaceChildren(); h.card(); });
+  await h.connector.executeTask({ id: 'mixed', messages: [paper, { type: 'text', text: '与截图对比' },
+    { type: 'image', mediaType: 'image/png', data: 'cG5n' }] });
+  assert.equal(h.log.sends, 0);
+  assert.match(h.log.errors[0], /截图附件已消失/);
 });
