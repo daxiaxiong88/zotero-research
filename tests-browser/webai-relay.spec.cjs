@@ -39,10 +39,13 @@ for (const scenario of [
   { provider: 'gemini', upload: 'paste', capture: 'xhr-candidate', fault: 'background' },
   { provider: 'gemini', upload: 'paste', capture: 'dom-pulse', fault: 'background-no-worker' },
   { provider: 'gemini', upload: 'paste', capture: 'dom-pulse', fault: 'background-held-acks' },
+  { provider: 'gemini', upload: 'paste', capture: 'dom-pulse', fault: 'background-manual-finish' },
   { provider: 'gemini', upload: 'paste', capture: 'xhr-dom', fault: 'background-retry' },
 ]) {
 const outcome = scenario.pdf === 'failed' ? 'PDF upload failure → sidebar error without sending'
-  : scenario.pdf ? 'PDF processing → one send → sidebar answer' : 'image → one send → complete sidebar math';
+  : scenario.pdf ? 'PDF processing → one send → sidebar answer'
+  : scenario.fault === 'background-manual-finish' ? 'keep the received text while the web page still appears busy'
+  : 'image → one send → complete sidebar math';
 test(`${scenario.provider}/${scenario.upload}/${scenario.capture || 'dom'}/${scenario.layout || 'standard'}/${scenario.fault || 'normal'}: ${outcome}`, async ({ context }) => {
   test.setTimeout(65000);
   const sidebar = await context.newPage();
@@ -295,6 +298,10 @@ test(`${scenario.provider}/${scenario.upload}/${scenario.capture || 'dom'}/${sce
           } else if (domPulse) {
             window.fixtureBackground = true;
             const body = document.querySelector('[data-message-id="answer-new"] p');
+            if (scenario.fault === 'background-manual-finish') {
+              body.textContent = '网页已回传的最后一段。';
+              return;
+            }
             if (scenario.fault === 'background-held-acks') {
               body.textContent = '文'.repeat(62);
               nativeTimeout(() => { body.textContent = '文'.repeat(1601); }, 2100);
@@ -370,6 +377,21 @@ test(`${scenario.provider}/${scenario.upload}/${scenario.capture || 'dom'}/${sce
       await sidebar.evaluate(() => { panel.destroy(); store.destroy(); });
       return;
     }
+  }
+  if (scenario.fault === 'background-manual-finish') {
+    const bubble = sidebar.locator('.zrp-message-assistant');
+    await expect(bubble).toContainText('网页已回传的最后一段。', { timeout: 25000 });
+    await expect(input).toBeDisabled();
+    const finish = sidebar.getByRole('button', { name: /结束等待/ });
+    await expect(finish).toBeVisible({ timeout: 20000 });
+    await finish.click();
+    await expect(input).toBeEnabled();
+    await expect(bubble).toContainText('网页已回传的最后一段。');
+    await expect.poll(() => web.evaluate(() => __ZRA_TEST__.connector.currentTaskId), { timeout: 25000 }).toBe(null);
+    expect(await web.evaluate(() => sends)).toBe(1);
+    expect(errors).toEqual([]);
+    await sidebar.evaluate(() => { panel.destroy(); store.destroy(); });
+    return;
   }
   if (scenario.fault === 'background-held-acks') {
     await expect(sidebar.locator('.zrp-message-assistant')).toContainText('文'.repeat(1601), { timeout: 25000 });
