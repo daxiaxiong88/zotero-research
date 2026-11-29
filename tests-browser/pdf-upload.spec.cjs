@@ -285,7 +285,31 @@ async function openDraft(page, context, provider, scenario) {
         const receipt = { via, name: file.name, type: file.type };
         result.files.push(receipt);
         file.arrayBuffer().then(bytes => { receipt.bytes = Array.from(new Uint8Array(bytes)); });
-        if (unknown) {
+        if (scenario.startsWith('native-')) {
+          const tile = document.createElement('uploader-file-preview');
+          tile.className = 'file-preview-chip';
+          tile.style.cssText = 'display:inline-block;width:120px;height:90px';
+          tile.innerHTML = '<button aria-label="移除附件">×</button><div class="upload-spinner" aria-hidden="true"></div>';
+          tray.append(tile);
+          const hint = document.createElement('div');
+          hint.id = 'file-hint';
+          hint.setAttribute('role', 'tooltip');
+          hint.textContent = scenario.endsWith('wrong') ? 'another-paper.pdf' : file.name;
+          if (scenario.includes('hover')) {
+            tile.addEventListener('mouseenter', () => setTimeout(() => {
+              const box = tile.getBoundingClientRect();
+              hint.style.cssText = 'position:fixed;left:' + box.left + 'px;top:' + (box.bottom + 5) + 'px';
+              document.body.append(hint);
+            }, 180), { once: true });
+          } else {
+            document.body.append(hint);
+            if (scenario !== 'native-unlinked') tile.firstChild.setAttribute('aria-describedby', hint.id);
+          }
+          setTimeout(() => {
+            tile.lastChild.remove();
+            if (!scenario.includes('hover')) tile.insertAdjacentHTML('beforeend', '<span>PDF</span>');
+          }, scenario === 'native-slow' ? 17500 : 2500);
+        } else if (unknown) {
           const card = document.createElement('div');
           card.textContent = '文档';
           tray.append(card);
@@ -309,7 +333,8 @@ async function openDraft(page, context, provider, scenario) {
     });
     send.addEventListener('click', () => {
       const prompt = editor.value ?? editor.textContent;
-      result.sends.push({ prompt, cards: tray.childElementCount, pending: tray.textContent.includes('上传中') });
+      result.sends.push({ prompt, cards: tray.childElementCount,
+        pending: tray.textContent.includes('上传中') || !!tray.querySelector('.upload-spinner') });
       const turn = document.createElement(gemini ? 'user-query' : 'div');
       if (gemini) turn.append(document.createElement('user-query-content'));
       else turn.className = '_4f9bf79';
@@ -328,6 +353,23 @@ async function openDraft(page, context, provider, scenario) {
     };
   }, { gemini, scenario });
   await page.addScriptTag({ path: userscript });
+}
+
+for (const scenario of ['native-slow', 'native-unlinked', 'native-wrong', 'native-hover', 'native-hover-wrong']) {
+  test('Gemini icon-only PDF preview ' + scenario, async ({ page, context }) => {
+    test.setTimeout(50000);
+    await openDraft(page, context, 'Gemini', scenario);
+    await expect.poll(() => page.evaluate(() => result.sends.length + result.errors.length), { timeout: 40000 }).toBe(1);
+    const result = await page.evaluate(() => window.result);
+    expect(result.files).toHaveLength(1);
+    if (scenario.endsWith('wrong')) {
+      expect(result.sends).toEqual([]);
+      expect(result.errors[0]).toMatch(/PDF|附件/);
+    } else {
+      expect(result.errors).toEqual([]);
+      expect(result.sends).toEqual([{ prompt: '阅读这份合成测试附件', cards: 1, pending: false }]);
+    }
+  });
 }
 
 for (const provider of ['Gemini', 'DeepSeek']) {

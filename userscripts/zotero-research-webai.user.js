@@ -2475,6 +2475,8 @@
         && ![...node.querySelectorAll(this.config.input.text.selector)].some(other =>
           other !== editor && !other.contains(editor) && !editor.contains(other)
           && (!shortNames || this.controlIsVisible(other)));
+      const geminiComposer = this.config.name === 'Gemini' && editor.closest('input-area-v2');
+      if (bounded(geminiComposer)) { return geminiComposer; }
       if (shortNames) {
         // The tray and the send button may be in separate sibling branches.
         // Stop at the first cross-conversation or navigation boundary.
@@ -2652,6 +2654,77 @@
       });
     }
 
+    geminiFilePreviews(scope) {
+      if (this.config.name !== 'Gemini') { return []; }
+      return [...scope.querySelectorAll('uploader-file-preview, .file-preview-chip')].filter(tile =>
+        !tile.parentElement.closest('uploader-file-preview, .file-preview-chip')
+        && !tile.closest(this.conversationTurnSelector() + ', [role="menu"], [role="tooltip"]')
+        && this.controlIsVisible(tile));
+    }
+
+    geminiPreviewDescription(tile) {
+      const attrs = ['data-filename', 'data-file-name', 'title', 'aria-label', 'aria-description', 'gemtooltip', 'mattooltip', 'data-tooltip'];
+      const refs = ['aria-describedby', 'aria-labelledby'];
+      const selector = attrs.concat(refs).map(attr => '[' + attr + ']').join(',');
+      const labels = [];
+      for (const el of [tile, ...tile.querySelectorAll(selector)]) {
+        for (const attr of attrs) {
+          const value = el.getAttribute(attr);
+          if (value) { labels.push(value.trim()); }
+        }
+        for (const attr of refs) {
+          for (const id of (el.getAttribute(attr) || '').split(/\s+/).filter(Boolean)) {
+            const value = document.getElementById(id)?.textContent.trim();
+            if (value) { labels.push(value); }
+          }
+        }
+      }
+      const walker = document.createTreeWalker(tile, NodeFilter.SHOW_TEXT);
+      const text = [];
+      while (walker.nextNode()) {
+        const value = walker.currentNode.nodeValue.trim();
+        if (value) { text.push(value); }
+      }
+      return { labels, text };
+    }
+
+    // gemTooltip can mount the name in a separate overlay only on hover. Bind
+    // a newly revealed tooltip to this tile without moving focus or clicking.
+    probeGeminiFilename(tile) {
+      const tooltips = () => [...document.querySelectorAll('[role="tooltip"], gem-tooltip, mat-tooltip-component, .cdk-overlay-pane')]
+        .filter(node => this.controlIsVisible(node));
+      const prior = new Map(tooltips().map(node => [node, node.textContent.trim()]));
+      const card = tile.getBoundingClientRect();
+      const middle = document.elementFromPoint?.(card.left + card.width / 2, card.top + card.height / 2);
+      const anchor = (tile.contains(middle) && middle) || tile.querySelector('[gemtooltip], [mattooltip], [class*="tooltip-trigger"]') || tile;
+      for (let el = anchor; el && tile.contains(el); el = el.parentElement) {
+        if (typeof PointerEvent === 'function') { el.dispatchEvent(new PointerEvent('pointerenter', { pointerType: 'mouse' })); }
+        el.dispatchEvent(new MouseEvent('mouseenter'));
+      }
+      anchor.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+      const read = () => {
+        const card = tile.getBoundingClientRect();
+        if (!card.width || !card.height) { return ''; }
+        for (const node of tooltips()) {
+          const value = node.textContent.trim();
+          if (!/^[^\n]{1,255}\.pdf$/i.test(value) || prior.get(node) === value) { continue; }
+          const box = node.getBoundingClientRect();
+          if (box.width && box.height && box.left < card.right + 32 && box.right > card.left - 32
+            && box.top < card.bottom + 32 && box.bottom > card.top - 32) { return value; }
+        }
+        return '';
+      };
+      const release = () => {
+        if (!tile.isConnected || tile.matches(':hover')) { return; }
+        anchor.dispatchEvent(new MouseEvent('mouseout', { bubbles: true }));
+        for (let el = anchor; el && tile.contains(el); el = el.parentElement) {
+          if (typeof PointerEvent === 'function') { el.dispatchEvent(new PointerEvent('pointerleave', { pointerType: 'mouse' })); }
+          el.dispatchEvent(new MouseEvent('mouseleave'));
+        }
+      };
+      return { read, release };
+    }
+
     /** Count physical cards, independently of how many labels each card exposes. */
     pdfCards(scope, editor, name, existingNodes) {
       const selector = [
@@ -2702,6 +2775,21 @@
         }
         if (match) { cards.push(node); }
       }
+      // Count one component per file even when Gemini puts the name on a
+      // descendant's tooltip and the progress indicator on its sibling.
+      for (const tile of this.geminiFilePreviews(scope)) {
+        const description = this.geminiPreviewDescription(tile);
+        const values = description.labels.concat(description.text);
+        const hasName = values.some(value => /\.pdf$/i.test(value) || /^z[0-9a-f]{6}$/i.test(value));
+        const receipt = this.geminiPdfReceipts?.get(tile);
+        const nested = cards.some(card => tile.contains(card));
+        for (let i = cards.length - 1; i >= 0; i--) {
+          if (tile.contains(cards[i]) || cards[i].contains(tile)) { cards.splice(i, 1); }
+        }
+        const match = name === undefined ? hasName || nested || receipt || values.some(value => /^PDF$/i.test(value))
+          : hasName ? this.draftTileMatches(description, name) : nested || receipt === name;
+        if (match) { cards.push(tile); }
+      }
       return cards;
     }
 
@@ -2719,6 +2807,18 @@
       const name = file.name.normalize();
       const existingNodes = new Set();
       const beforeCount = this.pdfCards(scope, editor, name, existingNodes).length;
+      const initialPreviews = new Set(this.geminiFilePreviews(scope));
+      const seenUploading = new WeakSet();
+      const tooltipReaders = new Map();
+      const busy = '[aria-busy="true"], [role="progressbar"], progress, mat-progress-spinner';
+      const geminiBusy = busy + ', mat-spinner, [class*="spinner" i], [data-test-id*="progress" i], [data-test-id*="loading" i], svg animateTransform, svg animate';
+      const hasProgress = tile => [tile, ...tile.querySelectorAll(geminiBusy)].some(el => {
+        if (!el.matches(geminiBusy)) { return false; }
+        // A decorative spinner can be visible on screen with aria-hidden=true.
+        const visual = el.ownerSVGElement || el;
+        return visual.checkVisibility ? visual.checkVisibility({ opacityProperty: true, visibilityProperty: true })
+          : this.controlIsVisible(visual);
+      });
       const alerts = () => [
         ...document.querySelectorAll('[role="alert"], [role="status"], [aria-live="assertive"]'),
         ...scope.querySelectorAll('[class*="error" i], [data-state="error"], [data-status="failed"], [data-testid*="error" i]'),
@@ -2734,12 +2834,45 @@
         if (this.pdfScope(input) !== scope) { return { error: '网页编辑区已切换，请检查 PDF 附件后重试。' }; }
         if (alerts().some(node => priorAlerts.get(node) !== alertText(node) && failure.test(alertText(node))
           && this.controlIsVisible(node))) { return { error: '网页报告 PDF 上传失败，请查看网页错误提示后重试。' }; }
+        const previews = this.geminiFilePreviews(scope).filter(tile => !initialPreviews.has(tile));
+        if (previews.length > 1) { return { error: '本轮新增了多个附件，无法确定要发送的 PDF。请检查网页草稿。' }; }
+        const preview = previews[0];
+        if (preview) {
+          recognition.observedDraft = true;
+          const { text, labels } = this.geminiPreviewDescription(preview);
+          const values = labels.concat(text);
+          if (failure.test(values.join(' '))) { return { error: '网页报告 PDF 上传失败，请检查附件后重试。' }; }
+          if (hasProgress(preview)) {
+            seenUploading.add(preview);
+            recognition.lastState = 'processing';
+            return { pending: true, identifying: !this.draftTileMatches({ labels, text }, name) };
+          }
+          let revealed = '';
+          if (!values.some(value => /\.pdf$/i.test(value) || /^z[0-9a-f]{6}$/i.test(value))) {
+            if (!tooltipReaders.has(preview)) { tooltipReaders.set(preview, this.probeGeminiFilename(preview)); }
+            revealed = tooltipReaders.get(preview).read();
+            if (revealed) { labels.push(revealed); }
+          }
+          const explicitNames = labels.concat(text).filter(value => /\.pdf$/i.test(value) || /^z[0-9a-f]{6}$/i.test(value));
+          if (explicitNames.length && !this.draftTileMatches({ text, labels }, name)) {
+            return { error: '网页新附件的文件名与本轮 PDF 不一致，请检查附件后重试。' };
+          }
+          // With a hover-only name, Gemini still changes this same component
+          // from an upload spinner into a PDF tile. Require both states.
+          const onlyTypeAndControls = text.some(value => /^PDF$/i.test(value)) && text.every(value =>
+            /^(?:PDF|[x×✕✖]|close|cancel|remove|delete|clear|关闭|移除|删除)$/i.test(value));
+          if (revealed === name || (!explicitNames.length && seenUploading.has(preview) && onlyTypeAndControls)) {
+            this.geminiPdfReceipts ??= new WeakMap();
+            this.geminiPdfReceipts.set(preview, name);
+          }
+        }
         const current = this.pdfCards(scope, input, name).filter(node => this.controlIsVisible(node));
         const fresh = current.filter(node => !existingNodes.has(node));
         recognition.matchingCards = fresh.length;
         if (current.length <= beforeCount || !fresh.length) {
           if (this.usesShortPdfName() && this.pdfCards(scope, input).some(node =>
             !existingNodes.has(node) && this.controlIsVisible(node))) { recognition.observedDraft = true; }
+          if (preview) { recognition.lastState = 'identifying'; return { identifying: true }; }
           return null;
         }
         recognition.observedDraft = true;
@@ -2756,7 +2889,6 @@
           }
           if (/\b(?:uploading|pending|processing|scanning|loading)\b|上传中|正在上传|处理中|正在处理/i.test(evidence)) { pending = true; }
         }
-        const busy = '[aria-busy="true"], [role="progressbar"], progress, mat-progress-spinner';
         if (pending || [...scope.querySelectorAll(busy)].some(el => this.controlIsVisible(el))) {
           recognition.lastState = 'processing';
           return { pending: true };
@@ -2771,7 +2903,7 @@
           throw new Error('Gemini 草稿已出现 PDF，但文件名尚未核对成功。请检查网页中的附件并手动发送本轮问题。');
         }
         if (!match) { return false; }
-        await this.notifySidebar('已确认本轮 PDF 文件卡。');
+        await this.notifySidebar(match.identifying ? '网页已出现附件，正在等待 PDF 上传完成并核对文件名…' : '已确认本轮 PDF 文件卡。');
         let readySince = null;
         const result = await this.waitForValue(() => {
           const state = inspect();
@@ -2779,12 +2911,18 @@
           if (!state?.ready) { readySince = null; return null; }
           readySince ??= Date.now();
           return Date.now() - readySince >= 750 ? state : null;
-        }, 60000);
+        }, this.config.name === 'Gemini' ? 120000 : 60000);
         if (result?.error) { throw new Error(result.error); }
+        if (!result && recognition.lastState === 'identifying') { throw new Error('网页附件已出现，但还无法核对本轮 PDF，请检查草稿中的文件名。'); }
         if (!result) { throw new Error('PDF 文件卡已出现，但未确认上传完成，请检查网页附件状态。'); }
         return true;
       };
-      const channel = await this.deliverTransfer(transfer, editor, this.attachmentFileInput(scope, editor, file.type), confirmed, taskId, { pdf: true });
+      let channel;
+      try {
+        channel = await this.deliverTransfer(transfer, editor, this.attachmentFileInput(scope, editor, file.type), confirmed, taskId, { pdf: true });
+      } finally {
+        for (const probe of tooltipReaders.values()) { probe.release(); }
+      }
       if (!channel) { throw new Error('未确认与本轮文件名匹配的 PDF 附件，已停止投递。请先检查网页附件状态。'); }
       if (this.currentTaskId !== taskId) { throw new Error('PDF 任务已取消。'); }
       await this.notifySidebar('PDF 已就绪。');
