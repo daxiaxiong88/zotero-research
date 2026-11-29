@@ -4,11 +4,24 @@ const path = require('node:path');
 
 const asset = name => fs.readFileSync(path.join(__dirname, '..', name), 'utf8');
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jZ1kAAAAASUVORK5CYII=';
+// A blank one-page PDF. The binary header exercises lossless File reconstruction.
+const PDF_BYTES = Buffer.from([
+  '%PDF-1.4', '%\xe2\xe3\xcf\xd3', '1 0 obj', '<< /Type /Catalog /Pages 2 0 R >>', 'endobj',
+  '2 0 obj', '<< /Type /Pages /Kids [3 0 R] /Count 1 >>', 'endobj', '3 0 obj',
+  '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> >>', 'endobj',
+  'xref', '0 4', '0000000000 65535 f ', '0000000015 00000 n ', '0000000064 00000 n ',
+  '0000000121 00000 n ', 'trailer', '<< /Size 4 /Root 1 0 R >>', 'startxref', '209', '%%EOF', '',
+].join('\n'), 'latin1');
+const PDF_NAME = '合成文献 (1).pdf';
+const PDF_QUESTION = '这份 PDF 有几页？';
 
 // All URLs are intercepted: this is a browser-engine integration fixture, not
 // a test against a logged-in ChatGPT account. Only the site and GM API are fake;
 // the sidebar, relay store, userscript, FileList, streams and renderer are real.
 for (const scenario of [
+  { provider: 'chatgpt', upload: 'file', pdf: 'ready' },
+  { provider: 'gemini', upload: 'paste', pdf: 'ready' },
+  { provider: 'chatgpt', upload: 'file', pdf: 'failed' },
   { provider: 'chatgpt', upload: 'file' },
   { provider: 'chatgpt', upload: 'drag' },
   { provider: 'chatgpt', upload: 'file', capture: 'terminal', actions: 'none', layout: 'turn-wrapper' },
@@ -28,7 +41,9 @@ for (const scenario of [
   { provider: 'gemini', upload: 'paste', capture: 'dom-pulse', fault: 'background-held-acks' },
   { provider: 'gemini', upload: 'paste', capture: 'xhr-dom', fault: 'background-retry' },
 ]) {
-test(`${scenario.provider}/${scenario.upload}/${scenario.capture || 'dom'}/${scenario.layout || 'standard'}/${scenario.fault || 'normal'}: image → one send → complete sidebar math`, async ({ context }) => {
+const outcome = scenario.pdf === 'failed' ? 'PDF upload failure → sidebar error without sending'
+  : scenario.pdf ? 'PDF processing → one send → sidebar answer' : 'image → one send → complete sidebar math';
+test(`${scenario.provider}/${scenario.upload}/${scenario.capture || 'dom'}/${scenario.layout || 'standard'}/${scenario.fault || 'normal'}: ${outcome}`, async ({ context }) => {
   test.setTimeout(65000);
   const sidebar = await context.newPage();
   const web = await context.newPage();
@@ -49,7 +64,7 @@ test(`${scenario.provider}/${scenario.upload}/${scenario.capture || 'dom'}/${sce
   for (const script of ['relay.js', 'katex.min.js', 'markdown.js', 'panel.js']) {
     await sidebar.addScriptTag({ content: asset('addon/content/' + script) });
   }
-  await sidebar.evaluate(scenario => {
+  await sidebar.evaluate(({ scenario, pdf }) => {
     window.clockOffset = 0;
     window.store = ZoteroResearchRelay.createRelayStore({ now: () => Date.now() + clockOffset });
     window.expireFirstProgress = scenario.fault === 'relay-timeout';
@@ -58,6 +73,10 @@ test(`${scenario.provider}/${scenario.upload}/${scenario.capture || 'dom'}/${sce
     const host = document.createElement('div'); host.style.width = '360px'; document.body.append(host);
     window.panel = ZoteroResearchPanel.mount(host, {
       relay: store, getProvider: () => scenario.provider, retrieveEvidence: async () => [],
+      async getWebPDFAttachment(key) {
+        if (key !== 'PDF00001') throw Error('Unexpected attachment key: ' + key);
+        return pdf;
+      },
       loadChatSession: async () => ({ messages: [] }), saveChatSession: async () => {},
     });
     panel.setContext({ item_key: 'BROWSER1', attachment_key: 'PDF00001', library_id: 1, title: 'Browser regression fixture' });
@@ -70,7 +89,7 @@ test(`${scenario.provider}/${scenario.upload}/${scenario.capture || 'dom'}/${sce
       });
       rendered.observe(host, { childList: true, subtree: true, characterData: true });
     }
-  }, scenario);
+  }, { scenario, pdf: { type: 'file', mediaType: 'application/pdf', name: PDF_NAME, data: PDF_BYTES.toString('base64') } });
   await web.exposeFunction('relayRequest', payload => sidebar.evaluate(async value => {
     if (value.action === 'poll') return store.poll(value, 500);
     const result = store[value.action](value);
@@ -115,6 +134,7 @@ test(`${scenario.provider}/${scenario.upload}/${scenario.capture || 'dom'}/${sce
     window.GM_xmlhttpRequest = options => {
       let cancelled = false;
       const payload = JSON.parse(options.data);
+      if (payload.action === 'connect') window.fixtureCapabilities = payload.capabilities;
       const dropCallback = ['lost-callback', 'background-retry'].includes(scenario.fault) && !dropped
         && payload.action === 'update' && payload.text && !payload.isDone;
       if (dropCallback) dropped = true;
@@ -163,14 +183,43 @@ test(`${scenario.provider}/${scenario.upload}/${scenario.capture || 'dom'}/${sce
         : '<article><div data-message-author-role="assistant" data-message-id="old">旧回答不能串入本轮</div><button aria-label="Copy">Copy</button></article>';
       document.body.innerHTML = '<main>' + old + '</main><div id="composer-shell"><div id="cards"></div>'
         + '<form><div class="input-editor"><rich-textarea><div class="textarea" id="prompt-textarea" contenteditable="true" style="min-height:30px"></div></rich-textarea></div>'
-        + (scenario.upload === 'file' ? '<input type="file" accept="image/*" hidden>' : '')
+        + (scenario.pdf ? '<div id="pdf-cards"></div>' : '')
+        + (scenario.upload === 'file' ? '<input type="file" accept="' + (scenario.pdf ? 'application/pdf' : 'image/*') + '" hidden>' : '')
         + '<button type="button" class="send-button" data-testid="send-button" disabled>Send</button></form></div>';
       const input = document.querySelector('#prompt-textarea');
       const send = document.querySelector('[data-testid="send-button"]');
       let textReady = false, imageReady = false;
       window.uploads = 0; window.sends = 0; window.imagePastes = 0;
-      input.addEventListener('input', () => { textReady = !!input.textContent; send.disabled = !(textReady && imageReady); });
-      const acceptUpload = files => {
+      // PDF sites may enable Send as soon as text is present, even with an upload in flight.
+      const updateSend = () => { send.disabled = !textReady || (!scenario.pdf && !imageReady); };
+      input.addEventListener('input', () => { textReady = !!input.textContent; updateSend(); });
+      window.pdfReceipt = { files: [], state: 'absent', sends: [] };
+      const acceptUpload = async files => {
+        if (scenario.pdf) {
+          if (!(files instanceof FileList) || files.length !== 1 || !(files[0] instanceof File)) {
+            throw Error('Expected one native PDF File in a FileList');
+          }
+          const file = files[0];
+          const card = document.createElement('div');
+          card.className = 'file-card';
+          card.textContent = file.name;
+          const progress = document.createElement('progress');
+          card.append(progress);
+          document.querySelector('#pdf-cards').append(card);
+          pdfReceipt.state = 'processing';
+          pdfReceipt.files.push({ name: file.name, type: file.type, bytes: Array.from(new Uint8Array(await file.arrayBuffer())) });
+          setTimeout(() => {
+            progress.remove();
+            if (scenario.pdf === 'failed') {
+              const alert = document.createElement('span');
+              alert.setAttribute('role', 'alert');
+              alert.textContent = 'Upload failed';
+              card.append(alert);
+            }
+            pdfReceipt.state = scenario.pdf;
+          }, 3000);
+          return;
+        }
         if (!(files instanceof FileList) || files[0]?.type !== 'image/png') throw Error('Not a native image FileList');
         window.uploads++;
         setTimeout(() => {
@@ -190,7 +239,7 @@ test(`${scenario.provider}/${scenario.upload}/${scenario.capture || 'dom'}/${sce
           if (scenario.upload === 'paste') { event.preventDefault(); acceptUpload(files); }
         } else if (!gemini && event.clipboardData?.getData('text/plain')) {
           event.preventDefault();
-          setTimeout(() => { input.textContent = event.clipboardData.getData('text/plain'); textReady = true; send.disabled = !imageReady; }, 100);
+          setTimeout(() => { input.textContent = event.clipboardData.getData('text/plain'); textReady = true; updateSend(); }, 100);
         }
       });
       document.querySelector('input[type=file]')?.addEventListener('change', event => acceptUpload(event.target.files));
@@ -204,7 +253,20 @@ test(`${scenario.provider}/${scenario.upload}/${scenario.capture || 'dom'}/${sce
           overlay.addEventListener('dragleave', () => overlay.remove());
         }, 50);
       });
+      if (scenario.pdf) {
+        input.addEventListener('keydown', event => {
+          if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); send.click(); }
+        });
+        send.form.addEventListener('submit', event => { event.preventDefault(); send.click(); });
+      }
       send.addEventListener('click', () => {
+        if (scenario.pdf) {
+          pdfReceipt.sends.push({
+            state: pdfReceipt.state,
+            name: document.querySelector('#pdf-cards .file-card')?.textContent,
+            prompt: input.textContent,
+          });
+        }
         window.sends++; send.disabled = true;
         // A slow UI acknowledgement must not produce a premature manual-send notice.
         setTimeout(() => {
@@ -278,16 +340,35 @@ test(`${scenario.provider}/${scenario.upload}/${scenario.capture || 'dom'}/${sce
     await expect.poll(() => sidebar.evaluate(() => store._pollWaiters.length)).toBe(1);
   }
   const input = sidebar.locator('[data-testid="webai-chat-input"]');
-  await input.fill('解释这张图和公式，并保留最后的结论。');
-  await input.evaluate((element, png) => {
-    const transfer = new DataTransfer();
-    transfer.items.add(new File([Uint8Array.from(atob(png), value => value.charCodeAt(0))], 'screenshot.png', { type: 'image/png' }));
-    const event = new Event('paste', { bubbles: true, cancelable: true });
-    Object.defineProperty(event, 'clipboardData', { value: transfer });
-    element.dispatchEvent(event);
-  }, PNG);
-  await expect(sidebar.locator('.zrp-image-chip')).toBeVisible();
+  if (scenario.pdf) {
+    await sidebar.getByTestId('attach-pdf').check();
+    await input.fill(PDF_QUESTION);
+  } else {
+    await input.fill('解释这张图和公式，并保留最后的结论。');
+    await input.evaluate((element, png) => {
+      const transfer = new DataTransfer();
+      transfer.items.add(new File([Uint8Array.from(atob(png), value => value.charCodeAt(0))], 'screenshot.png', { type: 'image/png' }));
+      const event = new Event('paste', { bubbles: true, cancelable: true });
+      Object.defineProperty(event, 'clipboardData', { value: transfer });
+      element.dispatchEvent(event);
+    }, PNG);
+    await expect(sidebar.locator('.zrp-image-chip')).toBeVisible();
+  }
   await input.press('Enter');
+  if (scenario.pdf) {
+    expect(await web.evaluate(() => window.fixtureCapabilities)).toEqual(expect.arrayContaining(['pdf-upload']));
+    await expect.poll(() => web.evaluate(() => pdfReceipt.files), { timeout: 20000 })
+      .toEqual([{ name: PDF_NAME, type: 'application/pdf', bytes: [...PDF_BYTES] }]);
+    if (scenario.pdf === 'failed') {
+      await expect(sidebar.locator('.zrp-message-assistant .zrp-error-inline')).toContainText(/失败|出错|upload failed/i, { timeout: 15000 });
+      await expect(input).toBeEnabled();
+      await expect.poll(() => web.evaluate(() => __ZRA_TEST__.connector.currentTaskId)).toBe(null);
+      expect(await web.evaluate(() => ({ state: pdfReceipt.state, sends }))).toEqual({ state: 'failed', sends: 0 });
+      expect(errors).toEqual([]);
+      await sidebar.evaluate(() => { panel.destroy(); store.destroy(); });
+      return;
+    }
+  }
   if (scenario.fault === 'background-held-acks') {
     await expect(sidebar.locator('.zrp-message-assistant')).toContainText('文'.repeat(1601), { timeout: 25000 });
     expect(await sidebar.evaluate(() => events.some(event => event.type === 'answer'))).toBe(false);
@@ -352,9 +433,16 @@ test(`${scenario.provider}/${scenario.upload}/${scenario.capture || 'dom'}/${sce
     expect(await sidebar.evaluate(() => events.some(event => event.type === 'answer' && event.error))).toBe(true);
     await expect(sidebar.getByText('网页联动失败；请查看上方提示。')).toHaveCount(0);
   }
-  expect(result.notices).toEqual([]);
+  if (!scenario.pdf) expect(result.notices).toEqual([]);
   expect(result.scroll).toBeLessThanOrEqual(result.width + 1);
-  expect(await web.evaluate(() => ({ uploads, sends, imagePastes }))).toEqual({ uploads: 1, sends: 1, imagePastes: scenario.upload === 'file' ? 0 : 1 });
+  if (scenario.pdf) {
+    await expect(sidebar.locator('.zrp-message-assistant')).toContainText('完整回答的最后一句。');
+    const receipt = await web.evaluate(() => pdfReceipt);
+    expect(receipt.files).toHaveLength(1);
+    expect(receipt.sends).toEqual([{ state: 'ready', name: PDF_NAME, prompt: expect.stringContaining(PDF_QUESTION) }]);
+  } else {
+    expect(await web.evaluate(() => ({ uploads, sends, imagePastes }))).toEqual({ uploads: 1, sends: 1, imagePastes: scenario.upload === 'file' ? 0 : 1 });
+  }
   await expect(web.locator('#drop-overlay')).toHaveCount(0);
   expect(await web.evaluate(() => notices.filter(text => /失败|未能|手动/.test(text)))).toEqual([]);
   expect(errors).toEqual([]);
