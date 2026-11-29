@@ -1770,6 +1770,208 @@ test('Gemini send baseline counts each nested user turn once', (t) => {
   assert.equal(c.conversationAdvanced(baseline), false, 'remounting a nested content node is not a new turn');
 });
 
+test('hidden Gemini click waits for the late user turn without asking for a second send', async t => {
+  const api = setup(undefined, '<main><user-query>历史</user-query></main><form><rich-textarea>'
+    + '<div class="textarea" contenteditable="true"></div></rich-textarea><button class="send-button">Send</button></form>',
+    w => { Object.defineProperty(w.document, 'hidden', { value: true }); });
+  t.after(() => api.window.close());
+  const c = api.connector;
+  c.isRunning = true;
+  c.waitForValue = async check => check() || null;
+  const doc = api.window.document;
+  const notices = [];
+  c.notifySidebar = async message => notices.push(message);
+  api.window.Element.prototype.getBoundingClientRect = () => ({ width: 80, height: 30 });
+  let clicks = 0;
+  doc.querySelector('button').addEventListener('click', event => { event.preventDefault(); clicks++; });
+  c.fillInput = async (_, text) => { doc.querySelector('.textarea').textContent = text; return true; };
+  await c.executeTask({ id: 'hidden-click', messages: [{ type: 'text', text: '问题' }] });
+  assert.equal(c.lastTask.phase, 'waiting-send-confirmation');
+  assert.equal(c.awaitingManualSend, false);
+  assert.equal(c.lastTask.sendAcknowledged, false);
+  assert.deepEqual(notices, []);
+  const main = doc.querySelector('main');
+  main.innerHTML = main.innerHTML; // Gemini can redraw history while the click is pending.
+  c.sampleGeminiAnswer();
+  assert.equal(c.lastTask.sendAcknowledged, false);
+  main.insertAdjacentHTML('beforeend', '<user-query>问题</user-query>');
+  c.sampleGeminiAnswer();
+  assert.equal(c.lastTask.sendAcknowledged, true);
+  assert.equal(c.lastTask.phase, 'waiting-answer');
+  main.insertAdjacentHTML('beforeend', '<model-response><message-content>回答</message-content></model-response>');
+  c.sampleGeminiAnswer();
+  assert.equal(c.accumulatedText, '回答');
+  assert.equal(c.lastTask.phase, 'receiving');
+  assert.equal(clicks, 1);
+});
+
+for (const tree of ['light', 'shadow']) {
+  test('Gemini clicks the native send button inside the ' + tree + ' host only when enabled', async t => {
+    const api = setup(undefined, '<main></main><form><rich-textarea><div class="textarea">问题</div></rich-textarea>'
+      + '<gem-icon-button class="send-button"></gem-icon-button></form>');
+    t.after(() => api.window.close());
+    const c = api.connector;
+    c.currentTaskId = 'native-send'; c.lastTask = { id: c.currentTaskId }; c.isRunning = true;
+    const doc = api.window.document;
+    api.window.Element.prototype.getBoundingClientRect = () => ({ width: 80, height: 30 });
+    const host = doc.querySelector('gem-icon-button');
+    const root = tree === 'light' ? host : host.attachShadow({ mode: 'open' });
+    root.innerHTML = '<button type="button" disabled aria-label="Send message">Send</button>';
+    const button = root.querySelector('button');
+    let nativeClicks = 0, hostClicks = 0;
+    host.addEventListener('click', event => { if (event.composedPath()[0] === host) hostClicks++; });
+    button.addEventListener('click', () => {
+      nativeClicks++;
+      doc.querySelector('main').innerHTML = '<user-query>问题</user-query>';
+    });
+    c.waitForCondition = async check => {
+      assert.equal(check(), null, 'the component is mounted but the native button is disabled');
+      button.disabled = false;
+      host.setAttribute('aria-disabled', 'true');
+      assert.equal(check(), null, 'the host disables the inner button');
+      host.removeAttribute('aria-disabled');
+      button.setAttribute('aria-label', 'Stop generating');
+      assert.equal(c.hasStreamingControl(doc.querySelector('form')), true);
+      assert.equal(check(), null, 'never click a Stop button');
+      button.setAttribute('aria-label', 'Send message');
+      return check();
+    };
+    c.waitForValue = async check => check();
+    await c.handleSend(c.config.input.send, c.config.input.message);
+    assert.deepEqual([nativeClicks, hostClicks], [1, 0]);
+    assert.equal(c.lastTask.send.buttonBefore.tag, 'button');
+    assert.equal(c.lastTask.send.acknowledgement, 'new-user-turn');
+  });
+}
+
+test('Gemini does not click a native send button that turns into Stop on mouseup', async t => {
+  const api = setup(undefined, '<form><rich-textarea><div class="textarea">问题</div></rich-textarea>'
+    + '<gem-icon-button class="send-button"><button type="button">Send</button></gem-icon-button></form>');
+  t.after(() => api.window.close());
+  const c = api.connector;
+  c.currentTaskId = 'changing-button'; c.lastTask = { id: c.currentTaskId }; c.isRunning = true;
+  api.window.Element.prototype.getBoundingClientRect = () => ({ width: 80, height: 30 });
+  const button = api.window.document.querySelector('button');
+  button.addEventListener('mouseup', () => button.setAttribute('aria-label', 'Stop generating'));
+  let clicks = 0;
+  button.addEventListener('click', () => clicks++);
+  await assert.rejects(c.handleSend(c.config.input.send, c.config.input.message), /发送按钮已切换/);
+  assert.equal(clicks, 0);
+  assert.equal(c.lastTask.send.clicked, false);
+});
+
+test('Gemini DOM-only wake finishes a stable tail when both terminal controls arrive', async t => {
+  const api = setup(undefined, '<main></main><form><rich-textarea><div class="textarea"></div></rich-textarea>'
+    + '<button aria-label="Stop generating"></button></form>', w => {
+    Object.defineProperty(w.document, 'hidden', { value: true });
+    w.setTimeout = w.setInterval = () => 1;
+  });
+  t.after(() => api.window.close());
+  const c = api.connector;
+  c.isRunning = c.isConnected = c.supportsDomWake = true;
+  c.currentTaskId = 'hidden-tail';
+  c.lastTask = { id: c.currentTaskId };
+  c.captureGeminiTurn();
+  let now = Date.now();
+  api.window.Date.now = () => now;
+  const doc = api.window.document;
+  doc.querySelector('main').innerHTML = '<user-query>问题</user-query><model-response><message-content></message-content></model-response>';
+  const body = doc.querySelector('message-content');
+  body.textContent = '甲'.repeat(1323);
+  const updates = [];
+  let wake;
+  api.window.GM_xmlhttpRequest = options => {
+    const payload = JSON.parse(options.data);
+    if (payload.action === 'domWake') wake = options;
+    else { updates.push(payload); queueMicrotask(() => reply(options, { ok: true })); }
+    return { abort() {} };
+  };
+  c.domWatchInterval = 1;
+  const running = c.startDomWake();
+  const sample = async ms => { now += ms; reply(wake, { ok: true }); await settleBrowser(); };
+  await sample(2000);
+  await sample(24000);
+  assert.equal(updates.some(u => u.isDone), false, 'a long pause under Stop is still partial');
+  body.textContent += '乙'.repeat(982);
+  await sample(2000);
+  body.parentElement.insertAdjacentHTML('beforeend', '<message-actions><button aria-label="Copy response"></button></message-actions>');
+  doc.querySelector('form button').setAttribute('aria-label', 'Microphone');
+  body.parentElement.setAttribute('aria-busy', 'true');
+  await sample(2000);
+  assert.equal(updates.some(u => u.isDone), false, 'busy vetoes both controls');
+  body.parentElement.removeAttribute('aria-busy');
+  c.proxy.activeRequests.set(c.currentTaskId, 1);
+  await sample(2000);
+  assert.equal(updates.some(u => u.isDone), false, 'an open request vetoes both controls');
+  c.proxy.activeRequests.delete(c.currentTaskId);
+  await sample(100);
+  assert.deepEqual(updates.filter(u => u.isDone).map(u => u.text), [body.textContent]);
+  await running;
+  assert.equal(c.currentTaskId, null);
+});
+
+for (const [path, response] of [
+  ['progress', { error: 'TASK_FINISHED' }],
+  ['heartbeat', { error: 'UNKNOWN_TASK' }],
+  ['domWake', { error: 'TASK_FINISHED' }],
+  ['notice', { error: 'TASK_CLOSED', complete: true }],
+  ['failure', { error: 'TASK_FINISHED' }],
+  ['progress', { ok: true, complete: true }],
+]) {
+  test('terminal ' + path + ' reply releases the old task and claims the next: ' + JSON.stringify(response), async t => {
+    const api = setup();
+    t.after(() => api.window.close());
+    const c = api.connector;
+    c.isRunning = c.isConnected = c.supportsHeartbeat = c.supportsDomWake = true;
+    c.hasLock = () => true;
+    c.currentTaskId = 'old';
+    c.accumulatedText = '回答';
+    c.domWatchInterval = 1;
+    const actions = [];
+    c.executeTask = task => { c.currentTaskId = task.id; };
+    api.window.GM_xmlhttpRequest = options => {
+      const { action } = JSON.parse(options.data);
+      if (action === 'connect') return { abort() {} }; // Ignore the fixture's startup handshake.
+      actions.push(action);
+      queueMicrotask(() => reply(options, action === 'poll' ? { task: { id: 'next' } } : response));
+      return { abort() {} };
+    };
+    if (path === 'progress') await c.performUpdate();
+    if (path === 'heartbeat') await c.sendHeartbeat();
+    if (path === 'domWake') await c.startDomWake();
+    if (path === 'notice') await c.notifySidebar('上传已就绪');
+    if (path === 'failure') await c.reportFailure('网页生成失败');
+    await settleBrowser();
+    assert.equal(c.currentTaskId, 'next');
+    assert.equal(c.isSendingUpdate, false);
+    assert.equal(c.domWatchInterval, null);
+    assert.deepEqual(actions, [path === 'domWake' ? 'domWake' : 'update', 'poll']);
+  });
+}
+
+test('a recoverable heartbeat retains the task and a late terminal notice cannot release a replacement', async t => {
+  const api = setup();
+  t.after(() => api.window.close());
+  const c = api.connector;
+  c.currentTaskId = 'expired'; c.isRunning = c.isConnected = c.supportsHeartbeat = true;
+  c.accumulatedText = '部分回答';
+  let flushed = 0, notice;
+  c.flushData = () => flushed++;
+  api.window.GM_xmlhttpRequest = options => {
+    if (JSON.parse(options.data).heartbeat) queueMicrotask(() => reply(options, { ok: true, complete: true, recoverable: true }));
+    else notice = options;
+    return { abort() {} };
+  };
+  await c.sendHeartbeat();
+  assert.equal(c.currentTaskId, 'expired');
+  assert.equal(flushed, 1);
+  const pending = c.notifySidebar('状态');
+  c.currentTaskId = 'replacement';
+  reply(notice, { error: 'TASK_FINISHED' });
+  await pending;
+  assert.equal(c.currentTaskId, 'replacement');
+});
+
 for (const effect of ['repeated-prompt', 'cancelled']) {
   test(`Gemini send confirmation handles ${effect}`, async (t) => {
     const api = setup('https://gemini.google.com/app', '<body><main><user-query><div class="query-text">问题</div></user-query></main>'

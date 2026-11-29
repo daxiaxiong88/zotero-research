@@ -1855,6 +1855,16 @@
       this.recordDiagnostic('reset-' + reason);
     }
 
+    releaseTerminatedTask(id, response) {
+      if (this.currentTaskId !== id || !id || response?.error === 'SESSION_EXPIRED') { return false; }
+      const closed = ['TASK_FINISHED', 'TASK_CLOSED', 'UNKNOWN_TASK'].includes(response?.error);
+      if (!closed && !(response?.complete === true && !response.recoverable)) { return false; }
+      this.isSendingUpdate = false;
+      this.resetTaskState(closed ? response.error.toLowerCase() : 'relay-completed');
+      this.startPolling();
+      return true;
+    }
+
     onNewData(text, isDone, source = 'unknown') {
       if (!this.isRunning) { return; }
       const rawText = String(text || '');
@@ -1889,6 +1899,10 @@
       else if (networkData) { this.lastDataSource = 'network'; }
       else if (source === 'dom' && this.lastDataSource !== 'network') { this.lastDataSource = 'dom'; }
       if (stableText === this.accumulatedText && nextDone === this.doneSignal) { return; }
+      if (networkData && stableText && this.config.name === 'Gemini' && this.manualBaseline && this.lastTask?.send?.clicked) {
+        this.lastTask.sendAcknowledged = true;
+        this.lastTask.send.acknowledgement = 'network-answer';
+      }
       this.clearManualFallback();
       this.accumulatedText = stableText;
       if (this.lastTask) {
@@ -1966,12 +1980,7 @@
           this.handshake({ silent: true });
           return;
         }
-        if (['TASK_CLOSED', 'UNKNOWN_TASK'].includes(response?.error)) {
-          this.isSendingUpdate = false;
-          this.resetTaskState(response.error.toLowerCase());
-          this.startPolling();
-          return;
-        }
+        if (!(doneToSend && response?.ok) && this.releaseTerminatedTask(tid, response)) { return; }
         if (!response?.ok) { throw new Error(response?.error || 'Zotero 未确认收到回答'); }
         this.isSendingUpdate = false;
         if (doneToSend) {
@@ -2047,12 +2056,11 @@
           this.lastTask.lastHeartbeatComplete = response.complete === true;
         }
         this.recordDiagnostic('heartbeat-response');
+        if (this.releaseTerminatedTask(id, response)) { return; }
         if (response.complete && response.recoverable) {
           // A suspended page can resume after the sidebar timeout. Re-deliver
           // captured text only; never re-upload or re-send the model prompt.
           if (this.accumulatedText) { this.hasPendingData = true; this.flushData(); }
-        } else if (response.complete) {
-          this.resetTaskState('relay-completed'); this.isSendingUpdate = false; this.startPolling();
         } else if (this.domWatchInterval || this.cancelGeminiCompletion || this.cancelChatGPTCompletion) {
           this.startDomWake();
           if (this.config.name === 'Gemini') {
@@ -2191,8 +2199,9 @@
           await this.reportFailure('未能确认网页 AI 发送；请手动点击发送按钮。');
           return;
         }
-        this.lastTask.sendAcknowledged = !this.awaitingManualSend;
-        this.setTaskPhase(this.awaitingManualSend ? 'waiting-manual-send' : 'waiting-answer');
+        this.lastTask.sendAcknowledged = !this.manualBaseline && !this.awaitingManualSend;
+        this.setTaskPhase(this.awaitingManualSend ? 'waiting-manual-send'
+          : this.manualBaseline ? 'waiting-send-confirmation' : 'waiting-answer');
         if (this.config.output?.type === 'dom' || ['ChatGPT', 'Gemini'].includes(this.config.name)) { this.startDomWatcher(); }
         this.isSendingUpdate = false;
         this.flushData();
@@ -2206,10 +2215,11 @@
     async reportFailure(message) {
       const id = this.currentTaskId;
       try {
-        await gmRequest({
+        const response = await gmRequest({
           action: 'update', id, text: this.accumulatedText || '', isDone: true, failed: message,
           sessionSecret: this.sessionSecret,
         }, 8000).promise;
+        if (this.releaseTerminatedTask(id, response)) { return; }
       } catch (_) { /* the sidebar shows its pending state if the bridge is gone */ }
       if (this.currentTaskId !== id) { return; }
       setStatus('本次中继失败：' + message);
@@ -3483,7 +3493,7 @@
     }
 
     controlIsVisible(control) {
-      for (let node = control; node?.nodeType === 1; node = node.parentElement) {
+      for (let node = control; node?.nodeType === 1; node = node.parentElement || node.getRootNode().host) {
         const style = window.getComputedStyle(node);
         if (node.hidden || node.hasAttribute('inert') || node.getAttribute('aria-hidden') === 'true'
           || style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse'
@@ -3523,9 +3533,20 @@
           || icon.textContent.trim() === 'stop') && this.controlIsVisible(icon));
     }
 
+    geminiSendButtons(scope, selector = this.config.input.send) {
+      return Array.from(scope.querySelectorAll(selector), host => {
+        if (host.matches('button')) { return host; }
+        return host.shadowRoot?.querySelector('button') || host.querySelector('button')
+          || (host.matches('[role="button"]:not(gem-icon-button)') ? host : null);
+      }).filter(Boolean);
+    }
+
     hasStreamingControl(root = document) {
       let controls = [];
       try { controls = [...root.querySelectorAll('button, [role="button"]')]; } catch { }
+      if (root && this.config.name === 'Gemini') {
+        controls.push(...this.geminiSendButtons(root, 'gem-icon-button.send-button'));
+      }
       return controls.some((control) => this.controlIsVisible(control) && this.isStreamingStopControl(control));
     }
 
@@ -3576,6 +3597,7 @@
       let clicked = false;
       let buttonWasStreaming = false;
       const sendConfirmed = (button = null) => {
+        if (sendDiagnostic.acknowledgement) { return true; }
         const advanced = this.conversationAdvanced(baseline);
         const requestStarted = (this.proxy?.requestStarts.get(taskId) || 0) > requestStarts;
         const cleared = inputWasCleared();
@@ -3596,17 +3618,27 @@
       };
       let sentButton = null;
       if (typeof send === 'string') {
+        const findButton = () => {
+          const scope = checkAttachments ? this.pdfScope(this.taskEditor()) : gemini ? this.composerWatchScope() : document;
+          if (!scope || !gemini) { return scope && this.findUsable(send, scope); }
+          const buttons = this.geminiSendButtons(scope, send).filter(button => this.controlIsVisible(button));
+          if (buttons.some(button => this.sendButtonAccepted(button))) { return null; }
+          return buttons.find(button => {
+            const disabled = ':disabled, [disabled], [aria-disabled="true"]';
+            return !button.closest(disabled) && !button.getRootNode().host?.closest(disabled)
+              && button.getBoundingClientRect().width > 0;
+          });
+        };
         const ready = await this.waitForCondition(() => {
           if (cancelled()) { return { cancelled: true }; }
           if (gemini ? sendConfirmed() : this.observedManualSend(baseline)) { return { manual: true }; }
-          const scope = checkAttachments ? this.pdfScope(this.taskEditor()) : gemini ? this.composerWatchScope() : document;
-          const button = scope && this.findUsable(send, scope);
-          if (gemini && button && this.sendButtonAccepted(button)) { return null; }
+          const button = findButton();
           return button ? { button } : null;
         }, SEND_BUTTON_WAIT_MS);
         if (cancelled()) { return false; }
         checkDraft();
         if (ready?.manual) {
+          if (gemini) { this.clearManualFallback(); return true; }
           this.manualBaseline = baseline;
           this.awaitingManualSend = true;
           this.startDomWatcher();
@@ -3628,16 +3660,27 @@
         // send would visibly fire only when the tab regains focus.
         setStatus('正在输入并发送…');
         buttonWasStreaming = this.sendButtonAccepted(button);
+        button.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, composed: gemini }));
+        button.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, composed: gemini }));
+        if (cancelled()) { return false; }
+        checkDraft();
+        if (gemini && findButton() !== button) {
+          if (sendConfirmed(button)) { return true; }
+          throw new Error('Gemini 发送按钮已切换或不可用，请检查网页中的本轮对话和草稿。');
+        }
         clicked = true;
         Object.assign(sendDiagnostic, { clicked: true, clickedAt: new Date().toISOString(),
           buttonBefore: { tag: button.localName, testId: button.getAttribute('data-testid'),
             ariaLabel: button.getAttribute('aria-label'), disabled: Boolean(button.disabled) } });
         this.recordDiagnostic('send-click');
-        button.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
-        button.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
-        if (cancelled()) { return false; }
-        checkDraft();
         button.click();
+        if (gemini && document.hidden && !cancelled() && !sendConfirmed(button)) {
+          // The turn can mount well after the click in a background tab.
+          // Let the DOM watcher and relay wakes confirm without another click.
+          this.manualBaseline = baseline;
+          setStatus('已点击发送，正在等待 Gemini 确认…');
+          return true;
+        }
         await this.waitForValue(() => (cancelled() || sendConfirmed(button) ? true : null), 15000);
       } else {
         await this.waitForValue(() => (cancelled() || sendConfirmed() ? true : null), 15000);
@@ -3663,16 +3706,18 @@
 
     /** Push a human-readable notice to the sidebar's pending message. */
     async notifySidebar(message) {
-      if (!this.currentTaskId) { return; }
+      const id = this.currentTaskId;
+      if (!id) { return; }
       try {
-        await gmRequest({
+        const response = await gmRequest({
           action: 'update',
-          id: this.currentTaskId,
+          id,
           text: this.accumulatedText || '',
           isDone: false,
           notice: String(message || '').slice(0, 300),
           sessionSecret: this.sessionSecret,
         }, 5000).promise;
+        this.releaseTerminatedTask(id, response);
       } catch (_) { /* the badge message already tells the user */ }
     }
 
@@ -3871,6 +3916,16 @@
         models: document.querySelectorAll('model-response').length, boundUser: false,
       };
       if (this.lastTask) { this.lastTask.dom = reading; }
+      if (this.manualBaseline) {
+        if (!this.conversationAdvanced(this.manualBaseline)) { reading.waitingFor = 'new-user-boundary'; return; }
+        this.geminiUser = users.at(-1);
+        this.clearManualFallback();
+        if (this.lastTask) {
+          this.lastTask.sendAcknowledged = true;
+          if (this.lastTask.send) { Object.assign(this.lastTask.send, { acknowledgement: 'new-user-turn', newUserTurn: true }); }
+        }
+        this.setTaskPhase('waiting-answer');
+      }
       if (!this.geminiUser?.isConnected) {
         this.geminiUser = users.find(node => !this.geminiBaseline.users.has(node));
       }
@@ -3907,10 +3962,15 @@
         void this.reportFailure((alert.textContent.trim() || 'Gemini 生成失败，请重试。').slice(0, 300));
         return;
       }
-      if (!text) { reading.waitingFor = 'answer-text'; return; }
+      if (!text) {
+        this.geminiStableText = '';
+        reading.waitingFor = 'answer-text';
+        return;
+      }
       if (text !== this.geminiStableText) {
         this.geminiStableText = text;
         this.geminiStableSince = Date.now();
+        this.geminiTextChangedAt = this.geminiStableSince;
         this.onNewData(text, false, 'gemini-dom');
       }
       const directControls = Array.from(controlScope?.querySelectorAll([
@@ -3981,7 +4041,7 @@
       const micReady = !streaming && [...new Set([...micDirect, ...micIcons])]
         .some(node => this.controlIsVisible(node));
       const sendReady = this.geminiSawStop && !streaming && Boolean(composer)
-        && Array.from(composer.querySelectorAll('button.send-button, .send-button button, gem-icon-button.send-button, button[data-testid="send-button"]'))
+        && this.geminiSendButtons(composer, '.send-button, button[data-testid="send-button"]')
           .some(node => this.controlIsVisible(node) && !this.sendButtonAccepted(node));
       const composerReady = (this.geminiSawStop && micReady) || sendReady;
       const transportDone = this.geminiTransportDone === true;
@@ -4005,7 +4065,11 @@
           : (!completeControl && !composerReady) ? 'completion-evidence' : 'answer-busy';
         this.geminiStableSince = Date.now(); return;
       }
-      if (Date.now() - this.geminiStableSince >= 1500) {
+      // With both turn actions and Stop returning to an idle composer, the
+      // unchanged body need not wait another timer tick after the last veto.
+      const stableSince = completeControl && composerReady
+        ? this.geminiTextChangedAt : this.geminiStableSince;
+      if (Date.now() - stableSince >= 1500) {
         reading.waitingFor = '';
         // A resumed composer can precede the final DOM paint. Preserve a
         // longer network snapshot when this rendered body is still its prefix.
@@ -4037,12 +4101,7 @@
             void this.disconnect();
             return;
           }
-          if (reply.error === 'UNKNOWN_TASK' || (reply.complete && !reply.recoverable)) {
-            this.resetTaskState('relay-completed');
-            this.isSendingUpdate = false;
-            this.startPolling();
-            return;
-          }
+          if (this.releaseTerminatedTask(id, reply)) { return; }
           if (!reply.ok) { return; }
           if (this.lastTask) { this.lastTask.domWakeups = (this.lastTask.domWakeups || 0) + 1; }
           if (this.taskStartedAt && Date.now() - this.taskStartedAt > TASK_WAIT_LIMIT_MS) {
