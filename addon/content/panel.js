@@ -683,6 +683,12 @@
       }
     }
 
+    function canKeepPartial(message) {
+      return state.provider === 'gemini' && message && message.pending && message.taskId
+        && message.taskId === state.pendingTaskId && message.content.trim()
+        && typeof relayAdapter.finishPartialTask === 'function';
+    }
+
     function renderMessages() {
       var previousScrollTop = refs.chatMessages.scrollTop;
       clearChildren(refs.chatMessages);
@@ -732,8 +738,12 @@
           article.appendChild(createElement(document, 'pre', { className: 'zrp-message-content' }, plain));
         }
         if (message.pending) {
-          article.appendChild(createElement(document, 'div', { className: 'zrp-hint' },
-            message.notice || '正在生成…'));
+          if (canKeepPartial(message)) {
+            var finish = addButton(article, 'finish-partial', '保留回答并结束等待', 'finish-partial', 'zrp-button zrp-button-quiet');
+            finish.setAttribute('data-task-id', message.taskId);
+          } else {
+            article.appendChild(createElement(document, 'div', { className: 'zrp-hint' }, message.notice || '正在生成…'));
+          }
         }
         if (message.contextNotice) article.appendChild(createElement(document, 'div', { className: 'zrp-hint' }, message.contextNotice));
         if (message.error) article.appendChild(createElement(document, 'div', { className: 'zrp-error-inline' }, message.error));
@@ -766,8 +776,8 @@
       }
       if (state.pendingTaskId) {
         var pending = findAssistantMessage(state.pendingTaskId);
-        setStatus(pending && pending.notice ? pending.notice
-          : (pending && pending.content ? '正在接收网页回答…' : '正在处理网页请求，等待回答…'));
+        var progressStatus = pending && pending.content ? '正在接收网页回答…' : '正在处理网页请求，等待回答…';
+        setStatus(canKeepPartial(pending) ? '已收到 Gemini 回答，正在等待网页确认完成。' : pending?.notice || progressStatus);
       }
       renderControls();
     }
@@ -904,6 +914,7 @@
       var message = findAssistantMessage(event.id);
       if (!message) return;
       if (event.type === 'progress') {
+        if (state.pendingTaskId !== event.id) return;
         message.content = stripWebAIInternalCitations(event.text);
         message.pending = true;
         message.notice = text(event.notice, '') || (message.content ? '' : message.notice);
@@ -925,12 +936,19 @@
           || (event.error ? '未收到完整的网页回答。' : '网页 AI 返回了空回答。');
         message.pending = false;
         message.error = text(event.error, '');
+        if (event.keptPartial) {
+          message.distill = false;
+          message.taskId = null;
+          message.contextNotice = [message.contextNotice, '已手动结束等待，保留的回答可能不完整。'].filter(Boolean).join(' ');
+        }
         if (message.webPdfRequested && !message.error && event.text) {
           var question = state.messages[state.messages.indexOf(message) - 1];
           if (question?.role === 'user') question.contextNotice = '已随本轮发送 PDF';
         }
         if (state.pendingTaskId === event.id) state.pendingTaskId = null;
-        setStatus(message.error ? '网页联动失败；请查看上方提示。' : '回答已接收。');
+        var status = message.error ? '网页联动失败；请查看上方提示。' : '回答已接收。';
+        setStatus(event.keptPartial ? '已保留当前回答，可以继续提问。' : status);
+        renderControls();
         persistSession();
       }
       renderMessages();
@@ -1507,7 +1525,18 @@
       else if (action === 'webai-chat-send') sendMessage(refs.chatInput.value);
       else if (action === 'webai-open') openWebAI();
       else if (action === 'webai-clear') clearChat();
-      else if (action === 'selection-clear') clearSelection();
+      else if (action === 'finish-partial') {
+        var id = target.getAttribute('data-task-id');
+        var message = findAssistantMessage(id);
+        if (id !== state.pendingTaskId || !canKeepPartial(message)) return;
+        var answer = relayAdapter.finishPartialTask(id);
+        if (answer && answer.error === 'UNKNOWN_TASK') {
+          // The relay has already pruned the closed record. Only the displayed snapshot remains.
+          answer = { type: 'answer', id: id, text: message.content, keptPartial: true };
+        }
+        // A newly closed task notifies synchronously. Reconcile an already delivered answer locally.
+        if (answer && state.pendingTaskId === id) onRelayEvent(answer);
+      } else if (action === 'selection-clear') clearSelection();
       else if (action === 'navigate-selection') {
         navigateTo(target.getAttribute('data-attachment-key'), target.getAttribute('data-page'));
       } else if (action === 'distill-note') writeDistillNote(Number(target.getAttribute('data-message-index')));

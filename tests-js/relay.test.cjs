@@ -373,6 +373,42 @@ function timedStore() {
   return { store, advance, timers };
 }
 
+test('keeping a Gemini partial closes ordered retries, heartbeats and DOM wakes while the next task is queued', async () => {
+  const { store, advance } = timedStore();
+  connect(store);
+  const events = [];
+  store.subscribe(event => events.push(event));
+  const enqueue = text => store.enqueueTask({ messages: [{ text }], meta: { provider: 'gemini' } });
+  const id = enqueue('first');
+  const payload = { id, sessionSecret: SECRET };
+  assert.equal(store.finishPartialTask(id), null);
+  await store.poll(payload, 0);
+  assert.equal(store.finishPartialTask(id), null);
+  store.update({ ...payload, updateSequence: 1, text: '收到的正文' });
+  for (let beat = 0; beat < 3; beat++) {
+    advance(60000);
+    assert.deepEqual(store.update({ ...payload, heartbeat: true }), { ok: true, complete: false });
+  }
+  const wake = store.domWake(payload);
+  const kept = store.finishPartialTask(id);
+  assert.equal(kept.keptPartial, true);
+  assert.equal(kept.text, '收到的正文');
+  assert.equal(events.at(-1), kept);
+  const next = enqueue('next');
+  advance(2000);
+  assert.deepEqual(await wake, { ok: true, complete: true });
+  assert.deepEqual(store.update({ ...payload, heartbeat: true }), { ok: true, complete: true });
+  for (const late of [{ updateSequence: 1 }, { updateSequence: 2 }, { isDone: true }]) {
+    assert.deepEqual(store.update({ ...payload, ...late, text: '迟到的旧内容' }), { error: 'TASK_CLOSED', complete: true });
+  }
+  assert.deepEqual(events.map(event => event.type), ['progress', 'answer']);
+  assert.equal(store.finishPartialTask(id).text, kept.text);
+  assert.equal((await store.poll({ sessionSecret: SECRET }, 0)).task.id, next);
+  store.update({ sessionSecret: SECRET, id: next, isDone: true, text: '下一轮已完成' });
+  assert.equal(events.at(-1).text, '下一轮已完成');
+  store.destroy();
+});
+
 test('delayed full answer replaces a timed-out prefix for the same latest claimed task', async () => {
   const { store, advance } = timedStore();
   connect(store);

@@ -411,6 +411,94 @@ test('Gemini 完成信号延迟时，侧栏独立渲染进度和同长度的正�
   assert.equal(send.disabled, false);
 });
 
+test('手动结束 Gemini 沉淀保留最新正文、解锁下轮，恢复会话后仍标为部分回答', async t => {
+  const relay = require('../addon/content/relay.js').createRelayStore();
+  const sessionSecret = 'partial-distill-fixture';
+  relay.connect({ ai: 'Gemini', sessionSecret });
+  let session = { messages: [{ role: 'user', content: '为什么？' }, { role: 'assistant', content: '已有回答。' }] };
+  let notes = 0;
+  const adapter = makeAdapter({ relay }, {
+    loadChatSession: async () => session,
+    saveChatSession: async (_key, snapshot) => { session = snapshot; },
+    createChildNote: async () => { notes++; },
+  });
+  const { root, panel, dom } = setupWithMarkdown(adapter);
+  t.after(() => { panel.destroy(); dom.window.close(); relay.destroy(); });
+  panel.setContext(CONTEXT);
+  await settle();
+  const byId = id => root.querySelector('[data-testid="' + id + '"]');
+  byId('quick-distill').click();
+  await settle();
+  const { task } = await relay.poll({ sessionSecret }, 0);
+  const update = fields => relay.update({ id: task.id, sessionSecret, ...fields });
+  update({ notice: '已发送，等待网页回答' });
+  await new Promise(resolve => setTimeout(resolve, 180));
+  assert.equal(byId('finish-partial'), null);
+  assert.ok(byId('webai-chat-input').disabled);
+  update({ text: '## 方法\n\n第一段。', updateSequence: 1 });
+  await new Promise(resolve => setTimeout(resolve, 180));
+  const finish = byId('finish-partial');
+  assert.equal(finish?.textContent, '保留回答并结束等待');
+  assert.match(byId('webai-chat-status').textContent, /等待网页确认完成/);
+  const latest = '## 方法\n\n第一段。\n第二段。';
+  update({ text: latest, updateSequence: 2 }); // New snapshot before the throttled panel repaint.
+  update({ text: '', notice: '旧发送状态' });
+  finish.click();
+  assert.equal(byId('finish-partial'), null);
+  assert.equal(byId('webai-chat-input').disabled, false);
+  assert.equal(byId('webai-chat-send').disabled, false);
+  assert.ok(byId('webai-chat-message-3').textContent.includes('第二段。'));
+  assert.match(byId('webai-chat-message-3').textContent, /可能不完整/);
+  assert.equal(session.messages.at(-1).content, latest);
+  assert.equal(session.messages.at(-1).distill, false);
+  assert.equal(root.querySelector('[data-zrp-action="distill-note"]'), null);
+
+  byId('webai-chat-input').value = '下一轮';
+  byId('webai-chat-send').click();
+  await settle();
+  const next = (await relay.poll({ sessionSecret }, 0)).task;
+  assert.notEqual(next.id, task.id);
+  assert.equal(update({ text: '旧终包', isDone: true }).error, 'TASK_CLOSED');
+  assert.ok(byId('webai-chat-input').disabled);
+  relay.update({ id: next.id, sessionSecret, text: '下一轮自己的回答', isDone: true });
+  assert.equal(byId('webai-chat-input').disabled, false);
+  assert.equal(session.messages[3].content, latest);
+  assert.equal(session.messages.at(-1).content, '下一轮自己的回答');
+  const restored = setupWithMarkdown(adapter);
+  t.after(() => { restored.panel.destroy(); restored.dom.window.close(); });
+  restored.panel.setContext(CONTEXT);
+  await settle();
+  assert.match(restored.root.textContent, /第二段。/);
+  assert.match(restored.root.textContent, /可能不完整/);
+  assert.equal(restored.root.querySelector('[data-zrp-action="distill-note"]'), null);
+  assert.equal(notes, 0);
+});
+
+test('面板仍显示进度时按任务核对已确认的终包，保留最终正文', async t => {
+  const relay = require('../addon/content/relay.js').createRelayStore();
+  const sessionSecret = 'missed-final-fixture';
+  relay.connect({ ai: 'Gemini', sessionSecret });
+  const adapter = makeAdapter({ relay: {
+    ...relay, subscribe: listener => relay.subscribe(event => { if (event.type !== 'answer') listener(event); }),
+  } });
+  const { root, panel, dom } = setup(adapter);
+  t.after(() => { panel.destroy(); dom.window.close(); relay.destroy(); });
+  panel.setContext(CONTEXT);
+  const input = root.querySelector('[data-testid="webai-chat-input"]');
+  input.value = '解释';
+  root.querySelector('[data-testid="webai-chat-send"]').click();
+  await settle();
+  const { task } = await relay.poll({ sessionSecret }, 0);
+  relay.update({ id: task.id, sessionSecret, text: '部分回答' });
+  await new Promise(resolve => setTimeout(resolve, 180));
+  relay.update({ id: task.id, sessionSecret, text: '最终补齐的回答', isDone: true });
+  assert.ok(input.disabled);
+  root.querySelector('[data-testid="finish-partial"]').click();
+  assert.equal(input.disabled, false);
+  assert.match(root.textContent, /最终补齐的回答/);
+  assert.doesNotMatch(root.textContent, /可能不完整/);
+});
+
 test('回答完成时分离思考过程并渲染 Markdown', async () => {
   const harness = makeRelayHarness();
   const { root, panel } = setupWithMarkdown(makeAdapter(harness));

@@ -1732,6 +1732,7 @@ function zraCreateAddon(data) {
           relay: {
             enqueueTask: (request) => relayStore.enqueueTask(request),
             cancelTask: (id) => relayStore.cancelTask(id),
+            finishPartialTask: (id) => relayStore.finishPartialTask(id),
             subscribe: (listener) => relayStore.subscribe(listener),
             state: () => relayStore.state(),
           },

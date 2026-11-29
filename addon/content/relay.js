@@ -294,9 +294,14 @@
         }
         return { ok: true, complete: task.complete, ...(canRecover(task) ? { recoverable: true } : {}) };
       }
+      // Even a retry of the last acknowledged sequence should release the old browser task.
+      if (task.completionReason === 'kept-partial') return { error: 'TASK_CLOSED', complete: true };
       const text = String((payload && payload.text) || '');
       if (text.length > MAX_TEXT_LENGTH) return { error: 'TEXT_TOO_LONG' };
       const sequenceNumber = payload.updateSequence;
+      // Status notices are unsequenced and may arrive after the acknowledged answer snapshot.
+      const noticeAfterProgress = payload.notice && !payload.isDone && sequenceNumber === undefined && task.lastUpdateSequence && task.text;
+      const snapshot = noticeAfterProgress ? task.text : text;
       if (sequenceNumber !== undefined) {
         if (!Number.isSafeInteger(sequenceNumber) || sequenceNumber < 1) return { error: 'INVALID_SEQUENCE' };
         if (task.claimedSession !== session.secret) return { error: 'UNKNOWN_TASK' };
@@ -307,7 +312,7 @@
           && task.error === String(payload.failed || '').slice(0, 300)) return { ok: true };
         if (!canRecover(task)) return { error: 'TASK_CLOSED', complete: true };
         if (sequenceNumber !== undefined) task.lastUpdateSequence = sequenceNumber;
-        task.text = text;
+        task.text = snapshot;
         if (payload.isDone) {
           task.done = true;
           task.completionReason = 'delivered';
@@ -316,12 +321,11 @@
         }
         // Replace the existing bubble without re-locking the input or
         // restarting the task. Partial recovery retains its incomplete notice.
-        notify({ type: 'answer', id: task.id, text: task.text, done: true,
-          error: task.error, meta: task.meta });
+        notify(terminalAnswer(task));
         return { ok: true, recovered: true };
       }
       if (sequenceNumber !== undefined) task.lastUpdateSequence = sequenceNumber;
-      task.text = text;
+      task.text = snapshot;
       if (task.claimedAt !== null) task.claimedAt = now();
       task.notice = String((payload && payload.notice) || '').slice(0, 300);
       task.done = Boolean(payload && payload.isDone);
@@ -332,10 +336,7 @@
         removeQueued(task.id);
         task.completedAt = now();
         task.error = String((payload && payload.failed) || '').slice(0, 300);
-        notify({
-          type: 'answer', id: task.id, text: task.text, done: true,
-          error: task.error, meta: task.meta,
-        });
+        notify(terminalAnswer(task));
       } else {
         notify({
           type: 'progress', id: task.id, text: task.text,
@@ -427,6 +428,33 @@
       return id;
     }
 
+    function terminalAnswer(task) {
+      return { type: 'answer', id: task.id, text: task.text, done: true, error: task.error, meta: task.meta,
+        ...(task.completionReason === 'kept-partial' ? { keptPartial: true } : {}) };
+    }
+
+    function closeTask(task, reason, error) {
+      task.complete = true;
+      task.completionReason = reason;
+      task.messages = [];
+      removeQueued(task.id);
+      task.completedAt = now();
+      task.error = error;
+      const answer = terminalAnswer(task);
+      notify(answer);
+      armWatchdog();
+      return answer;
+    }
+
+    function finishPartialTask(id) {
+      const task = tasks.get(id);
+      if (!task) return { error: 'UNKNOWN_TASK' };
+      // A final update may already have reached the relay while the panel still shows progress.
+      if (task.complete && !canRecover(task)) return terminalAnswer(task);
+      if (task.meta.provider !== 'gemini' || task.claimedAt === null || !task.text.trim()) return null;
+      return closeTask(task, 'kept-partial', '');
+    }
+
     function failTask(id, message, reason = 'failed') {
       const task = tasks.get(id);
       if (!task) return;
@@ -434,14 +462,7 @@
         if (task.completionReason === 'timeout' && reason !== 'timeout') task.completionReason = reason;
         return;
       }
-      task.complete = true;
-      task.completionReason = reason;
-      task.messages = [];
-      removeQueued(id);
-      task.completedAt = now();
-      task.error = String(message || '网页 AI 页面未能完成本次请求。').slice(0, 300);
-      notify({ type: 'answer', id: task.id, text: task.text, done: true, error: task.error, meta: task.meta });
-      armWatchdog();
+      closeTask(task, reason, String(message || '网页 AI 页面未能完成本次请求。').slice(0, 300));
     }
 
     function cancelTask(id) {
@@ -479,7 +500,7 @@
 
     return {
       connect, disconnect, poll, update, domWake,
-      enqueueTask, failTask, cancelTask, subscribe, state, prune, destroy,
+      enqueueTask, failTask, cancelTask, finishPartialTask, subscribe, state, prune, destroy,
       _tasks: tasks, _queue: queue, _pollWaiters: pollWaiters,
     };
   }
