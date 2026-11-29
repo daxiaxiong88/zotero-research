@@ -2723,8 +2723,8 @@
         if (!result) { throw new Error('PDF 文件卡已出现，但未确认上传完成，请检查网页附件状态。'); }
         return true;
       };
-      const channel = await this.deliverTransfer(transfer, editor, this.attachmentFileInput(scope, editor, file.type), confirmed, taskId);
-      if (!channel) { throw new Error('未找到与本轮文件名匹配的新 PDF 附件，请检查网页是否支持上传此文件。'); }
+      const channel = await this.deliverTransfer(transfer, editor, this.attachmentFileInput(scope, editor, file.type), confirmed, taskId, { pdf: true });
+      if (!channel) { throw new Error('未确认与本轮文件名匹配的 PDF 附件，已停止投递。请先检查网页附件状态。'); }
       if (this.currentTaskId !== taskId) { throw new Error('PDF 任务已取消。'); }
       await this.notifySidebar('PDF 已就绪。');
       return () => {
@@ -2880,36 +2880,11 @@
       return () => [...imageKeys()].some(key => keys.has(key)) ? 'ready' : '截图附件已消失，请检查网页后重试。';
     }
 
-    async deliverTransfer(transfer, input, fileInput, confirmed, taskId) {
+    async deliverTransfer(transfer, input, fileInput, confirmed, taskId, { pdf = false } = {}) {
       const assertActive = () => {
         if (this.currentTaskId !== taskId || (taskId && !this.isRunning)) { throw new Error('附件任务已取消。'); }
       };
-      if (fileInput) {
-        let dispatched = false;
-        try {
-          assertActive();
-          fileInput.files = transfer.files;
-          fileInput.dispatchEvent(new Event('input', { bubbles: true }));
-          fileInput.dispatchEvent(new Event('change', { bubbles: true }));
-          dispatched = true;
-        } catch (error) {
-          console.warn('[Zotero relay] file-input channel failed', error);
-        }
-        if (dispatched && await confirmed('file-input')) { return 'file-input'; }
-      }
-
-      if (input) {
-        input.focus();
-        let pasted = false;
-        try {
-          assertActive();
-          input.dispatchEvent(this.pasteEvent(transfer));
-          pasted = true;
-        } catch (error) {
-          console.warn('[Zotero relay] paste channel failed', error);
-        }
-        if (pasted && await confirmed('paste')) { return 'paste'; }
-        let dropped = false;
+      const drop = async () => {
         let dropTarget = input;
         const rect = input.getBoundingClientRect();
         const point = { clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2 };
@@ -2928,15 +2903,58 @@
           await sleep(120);
           assertActive();
           dropTarget = liveDropTarget(); drag(dropTarget, 'drop');
-          dropped = true;
-        } catch (error) {
-          console.warn('[Zotero relay] drop channel failed', error);
         } finally {
           for (const target of new Set([dropTarget, input])) {
             try { drag(target, 'dragleave'); drag(target, 'dragend'); } catch (_) { /* detached surface */ }
           }
         }
-        if (dropped && await confirmed('drop')) { return 'drop'; }
+      };
+      const dispatch = async channel => {
+        assertActive();
+        if (channel === 'file-input') {
+          if (!fileInput) { throw new Error('本轮 PDF 上传控件已不可用，请检查网页附件状态。'); }
+          fileInput.files = transfer.files;
+          // Some uploaders enqueue a file on either event.
+          if (!pdf) { fileInput.dispatchEvent(new Event('input', { bubbles: true })); }
+          fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+        } else if (channel === 'paste') {
+          input.focus();
+          assertActive();
+          input.dispatchEvent(this.pasteEvent(transfer));
+        } else {
+          if (pdf) { input.focus(); }
+          await drop();
+        }
+      };
+
+      if (pdf) {
+        assertActive();
+        const task = this.lastTask?.id === taskId ? this.lastTask : null;
+        const editorChannel = this.config.name === 'DeepSeek' ? 'drop' : 'paste';
+        const channel = task?.pdfUpload?.channel || (fileInput ? 'file-input' : editorChannel);
+        const attempt = { startedAt: new Date().toISOString(), channel, result: 'pending' };
+        if (task) { task.pdfUpload = attempt; }
+        try {
+          await dispatch(channel);
+          const ready = await confirmed(channel);
+          attempt.result = ready ? 'confirmed' : 'unconfirmed';
+          return ready ? channel : null;
+        } catch (error) {
+          attempt.result = 'failed';
+          throw error;
+        }
+      }
+
+      const channels = [];
+      if (fileInput) { channels.push('file-input'); }
+      if (input) { channels.push('paste', 'drop'); }
+      for (const channel of channels) {
+        try { await dispatch(channel); }
+        catch (error) {
+          console.warn('[Zotero relay] ' + channel + ' channel failed', error);
+          continue;
+        }
+        if (await confirmed(channel)) { return channel; }
       }
       return null;
     }

@@ -2583,6 +2583,61 @@ test('PDF upload error before a matching preview stops transport fallback', asyn
   assert.match(h.log.errors[0], /上传失败/);
 });
 
+for (const usePicker of [true, false]) {
+  test('DeepSeek PDF confirmation timeout delivers once through ' + (usePicker ? 'file input' : 'drop'), async t => {
+    const h = pdfFixture(t);
+    if (!usePicker) { h.fileInput.accept = 'image/*'; }
+    const events = [];
+    for (const type of ['input', 'change', 'paste', 'drop']) {
+      h.document.addEventListener(type, event => events.push(event.type));
+    }
+    await h.execute({ ...paper, name: 'z12ab34.pdf' });
+    assert.deepEqual(events, [usePicker ? 'change' : 'drop']);
+    assert.equal(h.log.sends, 0);
+    assert.equal(h.editor.value, '');
+    assert.match(h.log.errors[0], /文件名/);
+    const diagnostic = h.connector.lastTask.pdfUpload;
+    assert.deepEqual(Object.keys(diagnostic).sort(), ['channel', 'result', 'startedAt']);
+    assert.ok(Number.isFinite(Date.parse(diagnostic.startedAt)));
+    assert.equal(diagnostic.channel, usePicker ? 'file-input' : 'drop');
+    assert.equal(diagnostic.result, 'unconfirmed');
+  });
+}
+
+test('Gemini PDF paste with no preview times out without starting a drag', async t => {
+  const h = geminiPaperTile(t);
+  const events = [];
+  for (const type of ['paste', 'dragenter', 'drop']) {
+    h.editor.addEventListener(type, event => events.push(event.type));
+  }
+  h.connector.isRunning = true;
+  h.connector.currentTaskId = 'pdf';
+  h.connector.notifySidebar = async () => {};
+  h.connector.waitForValue = async check => check();
+  const file = new h.window.File(['%PDF'], 'z12ab34.pdf', { type: 'application/pdf' });
+  await assert.rejects(h.connector.deliverPdf(file, 'pdf', []), /文件名/);
+  assert.deepEqual(events, ['paste']);
+});
+
+test('a second PDF in the task uses the same channel when a picker becomes available', async t => {
+  const h = pdfFixture(t);
+  h.fileInput.accept = 'image/*';
+  const dropped = [];
+  h.editor.addEventListener('drop', event => {
+    const name = event.dataTransfer.files[0].name;
+    dropped.push(name);
+    h.card(name);
+    h.fileInput.accept = '.pdf';
+  });
+  const files = ['z12ab34.pdf', 'z56cd78.pdf'].map(name => ({ ...paper, name }));
+  await h.connector.executeTask({ id: 'two-pdfs', messages: files });
+  assert.deepEqual(dropped, files.map(file => file.name));
+  assert.equal(h.log.deliveries, 2);
+  assert.equal(h.log.sends, 1);
+  assert.deepEqual(h.log.errors, []);
+  assert.equal(h.connector.lastTask.pdfUpload.result, 'confirmed');
+});
+
 test('PDF reports a delayed card error without trying a second channel', async t => {
   const h = pdfFixture(t);
   h.fileInput.addEventListener('change', () => {
