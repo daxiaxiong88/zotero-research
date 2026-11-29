@@ -2099,12 +2099,15 @@
         const pdfs = files.map(message => this.buildPdfFile(message));
         const inputConfig = this.config.input.text;
         const receipts = [];
-        const protectDraft = pdfs.length ? editor => {
+        const uploadedPdfs = [];
+        const protectDraft = editor => {
+          this.assertComposerPdfs(editor, uploadedPdfs);
+          if (!pdfs.length) { return; }
           if (this.currentTaskId !== task.id || !this.isRunning) { throw new Error('PDF 任务已取消。'); }
           if (!editor) { throw new Error('未找到可上传 PDF 的网页输入框。'); }
           if (this.readText(editor).trim()) { throw new Error('网页输入框已有草稿，请先处理草稿后重试。'); }
-        } : null;
-        protectDraft?.(this.taskEditor());
+        };
+        protectDraft(this.taskEditor());
         if (!prompt && !images.length && !pdfs.length) {
           this.isSendingUpdate = false;
           this.onNewData('', true);
@@ -2120,7 +2123,8 @@
             receipts.push(receipt);
           }
           for (const pdf of pdfs) {
-            receipts.push(await this.deliverPdf(pdf, task.id));
+            receipts.push(await this.deliverPdf(pdf, task.id, uploadedPdfs));
+            uploadedPdfs.push(pdf);
             if (this.currentTaskId !== task.id) { return; }
           }
         } else if (images.length) {
@@ -2128,6 +2132,7 @@
           const channel = await this.deliverImages(images);
           if (this.currentTaskId !== task.id) { return; }
           if (!channel) {
+            protectDraft(this.taskEditor());
             this.setTaskPhase('waiting-manual-send');
             this.isSendingUpdate = false;
             this.manualBaseline = this.captureBaseline(this.config.input.message);
@@ -2135,7 +2140,7 @@
             this.startDomWatcher();
             setStatus('网页未确认截图；请先检查预览，已有图片时无需再次粘贴');
             notify('网页未确认截图：请检查输入框；已有图片请直接发送，不要重复粘贴。没有图片时再 Ctrl+V；文字已自动填好。');
-            if (prompt) { await this.fillInput(this.config.input.text, prompt); }
+            if (prompt) { await this.fillInput(this.config.input.text, prompt, protectDraft); }
             await this.notifySidebar('网页未确认截图：请先检查网页预览；已有图片时直接发送，无需再次粘贴。没有图片时再 Ctrl+V，问题文字已自动填好。');
             return;
           }
@@ -2145,7 +2150,7 @@
         let filled = prompt ? await this.fillInput(inputConfig, prompt, protectDraft) : true;
         if (this.currentTaskId !== task.id) { return; }
         if (prompt && (!filled || !this.inputAccepts(inputConfig, prompt))) {
-          protectDraft?.(this.taskEditor());
+          protectDraft(this.taskEditor());
           filled = await this.refillByReplace(inputConfig, prompt, protectDraft);
         }
         if (this.currentTaskId !== task.id) { return; }
@@ -2159,6 +2164,7 @@
         }
         this.setTaskPhase('sending');
         const checkAttachments = pdfs.length ? () => {
+          this.assertComposerPdfs(this.taskEditor(), uploadedPdfs);
           for (const receipt of receipts) {
             const state = receipt();
             if (state !== 'ready') { throw new Error(state); }
@@ -2431,12 +2437,16 @@
       return this.findUsable(selector) || document.querySelector(selector);
     }
 
+    conversationTurnSelector() {
+      return '[data-message-author-role], [data-turn], user-query, user-query-content, model-response, ms-chat-turn, article, '
+        + this.config.input.message;
+    }
+
     /** Use a bounded editor region even on sites with no form or named composer. */
     pdfScope(editor) {
       if (!editor) { return null; }
       const scope = this.composerWatchScope();
-      const history = '[data-message-author-role], [data-turn], user-query, model-response, ms-chat-turn, article, main, '
-        + this.config.input.message;
+      const history = this.conversationTurnSelector() + ', main';
       const bounded = node => node && node !== document.body && node !== document.documentElement
         && !node.matches(history) && !node.querySelector(history)
         && ![...node.querySelectorAll(this.config.input.text.selector)].some(other =>
@@ -2450,9 +2460,15 @@
       return bounded(scope) && scope !== editor && scope.contains(editor) ? scope : null;
     }
 
+    composerFileInputs(scope, editor) {
+      const form = editor.closest('form');
+      const history = this.conversationTurnSelector();
+      return [...document.querySelectorAll('input[type=file]')].filter(node =>
+        (form && node.form ? node.form === form : scope.contains(node)) && !node.closest(history));
+    }
+
     attachmentFileInput(scope, editor, type) {
-      const candidates = [...document.querySelectorAll('input[type=file]')].filter(node =>
-        !node.disabled && !node.files?.length && (scope.contains(node) || (node.form && node.form === editor.closest('form'))));
+      const candidates = this.composerFileInputs(scope, editor).filter(node => !node.disabled && !node.files?.length);
       const accepts = node => node.accept.toLowerCase().split(',').map(value => value.trim());
       const group = type.split('/')[0] + '/*';
       const extension = '.' + type.split('/')[1];
@@ -2460,11 +2476,42 @@
         || candidates.find(node => accepts(node).some(token => ['', '*/*'].includes(token)));
     }
 
+    // Read the live draft on every attempt. Removing a file in the site UI
+    // releases the guard without tying subsequent turns to an old task ID.
+    assertComposerPdfs(editor, uploaded = []) {
+      if (!editor) { return; }
+      const form = editor.closest('form');
+      const region = this.pdfScope(editor);
+      const scope = form && (!region || form.contains(region)) ? form : region;
+      if (!scope) { return; }
+      const fail = () => {
+        throw new Error('网页草稿中已有 PDF。请在网页输入框手动移除遗留 PDF，再回侧栏按本轮选择重试。若仍提示有附件，请保存需要的草稿并重新加载网页后重试。');
+      };
+      const remaining = uploaded.slice();
+      for (const input of this.composerFileInputs(scope, editor)) {
+        for (const file of input.files || []) {
+          if (file.type !== 'application/pdf' && !/\.pdf$/i.test(file.name)) { continue; }
+          const index = remaining.findIndex(sent => sent.name === file.name && sent.size === file.size);
+          if (index < 0) { fail(); }
+          remaining.splice(index, 1);
+        }
+      }
+      const visibleCards = name => this.pdfCards(scope, editor, name).filter(node => this.controlIsVisible(node));
+      const unexpected = new Set(visibleCards());
+      if (!unexpected.size) { return; }
+      for (const name of new Set(uploaded.map(file => file.name.normalize()))) {
+        const cards = visibleCards(name);
+        if (cards.length > uploaded.filter(file => file.name.normalize() === name).length) { fail(); }
+        for (const card of cards) { unexpected.delete(card); }
+      }
+      if (unexpected.size) { fail(); }
+    }
+
     /** Count physical cards, independently of how many labels each card exposes. */
     pdfCards(scope, editor, name, existingNodes) {
       const selector = [
         '[data-testid*="attachment" i]', '[data-testid*="file-" i]', '[data-testid*="file_" i]',
-        '[data-testid="file" i]', '[data-file-name]', '[data-filename]',
+        '[data-testid="file" i]', '[data-file-name]', '[data-filename]', '[data-mime-type="application/pdf" i]',
         '[class~="attachment" i]', '[class*="attachment-card" i]', '[class*="attachment-item" i]',
         '[class*="file-card" i]', '[class*="file-item" i]', '[class*="file-pill" i]', '[class*="file-chip" i]',
         '[class*="file-preview" i]', '[class*="upload-preview" i]', '[class*="filePreview" i]', '[class*="fileCard" i]',
@@ -2474,6 +2521,10 @@
       ].join(',');
       const matchesName = (value, removeLabel = false) => {
         const label = (value || '').normalize().trim();
+        if (name === undefined) {
+          return /\.pdf(?:$|\s+(?:uploading|processing|upload failed|上传中|处理中|上传失败|PDF|\d+(?:\.\d+)?\s*[KMGT]?B)$)/i.test(label)
+            || /^application\/pdf$/i.test(label);
+        }
         if (label === name) { return true; }
         if (removeLabel && label.endsWith(name)) {
           const prefix = label.slice(0, -name.length);
@@ -2485,22 +2536,29 @@
       for (const node of scope.querySelectorAll(selector)) {
         if (cards.some(card => card.contains(node)) || editor.contains(node) || node.contains(editor)
           || node.matches('input, img, [data-testid*="list" i], [data-testid*="container" i]')
-          || node.closest('[data-message-author-role], article, user-query, model-response, [role="tooltip"], [role="alert"], [role="listbox"], [role="menu"]')) { continue; }
+          || node.closest(this.conversationTurnSelector() + ', [role="tooltip"], [role="alert"], [role="listbox"], [role="menu"]')) { continue; }
         existingNodes?.add(node);
         const labels = [node, ...node.querySelectorAll('[title], [aria-label], [data-file-name], [data-filename]')];
-        let match = labels.some(el => ['title', 'aria-label', 'data-file-name', 'data-filename'].some(key =>
+        let match = labels.some(el => ['title', 'aria-label', 'data-file-name', 'data-filename', 'data-mime-type'].some(key =>
           matchesName(el.getAttribute(key), (key === 'aria-label' || key === 'title') && el.matches('button, [role="button"]'))));
         const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
-        while (!match && walker.nextNode()) { match = matchesName(walker.currentNode.nodeValue); }
+        // A truncated filename can still have a separate PDF type badge on a file card.
+        const typeBadge = name === undefined && node.matches('[class*="card" i], [class*="chip" i], [class*="preview" i], '
+          + '[data-testid*="card" i], [data-testid*="thumbnail" i], uploader-file-preview, file-preview, ms-file-chip');
+        while (!match && walker.nextNode()) {
+          const value = walker.currentNode.nodeValue;
+          match = matchesName(value) || (typeBadge && /^\s*PDF\s*$/i.test(value));
+        }
         if (match) { cards.push(node); }
       }
       return cards;
     }
 
-    async deliverPdf(file, taskId) {
+    async deliverPdf(file, taskId, uploadedPdfs) {
       await this.notifySidebar('正在上传 PDF…');
       if (this.currentTaskId !== taskId || !this.isRunning) { throw new Error('PDF 任务已取消。'); }
       const editor = this.taskEditor();
+      this.assertComposerPdfs(editor, uploadedPdfs);
       if (this.readText(editor).trim()) { throw new Error('网页已有草稿，请先处理草稿再上传 PDF。'); }
       const scope = this.pdfScope(editor);
       if (!scope) { throw new Error('未找到可核对 PDF 附件的网页编辑区，请打开对话输入框后重试。'); }
@@ -3165,6 +3223,7 @@
     }
 
     async handleSend(send, messageSelector, checkAttachments) {
+      const checkDraft = checkAttachments || (() => this.assertComposerPdfs(this.taskEditor()));
       const taskId = this.currentTaskId;
       const cancelled = () => this.currentTaskId !== taskId || (taskId && !this.isRunning);
       if (this.config.name === 'ChatGPT' && !this.chatGPTBaseline) { this.captureChatGPTTurn(); }
@@ -3223,7 +3282,7 @@
           return button ? { button } : null;
         }, SEND_BUTTON_WAIT_MS);
         if (cancelled()) { return false; }
-        checkAttachments?.();
+        checkDraft();
         if (ready?.manual) {
           this.manualBaseline = baseline;
           this.awaitingManualSend = true;
@@ -3254,7 +3313,7 @@
         button.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
         button.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
         if (cancelled()) { return false; }
-        checkAttachments?.();
+        checkDraft();
         button.click();
         await this.waitForValue(() => (cancelled() || sendConfirmed(button) ? true : null), 15000);
       } else {

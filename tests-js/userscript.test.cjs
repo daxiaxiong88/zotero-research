@@ -2539,9 +2539,10 @@ function pdfFixture(t) {
   return { connector, document, fileInput, cards, editor, card, execute, log };
 }
 
-test('PDF rejects a redrawn same-name card, screenshot, history and unrelated composer changes', async t => {
+test('PDF rejects a redrawn same-name history card, screenshot and unrelated composer changes', async t => {
   const h = pdfFixture(t);
   const old = h.card();
+  h.document.querySelector('article').append(old);
   h.fileInput.addEventListener('change', () => {
     const clone = old.cloneNode(true);
     clone.insertAdjacentHTML('beforeend', '<button aria-label="Remove file 研究 (1).pdf">×</button>');
@@ -2634,15 +2635,14 @@ test('invalid PDF data fails before changing the editor or sending the prompt', 
 });
 
 
-test('a PDF-only turn requires an additional physical same-name card and sends once', async t => {
+test('a PDF-only turn with a clean draft sends once', async t => {
   const h = pdfFixture(t);
-  h.card();
   h.fileInput.addEventListener('change', () => h.card());
   h.document.querySelector('button').addEventListener('click', () => {
     h.document.querySelector('main').insertAdjacentHTML('beforeend', '<div class="_4f9bf79">附件</div>');
   });
   await h.connector.executeTask({ id: 'pdf-only', messages: [paper] });
-  assert.equal(h.cards.children.length, 2);
+  assert.equal(h.cards.children.length, 1);
   assert.equal(h.log.deliveries, 1);
   assert.deepEqual(h.log.errors, []);
   assert.equal(h.log.sends, 1);
@@ -2660,4 +2660,77 @@ test('a mixed request stops if the PDF upload replaces the screenshot', async t 
     { type: 'image', mediaType: 'image/png', data: 'cG5n' }] });
   assert.equal(h.log.sends, 0);
   assert.match(h.log.errors[0], /截图附件已消失/);
+});
+
+
+test('a residual PDF card blocks deselected, same-name, different-PDF and screenshot retries before editing', async t => {
+  const h = pdfFixture(t);
+  const old = h.card('上一轮附件');
+  old.dataset.filename = paper.name;
+  h.editor.value = '留给用户的草稿';
+  const followup = { type: 'text', text: '追问' };
+  for (const extra of [[], [paper], [{ ...paper, name: '其他.pdf' }], [{ type: 'image', data: 'aQ==' }]]) {
+    await h.connector.executeTask({ id: 'retry-' + h.log.errors.length, messages: [followup, ...extra] });
+    assert.match(h.log.errors.at(-1), /手动移除.*重试.*重新加载/);
+  }
+  assert.equal(h.log.errors.length, 4);
+  assert.equal(h.log.deliveries, 0);
+  assert.equal(h.log.sends, 0);
+  assert.equal(h.editor.value, '留给用户的草稿');
+  assert.equal(h.cards.firstChild, old);
+});
+
+test('a hidden form-owned file input blocks until its actual FileList is clear', async t => {
+  const h = pdfFixture(t);
+  const form = h.editor.closest('form');
+  form.id = 'chat';
+  h.fileInput.hidden = true;
+  h.fileInput.setAttribute('form', 'chat');
+  h.document.body.append(h.fileInput);
+  const ask = () => h.connector.executeTask({ id: 'plain', messages: [{ type: 'text', text: '追问' }] });
+  for (const file of [{ name: 'opaque', type: 'application/pdf' }, { name: 'OLD.PDF', type: '' }]) {
+    h.fileInput.files = [file];
+    await ask();
+    assert.match(h.log.errors.at(-1), /手动移除/);
+    assert.equal(h.fileInput.files[0], file);
+  }
+  assert.equal(h.log.errors.length, 2);
+  assert.equal(h.log.sends, 0);
+  h.fileInput.files = [{ name: 'draft.png', type: 'image/png' }];
+  h.card('draft.png');
+  h.document.querySelector('article').append(h.card());
+  await ask();
+  assert.equal(h.log.sends, 1);
+  assert.equal(h.log.errors.length, 2);
+});
+
+test('a late residual PDF at the send button blocks the click with or without a requested PDF', async t => {
+  const h = pdfFixture(t);
+  const button = h.document.querySelector('button');
+  h.fileInput.addEventListener('change', () => h.card());
+  button.addEventListener('mouseup', () => h.card('旧附件.PDF'));
+  await h.connector.executeTask({ id: 'plain', messages: [{ type: 'text', text: '追问' }] });
+  h.cards.replaceChildren(); h.editor.value = '';
+  await h.execute();
+  assert.equal(h.log.sends, 0);
+  assert.equal(h.log.errors.length, 2);
+  for (const error of h.log.errors) assert.match(error, /手动移除/);
+});
+
+
+test('a truncated PDF card with a type badge is a draft until the user removes it', async t => {
+  const h = pdfFixture(t);
+  const old = h.card('截断的文件名…');
+  old.insertAdjacentHTML('beforeend', '<span>PDF</span>');
+  const ask = () => h.connector.executeTask({ id: 'text', messages: [{ type: 'text', text: '追问' }] });
+  await ask();
+  assert.equal(h.log.sends, 0);
+  assert.match(h.log.errors[0], /手动移除/);
+  old.remove();
+  // File-format choices are not selected files. A .pdf.txt card is still text.
+  h.cards.insertAdjacentHTML('beforeend', '<button type="button" data-testid="file-upload">PDF</button>');
+  h.card('previous.pdf.txt');
+  await ask();
+  assert.equal(h.log.errors.length, 1);
+  assert.equal(h.log.sends, 1);
 });
