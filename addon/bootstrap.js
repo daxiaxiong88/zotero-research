@@ -20,6 +20,8 @@ function zraCreateAddon(data) {
   const documents = new Set();
   const windowListeners = new Map();
   const selections = new Map();
+  // Only the running add-on holds unsent drafts. Never serialize clipboard data.
+  const composerDrafts = new Map();
   let highlights = null;
   let sectionID = null;
   let preferenceID = null;
@@ -231,6 +233,13 @@ function zraCreateAddon(data) {
       snapshot.distillRequest = cloneSessionValue(source.distillRequest);
     }
     if (source.timelineStar === true) snapshot.timelineStar = true;
+    for (const key of ['incomplete', 'startThread', 'hadImage', 'hadPdf']) {
+      if (source[key] === true) snapshot[key] = true;
+    }
+    for (const key of ['provider', 'attachmentKey', 'command', 'error']) {
+      if (typeof source[key] === 'string' && source[key]) snapshot[key] = source[key].slice(0, 500);
+    }
+    if (Number.isSafeInteger(source.selectionPage) && source.selectionPage > 0) snapshot.selectionPage = source.selectionPage;
     // The panel may add a short explanation when history/material was
     // narrowed. It is display/context data, so preserve it verbatim.
     if (Object.prototype.hasOwnProperty.call(source, 'contextNotice')) {
@@ -276,6 +285,8 @@ function zraCreateAddon(data) {
       title: String(source.title || ''),
       provider: String(source.provider || ''),
       aiUrl: String(source.aiUrl || ''),
+      webUrls: cloneSessionValue(source.webUrls || {}),
+      freshThread: Boolean(source.freshThread),
       updatedAt: new Date().toISOString(),
       messages: kept,
     };
@@ -1728,6 +1739,7 @@ function zraCreateAddon(data) {
     if (!record.panel) {
       try {
         record.panel = ZoteroResearchPanel.mount(props.body, {
+          composerDrafts,
           navigate,
           relay: {
             enqueueTask: (request) => relayStore.enqueueTask(request),
@@ -1736,6 +1748,7 @@ function zraCreateAddon(data) {
             completedAnswer: (id) => relayStore.completedAnswer(id),
             subscribe: (listener) => relayStore.subscribe(listener),
             state: () => relayStore.state(),
+            checkConversation: (meta) => relayStore.checkConversation(meta),
           },
           getAPIConfig,
           callModelAPI,
@@ -1969,6 +1982,7 @@ function zraCreateAddon(data) {
       for (const win of Array.from(windowListeners.keys())) this.removeWindow(win);
       documents.clear();
       selections.clear();
+      composerDrafts.clear();
       highlights?.destroy();
     },
   };

@@ -60,6 +60,50 @@ for (const [name, url, question, answer] of sites) {
   });
 }
 
+test('restored sidebar keeps the composer visible and follows answers only at the bottom', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 760 });
+  await page.setContent('<!doctype html><body style="margin:0"><div id="panel" style="width:100%;height:100vh"></div></body>');
+  await page.addStyleTag({ content: source('addon/content/panel.css') });
+  for (const file of ['relay.js', 'timeline.js', 'panel.js']) await page.addScriptTag({ content: source('addon/content/' + file) });
+  await page.evaluate(() => {
+    const messages = Array.from({ length: 12 }, (_, i) => [
+      { role:'user', content:'问题 ' + i }, { role:'assistant', content:'一个跨行的长回答。'.repeat(40) },
+    ]).flat();
+    window.panel = ZoteroResearchPanel.mount(document.querySelector('#panel'), {
+      relay: { state: () => ({connected:true, ai:'Gemini'}), enqueueTask: () => 'active', finishPartialTask: () => null,
+        subscribe: fn => { window.reply = fn; return () => {}; } },
+      loadChatSession: async () => ({messages, aiUrl:'https://gemini.google.com/app/demo'}),
+    });
+    panel.setContext({item_key:'T1',attachment_key:'A1',library_id:1,title:'An all-in-one seismic phase picking, location, and association network for multi-task multi-station earthquake monitoring'});
+  });
+  const box = page.getByTestId('webai-chat-messages');
+  const input = page.getByTestId('webai-chat-input');
+  const remaining = () => box.evaluate(el => Math.abs(el.scrollHeight - el.clientHeight - el.scrollTop));
+  await expect(page.getByTestId('webai-chat-message-23')).toBeInViewport();
+  await expect.poll(remaining).toBeLessThan(2);
+  for (const width of [360, 300, 460]) {
+    await page.setViewportSize({ width, height: 760 });
+    await expect(input).toBeInViewport({ratio:1});
+    await expect.poll(remaining).toBeLessThan(2);
+    expect(await page.locator('.zrp-panel').evaluate(el => el.scrollHeight - el.clientHeight)).toBeLessThanOrEqual(1);
+  }
+  await input.fill('开始');await input.press('Enter');
+  await expect(page.getByTestId('webai-chat-send')).toBeDisabled();
+  await input.fill('等回答时写的下一问');
+  await page.evaluate(() => reply({type:'progress',id:'active',text:'流式内容'.repeat(350)}));
+  await expect(page.getByTestId('finish-partial')).toBeVisible();
+  await expect.poll(remaining).toBeLessThan(2);
+  await box.evaluate(el => { el.scrollTop = 150; });
+  await expect(page.getByTestId('scroll-latest')).toBeVisible();
+  await page.evaluate(() => reply({type:'answer',id:'active',text:'最终内容'.repeat(440)}));
+  await expect(input).toHaveValue('等回答时写的下一问');
+  await expect(page.getByTestId('webai-chat-send')).toBeEnabled();
+  expect(await box.evaluate(el => el.scrollTop)).toBeCloseTo(150, 0);
+  await page.getByTestId('scroll-latest').click();
+  await expect.poll(remaining).toBeLessThan(2);
+  await expect(input).toBeInViewport({ratio:1});
+});
+
 test('Zotero narrow sidebar timeline stays left-centered beside the reading area without overflow or scroll reset', async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 360, height: 900 });
   await page.emulateMedia({ reducedMotion: 'reduce' });

@@ -350,6 +350,23 @@ function sessionHarness(options = {}) {
   };
 }
 
+test('session storage preserves thread, provenance and interruption flags but never stores clipboard bytes', async () => {
+  const adapter = await sessionHarness().start();
+  const webUrls = { gemini: 'https://gemini.google.com/app/one', chatgpt: 'https://chatgpt.com/c/two' };
+  await adapter.saveChatSession('READING1', { webUrls, freshThread: true, messages: [
+    { role: 'user', content: 'q', startThread: true, hadImage: true, image: 'sensitive bytes' },
+    { role: 'assistant', content: 'partial', provider: 'gemini', incomplete: true, error: 'disconnected',
+      attachmentKey: 'PDF1', selectionPage: 8 },
+  ] });
+  const data = await adapter.loadChatSession('READING1');
+  assert.equal(data.messages[1].error, 'disconnected');
+  assert.ok(data.messages[1].incomplete && data.freshThread && data.messages[0].startThread);
+  assert.equal(data.messages[1].provider, 'gemini');
+  assert.equal(data.messages[1].selectionPage, 8);
+  assert.equal(data.webUrls.chatgpt, webUrls.chatgpt);
+  assert.doesNotMatch(JSON.stringify(data), /sensitive bytes/);
+});
+
 test('session storage migrates legacy evidence into sourceContext before compacting it', async () => {
   const fixture = sessionHarness();
   const adapter = await fixture.start();

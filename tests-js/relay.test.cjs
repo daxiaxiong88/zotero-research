@@ -18,6 +18,128 @@ function makeStore(options = {}) {
 
 const SECRET = 'session-secret-0123456789';
 
+test('only known conversation and blank routes can be used, without query/hash data', () => {
+  for (const [provider, home, thread] of [
+    ['gemini', 'gemini.google.com/app', 'gemini.google.com/app/thread'],
+    ['chatgpt', 'chatgpt.com/', 'chatgpt.com/c/thread'],
+    ['deepseek', 'chat.deepseek.com/', 'chat.deepseek.com/a/chat/s/thread'],
+    ['kimi', 'www.kimi.com/', 'kimi.moonshot.cn/chat/thread'],
+    ['claude', 'claude.ai/new', 'claude.ai/chat/thread'],
+    ['aistudio', 'aistudio.google.com/app/prompts/new_chat', 'aistudio.google.com/prompts/thread'],
+  ]) {
+    assert.equal(relay.conversationRoute(provider, 'https://' + home).fresh, true);
+    assert.deepEqual(relay.conversationRoute(provider, 'https://' + thread + '?x=private#xyz'), {
+      fresh: false, url: 'https://' + thread,
+    });
+    assert.equal(relay.conversationRoute(provider, 'https://example.com/' + thread), null);
+    assert.equal(relay.conversationRoute(provider, 'http://' + thread), null);
+  }
+});
+
+test('follow the current chat for all supported services and pin the answer to the claimed URL', async () => {
+  for (const [provider, ai, prefix] of [
+    ['gemini', 'Gemini', 'https://gemini.google.com/app/'],
+    ['chatgpt', 'ChatGPT', 'https://chatgpt.com/c/'],
+    ['deepseek', 'DeepSeek', 'https://chat.deepseek.com/a/chat/s/'],
+    ['kimi', 'Kimi', 'https://www.kimi.com/chat/'],
+    ['kimi', 'Kimi', 'https://kimi.moonshot.cn/chat/'],
+    ['claude', 'Claude', 'https://claude.ai/chat/'],
+    ['aistudio', 'AI Studio', 'https://aistudio.google.com/app/prompts/'],
+  ]) {
+    const { store } = makeStore();
+    const auth = { sessionSecret: SECRET, url: prefix + 'old' };
+    store.connect({ ...auth, ai, capabilities: ['paper-session-v1', 'pdf-upload'] });
+    const conversation = { owner: 'A', follow: true, observedUrl: auth.url, startedAt: 200,
+      connectionId: store.state().connectionId };
+    const id = store.enqueueTask({ messages: [{ text: 'ask' }, { type: 'file', name: 'a.pdf', mediaType: 'application/pdf', data: 'YQ==' }],
+      meta: { provider, conversation } });
+    const { offer } = await store.poll(auth, 0);
+    assert.equal(offer, id);
+    const { task } = await store.poll({ ...auth, claimId: id, url: prefix + 'current', routeSince: 100 }, 0);
+    assert.equal(task?.route, prefix + 'current', ai);
+    assert.equal(task.messages[1].name, 'a.pdf');
+    assert.equal(store.update({ ...auth, id, url: task.route, sent: true, text: 'right' }).ok, true);
+    assert.equal(store.update({ ...auth, id, url: prefix + 'other', sent: true, text: 'wrong', isDone: true }).error, 'TASK_CLOSED');
+    assert.equal(store.completedAnswer(id).text, 'right');
+    store.destroy();
+  }
+});
+
+test('a follow request cannot jump to another tab, service, invalid page, or a chat opened mid-send', async () => {
+  for (const scenario of ['tab', 'service', 'settings', 'after-click', 'unknown-upload']) {
+    const { store } = makeStore();
+    const old = 'https://chat.deepseek.com/a/chat/s/old';
+    const auth = { sessionSecret: SECRET, url: old, ai: 'DeepSeek', capabilities: ['paper-session-v1', 'pdf-upload'] };
+    store.connect(auth);
+    const conversation = { owner: 'A', follow: true, observedUrl: old, startedAt: 100, connectionId: store.state().connectionId };
+    const messages = [{ text: 'private' }];
+    if (scenario === 'unknown-upload') messages.push({ type: 'image', data: 'YQ==' });
+    const id = store.enqueueTask({ messages, meta: { provider: 'deepseek', conversation } });
+    const { offer } = await store.poll(auth, 0);
+    const claim = { ...auth, url: old + 'changed', claimId: offer, routeSince: 20 };
+    if (scenario === 'service') claim.url = 'https://chatgpt.com/c/xyz';
+    if (scenario === 'settings') claim.url = 'https://chat.deepseek.com/settings';
+    if (scenario === 'after-click') claim.routeSince = 120;
+    if (scenario === 'unknown-upload') claim.routeSince = 0;
+    if (scenario === 'tab') {
+      claim.sessionSecret = 'another-session';
+      store.connect(claim);
+    }
+    assert.deepEqual(await store.poll(claim, 0), {}, scenario);
+    assert.ok(store.completedAnswer(id).error, scenario);
+    assert.equal(store.state().queue, 0);
+    store.destroy();
+  }
+});
+
+test('a stale long poll only receives an offer and changing the page before claim blocks the body and attachment', async () => {
+  const { store } = makeStore();
+  const url = 'https://gemini.google.com/app/one';
+  const auth = { sessionSecret: SECRET, url };
+  const request = { messages: [{ text: 'private' }, { type: 'file', name: 'private.pdf', data: 'YQ==', mediaType: 'application/pdf' }],
+    meta: { provider: 'gemini', conversation: { owner: 'A', url } } };
+  store.connect({ ...auth, ai: 'Gemini', capabilities: ['pdf-upload'] });
+  assert.throws(() => store.enqueueTask(request), /更新.*脚本/);
+  store.connect({ ...auth, ai: 'Gemini', capabilities: ['paper-session-v1', 'pdf-upload'] });
+  const polling = store.poll(auth);
+  const id = store.enqueueTask(request);
+  assert.deepEqual(await polling, { offer: id });
+  const result = await store.poll({ ...auth, url: url + 'changed', claimId: id }, 0);
+  assert.deepEqual(result, {});
+  assert.match(store.completedAnswer(id).error, /不匹配/);
+  assert.equal(store.state().queue, 0);
+  assert.deepEqual(await store.poll({ ...auth, claimId: id }, 0), {});
+});
+
+test('new page launch, ownership, cancellation, and transition to a saved thread are isolated', async () => {
+  const { store } = makeStore();
+  const url = 'https://gemini.google.com/app';
+  const auth = { sessionSecret: SECRET, url };
+  const conversation = { owner: 'A', url: '', launch: 'new' };
+  const request = { messages: [{ text: 'one' }], meta: { provider: 'gemini', conversation } };
+  store.connect({ ...auth, ai: 'Gemini', capabilities: ['paper-session-v1'], launch: 'other' });
+  assert.throws(() => store.enqueueTask(request), /切到本文/);
+  store.connect({ ...auth, ai: 'Gemini', capabilities: ['paper-session-v1'], launch: 'new' });
+  const gone = store.enqueueTask(request);
+  assert.deepEqual(await store.poll(auth, 0), { offer: gone });
+  store.cancelTask(gone);
+  assert.deepEqual(await store.poll({ ...auth, claimId: gone }, 0), {});
+  const id = store.enqueueTask(request);
+  const { offer } = await store.poll(auth, 0);
+  const { task } = await store.poll({ ...auth, claimId: offer }, 0);
+  assert.equal(task.route, url);
+  assert.throws(() => store.enqueueTask({ ...request, meta: { provider: 'gemini', conversation: { owner: 'B', url: '' } } }), /不匹配/);
+  const next = url + '/one';
+  const update = { ...auth, id, url: next, sent: true, text: 'correct answer' };
+  assert.deepEqual(store.update(update), { ok: true });
+  assert.equal(store.state().url, next);
+  assert.equal(store.update({ ...update, text: 'different answer', url: url + '/two', isDone: true }).error, 'TASK_CLOSED');
+  const answer = store.completedAnswer(id);
+  assert.equal(answer.meta.answerUrl, next);
+  assert.equal(answer.text, 'correct answer');
+  assert.match(answer.error, /切换对话/);
+});
+
 test('overview materials contain all short-paper text, independent of query language', () => {
   const result = relay.overviewMaterial([
     { number: 1, text: 'Abstract and methods.' },

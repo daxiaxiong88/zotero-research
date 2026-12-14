@@ -385,7 +385,8 @@ test(`${scenario.provider}/${scenario.upload}/${scenario.capture || 'dom'}/${sce
   if (scenario.fault === 'background-manual-finish') {
     const bubble = sidebar.locator('.zrp-message-assistant');
     await expect(bubble).toContainText('网页已回传的最后一段。', { timeout: 25000 });
-    await expect(input).toBeDisabled();
+    await expect(input).toBeEnabled();
+    await expect(sidebar.getByTestId('webai-chat-send')).toBeDisabled();
     const finish = sidebar.getByRole('button', { name: /结束等待/ });
     await expect(finish).toBeVisible({ timeout: 20000 });
     await finish.click();
@@ -466,7 +467,10 @@ test(`${scenario.provider}/${scenario.upload}/${scenario.capture || 'dom'}/${sce
     expect(await sidebar.evaluate(() => events.some(event => event.type === 'answer' && event.error))).toBe(true);
     await expect(sidebar.getByText('网页联动失败；请查看上方提示。')).toHaveCount(0);
   }
-  if (!scenario.pdf) expect(result.notices).toEqual([]);
+  if (!scenario.pdf) {
+    expect(result.notices.map(event => event.notice)).toContain('正在上传截图…');
+    expect(result.notices.every(event => /正在上传截图|附件已随问题发送/.test(event.notice))).toBe(true);
+  }
   expect(result.scroll).toBeLessThanOrEqual(result.width + 1);
   if (scenario.pdf) {
     await expect(sidebar.locator('.zrp-message-assistant')).toContainText('完整回答的最后一句。');

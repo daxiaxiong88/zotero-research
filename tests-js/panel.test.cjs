@@ -411,10 +411,266 @@ test('Gemini 完成信号延迟时，侧栏独立渲染进度和同长度的正�
   assert.equal(send.disabled, false);
 });
 
+const geminiHome = 'https://gemini.google.com/app';
+function uxHarness(t, options = {}, h = makeRelayHarness()) {
+  const { root, panel, dom, adapter } = setupWithMarkdown(makeAdapter(h, options));
+  const el = id => root.querySelector('[data-testid="' + id + '"]');
+  t.after(() => { panel.destroy(); dom.window.close(); h.relay.destroy?.(); });
+  panel.setContext(CONTEXT);
+  return { root, panel, dom, adapter, relay: h.relay, el, input: el('webai-chat-input'), send: el('webai-chat-send') };
+}
+
+test('two papers on the same provider never borrow a connected thread, including after an SPA first turn', async t => {
+  const relay = require('../addon/content/relay.js').createRelayStore();
+  const sessionSecret = 'match-this-paper';
+  const saved = new Map();
+  const connect = (url, launch) => relay.connect({ sessionSecret, url, launch, ai: 'Gemini', capabilities: ['paper-session-v1'] });
+  connect(geminiHome);
+  const { input, send, panel, el, adapter } = uxHarness(t, {
+    loadChatSession: async k => saved.get(k), saveChatSession: async (k, session) => saved.set(k, session),
+  }, { relay });
+  await settle();
+  input.value = 'paper A';
+  send.click(); await settle();
+  const { task } = await claimCurrent(relay, sessionSecret);
+  const url = geminiHome + '/aaa';
+  relay.update({ sessionSecret, id: task.id, url, sent: true, text: 'A response', isDone: true });
+  assert.equal(saved.get('ITEM-1').webUrls.gemini, url);
+  panel.setContext({ ...CONTEXT, item_key:'B', attachment_key:'BB' }); await settle();
+  input.value = 'paper B'; send.click(); await settle();
+  assert.equal(input.value, 'paper B');
+  assert.equal(relay.state().queue, 0);
+  assert.match(el('health-status').textContent, /请选择对话/);
+  assert.equal(el('use-current').hidden, false);
+  el('webai-open').click(); await settle();
+  const launch = new URLSearchParams(new URL(adapter.openedUrls[0]).hash.slice(1)).get('zra-launch');
+  assert.ok(launch);
+  connect(geminiHome, launch);
+  send.click(); await settle();
+  const second = await claimCurrent(relay, sessionSecret);
+  assert.match(second.task.messages[0].text, /paper B/);
+  relay.update({ sessionSecret, id: second.task.id, url: geminiHome + '/bbb', sent: true, text: 'B response', isDone: true });
+  panel.setContext(CONTEXT); await settle();
+  el('webai-open').click(); await settle();
+  assert.equal(adapter.openedUrls[1], url + '#zra-connect=1');
+  connect(url);
+  input.value = 'follow up'; send.click(); await settle();
+  assert.ok((await claimCurrent(relay, sessionSecret, url)).task);
+});
+
+test('DeepSeek translation follows a conversation selected before sending even when the long poll is stale', async t => {
+  const relay = require('../addon/content/relay.js').createRelayStore();
+  const sessionSecret = 'deepseek-switch';
+  const old = 'https://chat.deepseek.com/a/chat/s/one';
+  const current = 'https://chat.deepseek.com/a/chat/s/two';
+  const auth = { sessionSecret, url: old };
+  relay.connect({ ...auth, ai: 'DeepSeek', capabilities: ['paper-session-v1'] });
+  let saved;
+  const { panel, el, root, adapter } = uxHarness(t, {
+    getProvider: () => 'deepseek',
+    saveChatSession: async (_, data) => { saved = data; },
+    loadChatSession: async () => ({ webUrls: { deepseek: old }, messages: [
+      { role: 'user', content: 'Old question' }, { role: 'assistant', content: 'Old answer' },
+    ] }),
+  }, { relay });
+  await settle();
+  panel.setSelection({ attachment_key: 'ATT-1', page: 5, text: 'Translate only this.' });
+  const pending = relay.poll(auth, 500);
+  el('selection-translate').click();
+  await settle();
+  const { offer } = await pending;
+  assert.ok(offer, el('webai-chat-status').textContent);
+  const { task } = await relay.poll({ sessionSecret, url: current, routeSince: Date.now() - 5000, claimId: offer }, 0);
+  assert.ok(task, root.querySelector('.zrp-error-inline')?.textContent || el('webai-chat-status').textContent);
+  assert.equal(task.route, current);
+  assert.match(task.messages[0].text, /Translate only this/);
+  assert.doesNotMatch(task.messages[0].text, /Old answer/);
+  relay.update({ sessionSecret, id: task.id, url: current, sent: true, text: '只翻译这一句。', isDone: true });
+  await settle();
+  assert.equal(saved.webUrls.deepseek, current);
+  assert.equal(root.querySelector('.zrp-error-inline'), null);
+  assert.equal(adapter.openedUrls, undefined);
+});
+
+test('a remembered chat is optional on a connected page and visiting another chat alone does not overwrite it', async t => {
+  const relay = require('../addon/content/relay.js').createRelayStore();
+  const sessionSecret = 'active-conversation';
+  const old = geminiHome + '/old';
+  const current = geminiHome + '/current';
+  const connect = url => relay.connect({ sessionSecret, url, ai: 'Gemini', capabilities: ['paper-session-v1'] });
+  connect(current);
+  let saved;
+  const { input, send, el, adapter } = uxHarness(t, {
+    loadChatSession: async () => ({ aiUrl: old, messages: [{ role: 'user', content: 'earlier' }] }),
+    saveChatSession: async (_, data) => { saved = data; },
+  }, { relay });
+  await settle();
+  assert.equal(el('webai-open').textContent, '返回上次');
+  assert.equal(el('use-current').hidden, true);
+  assert.equal(saved, undefined);
+  input.value = 'continue here'; send.click(); await settle();
+  const { task } = await claimCurrent(relay, sessionSecret, current);
+  assert.equal(task.route, current);
+  assert.equal(adapter.openedUrls, undefined);
+  relay.update({ sessionSecret, id: task.id, url: current, sent: true, text: 'answer', isDone: true });
+  connect(geminiHome);
+  assert.equal(saved.webUrls.gemini, current);
+  assert.equal(el('webai-open').textContent, '返回上次');
+  el('webai-open').click(); await settle();
+  assert.equal(adapter.openedUrls[0], current + '#zra-connect=1');
+  input.value = 'not sent to the blank tab'; send.click(); await settle();
+  assert.equal(relay.state().queue, 0);
+  assert.equal(input.value, 'not sent to the blank tab');
+  connect(current);
+  send.click(); await settle();
+  assert.equal((await claimCurrent(relay, sessionSecret, current)).task.route, current);
+});
+
+test('switching paper offers a one-click opt-in to the current conversation without automatically sending', async t => {
+  const relay = require('../addon/content/relay.js').createRelayStore();
+  const sessionSecret = 'paper-choice';
+  const url = geminiHome + '/shared';
+  relay.connect({ sessionSecret, url, ai: 'Gemini', capabilities: ['paper-session-v1'] });
+  const { panel, el, input, send, adapter } = uxHarness(t, {}, { relay });
+  input.value = 'first paper'; send.click(); await settle();
+  const { task } = await claimCurrent(relay, sessionSecret, url);
+  relay.update({ sessionSecret, id: task.id, url, text: 'first reply', sent: true, isDone: true });
+  panel.setContext({ ...CONTEXT, item_key: 'B', attachment_key: 'BB' });
+  await settle();
+  input.value = 'compare the two papers';
+  assert.equal(el('use-current').hidden, false);
+  el('use-current').click(); await settle();
+  assert.equal(input.value, 'compare the two papers');
+  assert.equal(relay.state().queue, 0);
+  assert.equal(el('use-current').hidden, true);
+  send.click(); await settle();
+  const second = await claimCurrent(relay, sessionSecret, url);
+  assert.equal(second.task.route, url);
+  assert.match(second.task.messages[0].text, /compare the two papers/);
+  assert.equal(adapter.openedUrls, undefined);
+});
+
+test('a page change during PDF loading keeps the draft and withholds the attachment', async t => {
+  const relay = require('../addon/content/relay.js').createRelayStore();
+  const sessionSecret = 'race-while-loading';
+  const url = geminiHome + '/before';
+  relay.connect({ sessionSecret, url, ai: 'Gemini', capabilities: ['paper-session-v1', 'pdf-upload'] });
+  let resolve;
+  const { el, input, send, root } = uxHarness(t, {
+    getWebPDFAttachment: () => new Promise(done => { resolve = done; }),
+  }, { relay });
+  el('attach-pdf').checked = true;
+  input.value = 'private question'; send.click(); await settle();
+  await relay.poll({ sessionSecret, url: geminiHome + '/after', routeSince: Date.now() }, 0);
+  resolve({ type: 'file', name: 'private.pdf', data: 'YQ==', mediaType: 'application/pdf' });
+  await settle();
+  assert.equal(relay.state().queue, 0);
+  assert.equal(input.value, 'private question');
+  assert.equal(el('attach-pdf').checked, true);
+  assert.match(root.textContent, /发送期间网页已切换/);
+});
+
+test('draft, PDF opt-in and screenshot stay separate from shortcuts and restore only for their own paper', async t => {
+  const { panel, el, input, send, dom, relay, root } = uxHarness(t);
+  input.value = 'private draft A';
+  const paste = new dom.window.Event('paste', { bubbles: true, cancelable: true });
+  const file = new dom.window.File(['shot'], 'shot.png', { type: 'image/png' });
+  paste.clipboardData = { items: [{ kind: 'file', getAsFile: () => file }] };
+  input.dispatchEvent(paste); await settle();
+  el('quick-summary-page').click(); await settle();
+  assert.equal(relay.calls[0].request.messages.length, 1);
+  assert.equal(input.value, 'private draft A');
+  assert.ok(send.disabled && !input.disabled);
+  input.value += ' edited';
+  input.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  assert.equal(relay.calls.length, 1);
+  relay.emit({ type:'answer', id:'task-1', text:'OK' });
+  el('attach-pdf').checked = true;
+  panel.setContext(null);
+  panel.setContext({ ...CONTEXT, item_key:'B', attachment_key:'BB' });
+  assert.equal(input.value, '');
+  assert.equal(root.querySelector('.zrp-image-chip').hidden, true);
+  input.value = 'B draft'; panel.setContext(CONTEXT);
+  assert.equal(input.value, 'private draft A edited');
+  assert.equal(el('attach-pdf').checked, false);
+  assert.equal(root.querySelector('.zrp-image-chip').hidden, false);
+  send.click(); await settle();
+  assert.equal(relay.calls[1].request.messages[1].type, 'image');
+});
+
+test('interrupted answers retain provenance across provider changes and never enter distillation after restoration', async t => {
+  let session;
+  const { input, el, send, panel, relay, dom } = uxHarness(t, {
+    saveChatSession: async (key, data) => { session = data; }, loadChatSession: async () => session,
+  });
+  await settle();
+  input.value = 'original'; send.click(); await settle();
+  relay.emit({ type:'answer', id:'task-1', text:'incomplete-sentinel', error:'offline' });
+  el('edit-question-1').click(); assert.equal(input.value, 'original');
+  input.value = 'next draft'; el('edit-question-1').click(); assert.equal(input.value, 'next draft');
+  el('webai-provider').value = 'deepseek';
+  el('webai-provider').dispatchEvent(new dom.window.Event('change', { bubbles:true }));
+  panel.setContext(null); panel.setContext(CONTEXT); await settle();
+  assert.match(el('webai-chat-message-1').textContent, /Gemini.*offline/);
+  assert.equal(el('answer-note-1'), null);
+  el('quick-distill').click(); await settle();
+  assert.equal(relay.calls.length, 1);
+  assert.match(el('error').textContent, /还没有可沉淀/);
+});
+
+test('selected text shortcuts link only supplied pages, copy and notes use the answer without reasoning', async t => {
+  const notes = [], clipboard = [];
+  const { relay, el, panel, adapter, input } = uxHarness(t, {
+    createChildNote: (...args) => notes.push(args), copyText: value => clipboard.push(value),
+  });
+  panel.setSelection({ attachment_key: 'ATT-1', page: 5, text: 'Only this original' });
+  input.value = 'keep';
+  el('selection-translate').click(); await settle();
+  assert.match(relay.calls[0].request.messages[0].text, /Only this original/);
+  assert.equal(input.value, 'keep');
+  relay.emit({ type:'answer', id:'task-1', text:'<think>not part of note</think>\n**解释**（第5页）。第7页。\n\n\`第5页\`' });
+  const links = el('webai-chat-message-1').querySelectorAll('button.zrp-page-link');
+  assert.equal(links.length, 1);
+  links[0].click();
+  assert.deepEqual(adapter.navigateCalls, [['ATT-1', 5]]);
+  el('answer-note-1').click();el('answer-copy-1').click();await settle();
+  assert.equal(notes[0][2], clipboard[0]);
+  assert.doesNotMatch(clipboard[0], /not part/);
+  assert.match(clipboard[0], /\*\*解释\*\*/);
+});
+
+test('undo restores messages and starting a new API conversation keeps history out of the next request', async t => {
+  const calls = [];
+  let session;
+  const { input, el, send, panel } = uxHarness(t, {
+    getProvider: () => 'api', getAPIConfig: () => ({ baseUrl:'https://example.test', model:'m' }),
+    callModelAPI: async req => { calls.push(req); return { text: 'reply' }; },
+    saveChatSession: async (key, data) => { session = data; }, loadChatSession: async () => session,
+    clearChatSession: async () => { session = null; },
+  });
+  await settle();
+  input.value = 'old-context'; send.click(); await settle();
+  el('webai-clear').click();await settle();assert.equal(session, null);
+  el('undo-clear').click();await settle();assert.equal(session.messages.length, 2);
+  el('webai-new').click();await settle();assert.ok(session.freshThread);
+  input.value = 'new-context';send.click();await settle();
+  assert.equal(calls[1].messages.length, 1);
+  assert.equal(session.messages.length, 4);
+  panel.setContext(null);panel.setContext(CONTEXT);await settle();
+  input.value = 'third';send.click();await settle();
+  assert.doesNotMatch(JSON.stringify(calls[2].messages), /old-context/);
+  assert.match(JSON.stringify(calls[2].messages), /new-context/);
+});
+async function claimCurrent(relay, sessionSecret, url = geminiHome) {
+  const { offer } = await relay.poll({ sessionSecret, url }, 0);
+  assert.ok(offer);
+  return relay.poll({ sessionSecret, url, claimId: offer }, 0);
+}
+
 test('手动结束 Gemini 沉淀保留最新正文、解锁下轮，恢复会话后仍标为部分回答', async t => {
   const relay = require('../addon/content/relay.js').createRelayStore();
   const sessionSecret = 'partial-distill-fixture';
-  relay.connect({ ai: 'Gemini', sessionSecret });
+  relay.connect({ ai: 'Gemini', sessionSecret, url: geminiHome, capabilities: ['paper-session-v1'] });
   let session = { messages: [{ role: 'user', content: '为什么？' }, { role: 'assistant', content: '已有回答。' }] };
   let notes = 0;
   const adapter = makeAdapter({ relay }, {
@@ -429,12 +685,13 @@ test('手动结束 Gemini 沉淀保留最新正文、解锁下轮，恢复会话
   const byId = id => root.querySelector('[data-testid="' + id + '"]');
   byId('quick-distill').click();
   await settle();
-  const { task } = await relay.poll({ sessionSecret }, 0);
+  const { task } = await claimCurrent(relay, sessionSecret);
   const update = fields => relay.update({ id: task.id, sessionSecret, ...fields });
   update({ notice: '已发送，等待网页回答' });
   await new Promise(resolve => setTimeout(resolve, 180));
   assert.equal(byId('finish-partial'), null);
-  assert.ok(byId('webai-chat-input').disabled);
+  assert.equal(byId('webai-chat-input').disabled, false);
+  assert.ok(byId('webai-chat-send').disabled);
   update({ text: '## 方法\n\n第一段。', updateSequence: 1 });
   await new Promise(resolve => setTimeout(resolve, 180));
   const finish = byId('finish-partial');
@@ -456,10 +713,11 @@ test('手动结束 Gemini 沉淀保留最新正文、解锁下轮，恢复会话
   byId('webai-chat-input').value = '下一轮';
   byId('webai-chat-send').click();
   await settle();
-  const next = (await relay.poll({ sessionSecret }, 0)).task;
+  const next = (await claimCurrent(relay, sessionSecret)).task;
   assert.notEqual(next.id, task.id);
   assert.equal(update({ text: '旧终包', isDone: true }).error, 'TASK_CLOSED');
-  assert.ok(byId('webai-chat-input').disabled);
+  assert.equal(byId('webai-chat-input').disabled, false);
+  assert.ok(byId('webai-chat-send').disabled);
   relay.update({ id: next.id, sessionSecret, text: '下一轮自己的回答', isDone: true });
   assert.equal(byId('webai-chat-input').disabled, false);
   assert.equal(session.messages[3].content, latest);
@@ -477,7 +735,7 @@ test('手动结束 Gemini 沉淀保留最新正文、解锁下轮，恢复会话
 test('面板仍显示进度时按任务核对已确认的终包，保留最终正文', async t => {
   const relay = require('../addon/content/relay.js').createRelayStore();
   const sessionSecret = 'missed-final-fixture';
-  relay.connect({ ai: 'Gemini', sessionSecret });
+  relay.connect({ ai: 'Gemini', sessionSecret, url: geminiHome, capabilities: ['paper-session-v1'] });
   const adapter = makeAdapter({ relay: {
     ...relay, subscribe: listener => relay.subscribe(event => { if (event.type !== 'answer') listener(event); }),
   } });
@@ -488,11 +746,12 @@ test('面板仍显示进度时按任务核对已确认的终包，保留最终�
   input.value = '解释';
   root.querySelector('[data-testid="webai-chat-send"]').click();
   await settle();
-  const { task } = await relay.poll({ sessionSecret }, 0);
+  const { task } = await claimCurrent(relay, sessionSecret);
   relay.update({ id: task.id, sessionSecret, text: '部分回答' });
   await new Promise(resolve => setTimeout(resolve, 180));
   relay.update({ id: task.id, sessionSecret, text: '最终补齐的回答', isDone: true });
-  assert.ok(input.disabled);
+  assert.equal(input.disabled, false);
+  assert.ok(root.querySelector('[data-testid="webai-chat-send"]').disabled);
   root.querySelector('[data-testid="finish-partial"]').click();
   assert.equal(input.disabled, false);
   assert.match(root.textContent, /最终补齐的回答/);
@@ -686,7 +945,7 @@ test('网页 PDF 只在发送时读取，与选文和截图同轮发送，上传
   harness.relay.emit({ type: 'answer', id: 'task-1', text: '选段解释' });
   assert.equal(saved.length, 1);
   assert.match(byId('webai-chat-message-0').textContent, /已随本轮发送 PDF/);
-  assert.equal(saved[0].messages[0].contextNotice, '已随本轮发送 PDF');
+  assert.equal(saved[0].messages[0].contextNotice, '已随本轮发送 PDF 和截图');
   assert.doesNotMatch(JSON.stringify(saved), /JVBERi1URVNU|c2hvdA==|测试论文\.pdf/);
   assert.match(saved[0].messages[0].sourceContext, /当轮请求附上全文 PDF/);
 
@@ -1058,7 +1317,8 @@ test('会话持久化：回答后保存，重开文献自动恢复并提示继�
   first.root.querySelector('[data-testid="webai-chat-input"]').value = '问题一';
   first.root.querySelector('[data-testid="webai-chat-send"]').click();
   await settle();
-  harness.relay.emit({ type: 'answer', id: 'task-1', done: true, text: '回答一（第2页）' });
+  harness.relay.emit({ type: 'answer', id: 'task-1', done: true, text: '回答一（第2页）',
+    meta: { answerUrl: 'https://gemini.google.com/app/abc123' } });
   await settle();
   first.panel.destroy();
   assert.equal(saved.length, 1);

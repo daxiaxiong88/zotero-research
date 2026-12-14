@@ -292,8 +292,15 @@ async function runSyntheticNativeChecks(paper, pdf) {
     check(disconnected.status === 'disconnected', 'relay disconnect');
 
     await stage('compact chat prompt and explicit full-paper material');
-    await relayRequest({ action: 'connect', sessionSecret, ai: 'Gemini' });
-    const ordinaryPoll = relayRequest({ action: 'poll', sessionSecret });
+    const home = 'https://gemini.google.com/app';
+    const conversation = home + '/synthetic';
+    const claimPaper = async url => {
+      const first = await relayRequest({ action: 'poll', sessionSecret, url });
+      check(first.offer && !first.task, 'paper offer withholds content until route confirmation');
+      return relayRequest({ action: 'poll', sessionSecret, url, claimId: first.offer });
+    };
+    await relayRequest({ action: 'connect', sessionSecret, ai: 'Gemini', url: home, capabilities: ['paper-session-v1'] });
+    const ordinaryPoll = claimPaper(home);
     const input = body.querySelector('[data-testid="webai-chat-input"]');
     input.value = 'Explain that briefly.';
     body.querySelector('[data-testid="webai-chat-send"]').click();
@@ -303,16 +310,32 @@ async function runSyntheticNativeChecks(paper, pdf) {
       'ordinary outbound prompt is compact');
     check(!/参考材料|任务要求|文献标识|twelve percent/.test(ordinaryText),
       'ordinary chat does not append PDF excerpts or repeated instructions');
-    await relayRequest({ action: 'update', sessionSecret, id: ordinary.task.id,
+    check(!input.disabled && body.querySelector('[data-testid="webai-chat-send"]').disabled, 'can draft but cannot double send');
+    await relayRequest({ action: 'update', sessionSecret, id: ordinary.task.id, url: conversation, sent: true,
       text: 'A synthetic short answer.', isDone: true });
-    const overviewPoll = relayRequest({ action: 'poll', sessionSecret });
+    const overviewPoll = claimPaper(conversation);
+    input.value = 'Draft that should stay in the sidebar';
     body.querySelector('[data-testid="quick-full-summary"]').click();
     const overviewTask = await overviewPoll;
+    check(overviewTask.task.route === conversation && input.value === 'Draft that should stay in the sidebar',
+      'first turn binds the webpage and a shortcut preserves the draft');
     const overviewText = overviewTask.task?.messages[0]?.text || '';
     check(overviewText.includes('twelve percent') && overviewText.includes('twenty-four'),
       'explicit full summary still receives both PDF pages');
     await relayRequest({ action: 'update', sessionSecret, id: overviewTask.task.id,
       text: 'A synthetic overview.', isDone: true });
+    await stage('a connected chat takes priority over the saved address');
+    const alternate = home + '/alternate';
+    const alternatePoll = claimPaper(alternate);
+    await waitFor(() => body.querySelector('[data-testid="webai-open"]').textContent === '返回上次',
+      'optional return to the previous conversation');
+    input.value = 'Continue in the other thread';
+    body.querySelector('[data-testid="webai-chat-send"]').click();
+    const other = await alternatePoll;
+    check(other.task?.route === alternate && other.task.messages[0].text.includes('Continue in the other thread'),
+      'uses the connected chat instead of the saved memory');
+    await relayRequest({ action: 'update', sessionSecret, id: other.task.id, url: alternate, sent: true,
+      text: 'Answer from another thread.', isDone: true });
     await relayRequest({ action: 'disconnect', sessionSecret });
 
     await stage('packaged relay recovers late text without resending the prompt');

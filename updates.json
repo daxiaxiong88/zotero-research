@@ -3,10 +3,10 @@
     "zotero-research@local.invalid": {
       "updates": [
         {
-          "version": "0.9.10",
-          "update_link": "https://github.com/daxiaxiong88/zotero-research/releases/download/v0.9.10/zotero-research-0.9.10.xpi",
-          "update_hash": "sha256:783b73de72e2e98650dddeefcd82ff7541055df5e127c62e52dce79e2c9eec72",
-          "update_info_url": "https://github.com/daxiaxiong88/zotero-research/releases/tag/v0.9.10",
+          "version": "0.10.1",
+          "update_link": "https://github.com/daxiaxiong88/zotero-research/releases/download/v0.10.1/zotero-research-0.10.1.xpi",
+          "update_hash": "sha256:3a7eaba1b97d5b537a93d5d703dac1c0eab8ea8bb671990fd8d466a891bc428b",
+          "update_info_url": "https://github.com/daxiaxiong88/zotero-research/releases/tag/v0.10.1",
           "applications": {
             "zotero": {
               "strict_min_version": "10.0",
@@ -18,7 +18,7 @@
     }
   },
   "userscript": {
-    "version": "1.1.11",
-    "release": "0.9.10"
+    "version": "1.1.13",
+    "release": "0.10.1"
   }
 }

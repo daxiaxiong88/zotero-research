@@ -13,6 +13,27 @@
   const STALE_CLAIM_MS = 90000;
   const LATE_RECOVERY_MS = 20 * 60 * 1000;
 
+  // Store only allowlisted HTTPS conversation paths, never tokens or query strings.
+  // The bootstrap scope on older hosts doesn't necessarily expose window.URL.
+  const routes = {
+    gemini: ['gemini.google.com', /^\/(?:u\/\d+\/)?app\/[\w-]+$/, /^\/(?:(?:u\/\d+\/)?app)?$/],
+    chatgpt: ['chatgpt.com', /^\/(?:g\/[\w-]+\/)?c\/[\w-]+$/, /^\/$/],
+    deepseek: ['chat.deepseek.com', /^\/a\/chat\/s\/[\w-]+$/, /^\/$/],
+    claude: ['claude.ai', /^\/chat\/[\w-]+$/, /^\/(?:new)?$/],
+    kimi: ['www.kimi.com', /^\/chat\/[\w-]+$/, /^\/$/],
+    aistudio: ['aistudio.google.com', /^\/(?:app\/)?(?:u\/\d+\/)?prompts\/[\w-]+$/, /^\/(?:app\/)?(?:u\/\d+\/)?prompts\/new_chat$/],
+  };
+  function conversationRoute(provider, url) {
+    const spec = routes[provider];
+    const match = /^https:\/\/([a-z0-9.-]+)(\/[^?#]*)?(?:[?#].*)?$/.exec(String(url || ''));
+    if (!Array.isArray(spec) || !match || (match[1] !== spec[0]
+      && !(provider === 'kimi' && match[1] === 'kimi.moonshot.cn'))) return null;
+    const path = (match[2] || '/').replace(/\/+$/, '') || '/';
+    const fresh = spec[2].test(path);
+    if (!fresh && !spec[1].test(path)) return null;
+    return { fresh, url: 'https://' + match[1] + path };
+  }
+
   function tokenize(text) {
     const tokens = [];
     const pattern = new RegExp(TOKEN_PATTERN.source, 'gi');
@@ -123,7 +144,8 @@
     const cancel = options && options.clearTimeout ? options.clearTimeout : clearTimeout.bind(globalThis);
     const now = (options && options.now) || (() => Date.now());
 
-    let session = null; // {secret, ai, url, connectedAt}
+    let session = null;
+    let connectionId = 0;
     let sequence = 0;
     const tasks = new Map(); // id -> task record
     const queue = []; // task ids awaiting claim
@@ -172,8 +194,44 @@
 
     function state() {
       return session
-        ? { connected: true, ai: session.ai, url: session.url, connectedAt: session.connectedAt, queue: queue.length }
+        ? { connected: true, ai: session.ai, url: session.url, connectedAt: session.connectedAt, connectionId, queue: queue.length }
         : { connected: false, queue: queue.length };
+    }
+
+    function checkConversation(meta) {
+      const target = meta?.conversation;
+      if (!target || !session) return '';
+      if (meta.provider !== session.ai.toLowerCase().replace(/[^a-z]/g, '')) {
+        return '当前连接的是 ' + session.ai + '，请打开所选平台的网页，或切换侧栏中的平台。';
+      }
+      if (!session.supportsBinding) return '请更新篡改猴中继脚本并刷新 AI 网页，以便核对本文会话。';
+      const route = conversationRoute(meta.provider, session.url);
+      if (!route) return '当前网页不在可识别的对话页，请先打开一个对话。';
+      if (target.follow) {
+        // A remembered URL is a shortcut. The live page can be newer than
+        // the open long poll. Bind this turn at claim, not to the last turn.
+        const moved = target.observedUrl !== route.url;
+        const selectedBeforeSend = session.routeSince > 0 && session.routeSince <= target.startedAt;
+        if (target.connectionId !== connectionId || (moved && (target.useCurrent || !selectedBeforeSend))) {
+          return '发送期间网页已切换对话或无法确认切换时间，本轮未投递。请确认当前对话后重试。';
+        }
+        if (session.owner && target.owner !== session.owner && !target.useCurrent) {
+          return '当前对话刚用于另一篇文献。可以选择「用当前对话」或「切到本文」。';
+        }
+      } else if ((target.url ? target.url !== route.url : !route.fresh)
+        || (session.owner && target.owner !== session.owner) || (target.launch && target.launch !== session.launch)) {
+        // An explicit open/new conversation is still waiting for its tab.
+        return '当前网页与要打开的会话不匹配，请等待连接或点击「切到本文」。';
+      }
+      return '';
+    }
+
+    function changeRoute(url, owner, routeSince) {
+      if (url === session.url && session.owner === owner) return;
+      if (url !== session.url) session.routeSince = Number.isSafeInteger(routeSince) ? routeSince : 0;
+      session.url = url;
+      session.owner = owner;
+      notify({ type: 'session', connected: true, ai: session.ai, url });
     }
 
     function connect(payload) {
@@ -189,15 +247,20 @@
         releaseWaiters({});
       }
       // A fresh connect supersedes an old page; the old page sees SESSION_EXPIRED.
+      if (session?.secret !== secret) connectionId += 1;
       session = {
         secret,
+        routeSince: Number.isSafeInteger(payload.routeSince) ? payload.routeSince : 0,
+        supportsBinding: Array.isArray(payload.capabilities) && payload.capabilities.includes('paper-session-v1'),
+        launch: String(payload.launch || '').slice(0, 80),
+        owner: session?.secret === secret && session.url === payload.url ? session.owner : '',
         supportsPDF: Array.isArray(payload.capabilities) && payload.capabilities.includes('pdf-upload'),
         ai: String(payload.ai || 'web-ai').slice(0, 100),
         url: String(payload.url || '').slice(0, 500),
         connectedAt: now(),
       };
       notify({ type: 'session', connected: true, ai: session.ai, url: session.url });
-      return { status: 'connected', capabilities: ['task-heartbeat', 'dom-wake', 'ordered-updates'] };
+      return { status: 'connected', capabilities: ['task-heartbeat', 'dom-wake', 'ordered-updates', 'paper-session-v1'] };
     }
 
     function disconnect(payload) {
@@ -230,7 +293,7 @@
       const provider = String(meta?.provider || '').toLowerCase();
       if (!session || !provider) return '';
       const active = session.ai.toLowerCase().replace(/[^a-z]/g, '');
-      return provider === active ? ''
+      return provider === active ? checkConversation(meta)
         : '当前连接的是 ' + session.ai + '，所选提供方为 ' + provider + '。请点击“打开网页”连接所选站点，或切换提供方后重试。';
     }
 
@@ -244,11 +307,25 @@
       }
     }
 
+    // A long poll can be minutes older than the visible SPA route. Offer just
+    // the ID and require a fresh round trip before releasing any user data.
+    function offer(task) {
+      if (!task.meta.conversation) return claim(task);
+      queue.unshift(task.id);
+      return { offer: task.id };
+    }
+
     function claim(task) {
       task.claimedAt = now();
       task.claimedSession = session.secret;
       const messages = task.messages;
       task.messages = [];
+      if (task.meta.conversation) {
+        const route = conversationRoute(task.meta.provider, session.url);
+        task.route = route;
+        changeRoute(route.url, task.meta.conversation.owner);
+        return { task: { id: task.id, messages, route: route.url, fresh: route.fresh } };
+      }
       return { task: { id: task.id, messages } };
     }
 
@@ -259,9 +336,26 @@
       // whose browser callback was lost, rather than leaving it first in line.
       releaseWaiters({});
       reclaimStaleClaims();
+      if (session.supportsBinding && payload.url && payload.url !== session.url) {
+        changeRoute(String(payload.url).slice(0, 500), '', payload.routeSince);
+      }
+      if (payload.claimId) {
+        if (!payload.url || queue[0] !== payload.claimId) return Promise.resolve({});
+        const pending = tasks.get(payload.claimId);
+        if (!pending || !pending.meta.conversation || pending.complete) return Promise.resolve({});
+        const mismatch = deliveryError(pending.meta, pending.messages);
+        if (mismatch) {
+          failTask(pending.id, mismatch);
+          return Promise.resolve({});
+        }
+        queue.shift();
+        const result = claim(pending);
+        armWatchdog();
+        return Promise.resolve(result);
+      }
       const task = nextQueuedTask();
       if (task) {
-        const result = claim(task);
+        const result = offer(task);
         armWatchdog();
         return Promise.resolve(result);
       }
@@ -287,6 +381,7 @@
       if (error) return error;
       const task = tasks.get(String((payload && payload.id) || ''));
       if (!task) return { error: 'UNKNOWN_TASK' };
+      if (task.meta.conversation && task.claimedSession !== session.secret) return { error: 'UNKNOWN_TASK' };
       if (payload.heartbeat === true) {
         if (!task.complete && task.claimedAt !== null) {
           task.claimedAt = now();
@@ -306,6 +401,18 @@
         if (!Number.isSafeInteger(sequenceNumber) || sequenceNumber < 1) return { error: 'INVALID_SEQUENCE' };
         if (task.claimedSession !== session.secret) return { error: 'UNKNOWN_TASK' };
         if (sequenceNumber <= (task.lastUpdateSequence || 0)) return { ok: true, duplicate: true };
+      }
+      if (task.route && (!task.complete || canRecover(task)) && !payload.failed && payload.url) {
+        const next = conversationRoute(task.meta.provider, payload.url);
+        if (!next || (task.route.url !== next.url && !(task.route.fresh && !next.fresh && payload.sent))) {
+          failTask(task.id, '网页已切换对话，已停止接收。请切回本文后重试。');
+          return { error: 'TASK_CLOSED', complete: true };
+        }
+        if (!next.fresh) {
+          task.route = next;
+          task.meta.answerUrl = next.url;
+          changeRoute(next.url, task.meta.conversation.owner);
+        }
       }
       if (task.complete) {
         if (task.completionReason === 'delivered' && payload.isDone && task.text === text
@@ -421,7 +528,7 @@
         if (waiting) {
           const waiter = pollWaiters.shift();
           cancel(waiter.timer);
-          waiter.resolve(claim(waiting));
+          waiter.resolve(offer(waiting));
         }
       }
       armWatchdog();
@@ -505,12 +612,12 @@
 
     return {
       connect, disconnect, poll, update, domWake,
-      enqueueTask, failTask, cancelTask, completedAnswer, finishPartialTask, subscribe, state, prune, destroy,
+      enqueueTask, failTask, cancelTask, completedAnswer, finishPartialTask, subscribe, state, checkConversation, prune, destroy,
       _tasks: tasks, _queue: queue, _pollWaiters: pollWaiters,
     };
   }
 
-  const api = { MAX_PDF_BYTES, createRelayStore, rankEvidence, overviewMaterial, tokenize, splitText };
+  const api = { MAX_PDF_BYTES, createRelayStore, conversationRoute, rankEvidence, overviewMaterial, tokenize, splitText };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.ZoteroResearchRelay = api;
 })(globalThis);

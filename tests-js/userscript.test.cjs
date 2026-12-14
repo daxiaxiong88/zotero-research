@@ -64,6 +64,15 @@ test('siteConfig routes each supported host', () => {
   assert.equal(setup('https://example.com/').siteConfig(), null);
 });
 
+test('a claimed question stays bound to the paper even when the site changes route without a reload', () => {
+  const { connector, window } = setup('https://gemini.google.com/app/paper-a');
+  connector.taskRoute = connector.liveRoute();
+  window.history.pushState({}, '', '/app/paper-a/?view=wide#part');
+  assert.doesNotThrow(() => connector.checkTaskRoute());
+  window.history.pushState({}, '', '/app/paper-b');
+  assert.throws(() => connector.checkTaskRoute(), /切换对话/);
+});
+
 test('parseChatGPT assembles SSE deltas and honors [DONE]', () => {
   const api = setup();
   const raw = [
@@ -159,7 +168,7 @@ test('ChatGPT terminal response finishes sidebar rendering without legacy action
   const store = api.window.ZoteroResearchRelay.createRelayStore();
   t.after(() => store.destroy());
   const secret = 'chatgpt-completion-fixture';
-  store.connect({ sessionSecret: secret, ai: 'ChatGPT', url: 'https://chatgpt.com/' });
+  store.connect({ sessionSecret: secret, ai: 'ChatGPT', url: 'https://chatgpt.com/', capabilities: ['paper-session-v1'] });
   const events = [];
   store.subscribe(event => events.push(event));
   const host = api.window.document.createElement('aside');
@@ -172,7 +181,8 @@ test('ChatGPT terminal response finishes sidebar rendering without legacy action
   host.querySelector('[data-testid="webai-chat-input"]').value = '解释表格';
   host.querySelector('[data-testid="webai-chat-send"]').click();
   await new Promise(resolve => setTimeout(resolve, 0));
-  const { task } = await store.poll({ sessionSecret: secret }, 0);
+  const { offer } = await store.poll({ sessionSecret: secret, url: 'https://chatgpt.com/' }, 0);
+  const { task } = await store.poll({ sessionSecret: secret, claimId: offer, url: 'https://chatgpt.com/' }, 0);
   assert.ok(task);
   const c = api.connector;
   c.isRunning = true; c.currentTaskId = task.id; c.sessionSecret = secret;
@@ -1192,8 +1202,37 @@ test('automatic browser handshake passes the Zotero 10 request gate', async (t) 
   t.after(() => h.dom.window.close());
   await settleBrowser();
   assert.match(h.dom.window.document.getElementById('zra-relay-status').textContent, /已连接/);
-  assert.deepEqual(h.requests.find(r => r.payload.action === 'connect').payload.capabilities, ['pdf-upload']);
+  assert.deepEqual(h.requests.find(r => r.payload.action === 'connect').payload.capabilities, ['pdf-upload', 'paper-session-v1']);
   assert.equal(h.requests.find(r => r.payload.action === 'poll').headers['X-Zotero-Connector-API-Version'], '3');
+});
+
+test('SPA navigation refreshes only idle polls, never an in-flight claim', async t => {
+  const h = browserHarness({ respond(req) {
+    if (req.payload.action === 'connect') reply(req, { status: 'connected', capabilities: ['paper-session-v1'] });
+  } });
+  const { window } = h.dom;
+  t.after(() => window.close());
+  await settleBrowser();
+  const polls = () => h.requests.filter(req => req.payload.action === 'poll');
+  const first = polls()[0];
+  assert.ok(first);
+  window.history.pushState({}, '', '/app/new-thread?ignored=1#ignored');
+  window.dispatchEvent(new window.Event('blur'));
+  const latest = polls().at(-1);
+  assert.equal(first.aborted, true);
+  assert.equal(latest.payload.url, 'https://gemini.google.com/app/new-thread');
+  assert.ok(latest.payload.routeSince > 0);
+  window.dispatchEvent(new window.Event('popstate'));
+  assert.equal(polls().length, 2);
+  reply(latest, { offer: 'task-1' });
+  await settleBrowser();
+  const claim = polls().at(-1);
+  assert.equal(claim.payload.claimId, 'task-1');
+  assert.equal(claim.payload.routeSince, latest.payload.routeSince);
+  window.history.pushState({}, '', '/app/third');
+  window.dispatchEvent(new window.Event('popstate'));
+  assert.equal(claim.aborted, false);
+  assert.equal(polls().length, 3);
 });
 
 test('diagnostic export preserves long JSON and lastTask without a native prompt', async (t) => {

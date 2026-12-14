@@ -143,6 +143,10 @@
       for (const entry of entries) {
         if (entry.target?.isConnected && entry.target.getBoundingClientRect().top <= reference) { current = entry; }
       }
+      if (options.sideRoot && scrollRoot.scrollHeight > scrollRoot.clientHeight
+        && scrollRoot.scrollHeight - scrollRoot.clientHeight - scrollRoot.scrollTop < 2) {
+        current = entries[entries.length - 1];
+      }
       if (current) { activate(current.id, true); }
     }
     function schedulePosition() {
@@ -275,6 +279,8 @@
           if (markers.children[index] !== dot) { markers.insertBefore(dot, markers.children[index] || null); }
         });
         host.hidden = !entries.length;
+        // A restored transcript can be visible before the first animation frame.
+        if (options.sideRoot && entries.length && !host.style.left) { dockToSidebar(); }
         resizeObserver?.disconnect();
         if (entries.length) { resizeObserver?.observe(scrollRoot); }
         if (options.sideRoot) { resizeObserver?.observe(options.sideRoot); }

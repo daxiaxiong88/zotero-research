@@ -5,7 +5,7 @@ const asset = name => fs.readFileSync(path.join(__dirname, '..', name), 'utf8');
 
 // No account or real AI requests: exercise the real userscript, native stream
 // decoder, Zotero relay, and sidebar renderer against a deterministic SSE page.
-test('DeepSeek multiple fragments reach the sidebar verbatim, including thinking, formulas and the final paragraph', async ({ context }) => {
+test('DeepSeek multiple fragments reach the sidebar verbatim and translation follows an in-page switch', async ({ context }) => {
   test.setTimeout(30000);
   const sidebar = await context.newPage();
   const web = await context.newPage();
@@ -26,7 +26,7 @@ test('DeepSeek multiple fragments reach the sidebar verbatim, including thinking
     document.body.append(host);
     window.panel = ZoteroResearchPanel.mount(host, {
       relay: store, getProvider: () => 'deepseek', retrieveEvidence: async () => [],
-      loadChatSession: async () => ({ messages: [] }), saveChatSession: async () => {},
+      loadChatSession: async () => ({ messages: [] }), saveChatSession: async (_, data) => { window.saved = data; },
     });
     panel.setContext({ item_key: 'DEEPSEEK', attachment_key: 'PDF00001', library_id: 1, title: 'DeepSeek relay fixture' });
   });
@@ -96,7 +96,7 @@ test('DeepSeek multiple fragments reach the sidebar verbatim, including thinking
     }, { once: true });
   });
   await web.addInitScript({ content: asset('userscripts/zotero-research-webai.user.js') });
-  await web.goto('https://chat.deepseek.com/');
+  await web.goto('https://chat.deepseek.com/a/chat/s/first');
   await expect.poll(() => sidebar.evaluate(() => store.state().connected)).toBe(true);
   const input = sidebar.locator('[data-testid="webai-chat-input"]');
   await input.fill('请完整解释，不遗漏中间段落。');
@@ -114,6 +114,25 @@ test('DeepSeek multiple fragments reach the sidebar verbatim, including thinking
   await expect(sidebar.locator('.zrp-message-error')).toHaveCount(0);
   await expect(input).toBeEnabled();
   expect(await web.evaluate(() => sends)).toBe(1);
+  const first = 'https://chat.deepseek.com/a/chat/s/first';
+  const second = 'https://chat.deepseek.com/a/chat/s/second';
+  expect(await sidebar.evaluate(() => saved.webUrls.deepseek)).toBe(first);
+  await web.evaluate(() => {
+    history.pushState({}, '', '/a/chat/s/second?ignored=yes#view');
+    window.dispatchEvent(new Event('blur'));
+  });
+  await expect.poll(() => sidebar.evaluate(() => store.state().url)).toBe(second);
+  await expect(sidebar.getByTestId('webai-open')).toHaveText('返回上次');
+  expect(await sidebar.evaluate(() => saved.webUrls.deepseek)).toBe(first);
+  await sidebar.evaluate(() => panel.setSelection({ attachment_key: 'PDF00001', page: 3, text: 'Only this selected sentence.' }));
+  await sidebar.getByTestId('selection-translate').click();
+  await expect.poll(() => sidebar.evaluate(() => events.filter(e => e.type === 'answer').length), { timeout: 15000 }).toBe(2);
+  expect(await web.evaluate(() => sends)).toBe(2);
+  await expect(web.locator('main ._4f9bf79').last()).toContainText('Only this selected sentence.');
+  expect(await sidebar.evaluate(() => saved.webUrls.deepseek)).toBe(second);
+  await expect(sidebar.locator('.zrp-message-assistant .zrp-md').last()).toContainText('最后一段不能遗漏。');
+  await expect(sidebar.locator('.zrp-error-inline')).toHaveCount(0);
+  await expect(sidebar.getByTestId('webai-chat-send')).toBeEnabled();
   expect(errors).toEqual([]);
   await sidebar.evaluate(() => { panel.destroy(); store.destroy(); });
 });

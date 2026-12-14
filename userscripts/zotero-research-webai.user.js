@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Zotero 网页 AI 中继
 // @namespace    zotero-research
-// @version      1.1.11
+// @version      1.1.13
 // @updateURL    https://github.com/daxiaxiong88/zotero-research/releases/latest/download/zotero-research-webai.meta.js
 // @downloadURL  https://github.com/daxiaxiong88/zotero-research/releases/latest/download/zotero-research-webai.user.js
 // @supportURL   https://github.com/daxiaxiong88/zotero-research/issues
@@ -174,6 +174,10 @@
       for (const entry of entries) {
         if (entry.target?.isConnected && entry.target.getBoundingClientRect().top <= reference) { current = entry; }
       }
+      if (options.sideRoot && scrollRoot.scrollHeight > scrollRoot.clientHeight
+        && scrollRoot.scrollHeight - scrollRoot.clientHeight - scrollRoot.scrollTop < 2) {
+        current = entries[entries.length - 1];
+      }
       if (current) { activate(current.id, true); }
     }
     function schedulePosition() {
@@ -306,6 +310,8 @@
           if (markers.children[index] !== dot) { markers.insertBefore(dot, markers.children[index] || null); }
         });
         host.hidden = !entries.length;
+        // A restored transcript can be visible before the first animation frame.
+        if (options.sideRoot && entries.length && !host.style.left) { dockToSidebar(); }
         resizeObserver?.disconnect();
         if (entries.length) { resizeObserver?.observe(scrollRoot); }
         if (options.sideRoot) { resizeObserver?.observe(options.sideRoot); }
@@ -1465,6 +1471,8 @@
       this.manualBaseline = null;
       this.chatGPTTextPaste = null;
       this.pollReq = null;
+      this.observedRoute = this.liveRoute();
+      this.routeSince = Date.now();
       this.pollDelayTimer = null;
       this.reconnectTimer = null;
       this.domWatchInterval = null;
@@ -1605,10 +1613,29 @@
         }
       });
       window.addEventListener('beforeunload', () => { void this.disconnect(); });
+      // SPA navigation may leave a long poll open on the previous thread.
+      // Refresh only an idle poll. An offer being claimed must run to completion.
+      const routeChanged = () => {
+        const url = this.liveRoute();
+        if (url === this.observedRoute) { return; }
+        this.observedRoute = url;
+        this.routeSince = Date.now();
+        if (this.supportsPaperSessions && this.isRunning && this.isConnected
+          && !this.currentTaskId && !this.isSendingUpdate && this.pollReq && !this.pollReq.claimId) {
+          this.killPoll();
+          void this.startPolling();
+        }
+      };
+      window.navigation?.addEventListener?.('currententrychange', routeChanged);
+      window.addEventListener('popstate', routeChanged);
+      window.addEventListener('blur', routeChanged);
+      document.addEventListener('visibilitychange', routeChanged);
       this.lockTimer = setInterval(() => {
         if (this.isRunning && this.hasLock()) { this.forceLock(); }
       }, 10000);
-      const connectHere = new URLSearchParams(location.hash.slice(1)).get('zra-connect') === '1';
+      const params = new URLSearchParams(location.hash.slice(1));
+      const connectHere = params.get('zra-connect') === '1';
+      this.launch = connectHere ? (params.get('zra-launch') || '').slice(0, 80) : '';
       if (connectHere) { history.replaceState(null, document.title, location.pathname + location.search); }
       this.startConnection(connectHere);
     }
@@ -1694,8 +1721,8 @@
         const res = await gmRequest({
           action: 'connect',
           ai: this.config.name,
-          capabilities: ['pdf-upload'],
-          url: location.href,
+          capabilities: ['pdf-upload', 'paper-session-v1'],
+          ...this.pollLocation(), launch: this.launch || '',
           sessionSecret: secret,
           version: GM_info.script.version,
         }, 5000).promise;
@@ -1715,6 +1742,7 @@
           this.supportsHeartbeat = res.capabilities?.includes('task-heartbeat') === true;
           this.supportsDomWake = res.capabilities?.includes('dom-wake') === true;
           this.supportsOrderedUpdates = res.capabilities?.includes('ordered-updates') === true;
+          this.supportsPaperSessions = res.capabilities?.includes('paper-session-v1') === true;
           if (this.domWatchInterval || this.cancelGeminiCompletion || this.cancelChatGPTCompletion) { this.startDomWake(); }
           this.startHeartbeatLoop();
           if (!silent) { notify('Zotero：联动成功'); }
@@ -1769,9 +1797,31 @@
       }, 500);
     }
 
-    async startPolling() {
+    liveRoute() {
+      return location.origin + (location.pathname.replace(/\/+$/, '') || '/');
+    }
+
+    pollLocation() {
+      const url = this.liveRoute();
+      if (this.observedRoute !== url) {
+        // When the browser emitted no navigation event, don't invent a time.
+        this.observedRoute = url;
+        this.routeSince = 0;
+      }
+      return { url, routeSince: this.routeSince };
+    }
+
+    checkTaskRoute() {
+      if (this.taskRoute && this.liveRoute() !== this.taskRoute) {
+        throw new Error('网页已切换对话，已停止投递。请切回本文并检查草稿。');
+      }
+    }
+
+    async startPolling(claimId) {
       if (this.currentTaskId || this.isSendingUpdate || this.pollReq || !this.isConnected || !this.isRunning || !this.hasLock()) { return; }
-      const request = gmRequest({ action: 'poll', sessionSecret: this.sessionSecret }, POLL_TIMEOUT_MS + 5000);
+      const request = gmRequest({ action: 'poll', sessionSecret: this.sessionSecret,
+        ...this.pollLocation(), ...(claimId ? { claimId } : {}) }, POLL_TIMEOUT_MS + 5000);
+      request.claimId = claimId;
       this.pollReq = request;
       try {
         const res = await request.promise;
@@ -1786,6 +1836,7 @@
           this.handshake({ silent: true });
           return;
         }
+        if (res.offer) { return this.startPolling(res.offer); }
         if (res.task) { this.executeTask(res.task); }
         this.startPolling();
       } catch (error) {
@@ -1824,6 +1875,7 @@
       this.pendingUpdateRequest?.abort();
       this.pendingUpdateRequest = null;
       this.updateSequence = 0;
+      this.taskRoute = '';
       this.currentTaskId = null;
       this.doneSignal = false;
       this.accumulatedText = '';
@@ -1958,6 +2010,7 @@
       try {
         const request = gmRequest({
           action: 'update', id: tid, text: textToSend || '', isDone: doneToSend,
+          ...(this.taskRoute ? { url: this.liveRoute(), sent: Boolean(this.lastTask?.sendAcknowledged || this.lastTask?.send?.clicked) } : {}),
           ...(this.supportsOrderedUpdates ? { updateSequence: sequence } : {}),
           sessionSecret: this.sessionSecret,
         }, 8000);
@@ -2083,6 +2136,7 @@
         this.isSendingUpdate = true;
         this.resetTaskState('replaced');
         this.currentTaskId = task.id;
+        this.taskRoute = task.route || '';
         this.taskStartedAt = Date.now();
         this.lastUpload = null;
         this.lastHeartbeatAt = null;
@@ -2095,6 +2149,7 @@
           networkCaptures: 0, networkChars: 0, heartbeatReplies: 0,
         };
         this.recordDiagnostic('task-received');
+        this.checkTaskRoute();
         if (this.config.name === 'ChatGPT') { this.captureChatGPTTurn(); }
         if (this.config.name === 'Gemini') { this.captureGeminiTurn(); }
         if (this.config.name === 'ChatGPT' && this.hasStreamingControl()) {
@@ -2109,6 +2164,7 @@
         const receipts = [];
         const uploadedPdfs = [];
         const protectDraft = editor => {
+          this.checkTaskRoute();
           this.assertComposerPdfs(editor, uploadedPdfs);
           if (!pdfs.length) { return; }
           if (this.currentTaskId !== task.id || !this.isRunning) { throw new Error('PDF 任务已取消。'); }
@@ -2132,6 +2188,7 @@
           this.onNewData('', true);
           return;
         }
+        if (images.length && this.taskRoute) { await this.notifySidebar('正在上传截图…'); }
         if (pdfs.length) {
           this.setTaskPhase('uploading');
           // Track each screenshot independently: a later upload can replace its preview.
@@ -2166,6 +2223,7 @@
         }
         if (this.currentTaskId !== task.id) { return; }
         this.setTaskPhase('filling');
+        this.checkTaskRoute();
         let filled = prompt ? await this.fillInput(inputConfig, prompt, protectDraft) : true;
         if (this.currentTaskId !== task.id) { return; }
         if (prompt && (!filled || !this.inputAccepts(inputConfig, prompt))) {
@@ -2200,6 +2258,9 @@
           return;
         }
         this.lastTask.sendAcknowledged = !this.manualBaseline && !this.awaitingManualSend;
+        if (this.taskRoute && (pdfs.length || images.length) && this.lastTask.sendAcknowledged) {
+          void this.notifySidebar('附件已随问题发送，等待回答…');
+        }
         this.setTaskPhase(this.awaitingManualSend ? 'waiting-manual-send'
           : this.manualBaseline ? 'waiting-send-confirmation' : 'waiting-answer');
         if (this.config.output?.type === 'dom' || ['ChatGPT', 'Gemini'].includes(this.config.name)) { this.startDomWatcher(); }
@@ -3091,6 +3152,7 @@
 
     async deliverTransfer(transfer, input, fileInput, confirmed, taskId, { pdf = false } = {}) {
       const assertActive = () => {
+        this.checkTaskRoute();
         if (this.currentTaskId !== taskId || (taskId && !this.isRunning)) { throw new Error('附件任务已取消。'); }
       };
       const drop = async () => {
@@ -3567,7 +3629,11 @@
     }
 
     async handleSend(send, messageSelector, checkAttachments) {
-      const checkDraft = checkAttachments || (() => this.assertComposerPdfs(this.taskEditor()));
+      const checkDraft = () => {
+        this.checkTaskRoute();
+        if (checkAttachments) { checkAttachments(); }
+        else { this.assertComposerPdfs(this.taskEditor()); }
+      };
       const taskId = this.currentTaskId;
       const cancelled = () => this.currentTaskId !== taskId || (taskId && !this.isRunning);
       if (this.config.name === 'ChatGPT' && !this.chatGPTBaseline) { this.captureChatGPTTurn(); }
