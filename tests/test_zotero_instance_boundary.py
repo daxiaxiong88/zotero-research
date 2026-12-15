@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from contextvars import copy_context
+from contextvars import Context, copy_context
 
 import httpx
 import pytest
 
-from zotero_research_mcp.zotero import ZoteroLocalClient
+from zotero_research_mcp.service import ResearchService
+from zotero_research_mcp.zotero import ZoteroInstanceMismatch, ZoteroLocalClient
 
 INSTANCE_A = "instance-a"
 INSTANCE_B = "instance-b"
@@ -138,6 +139,8 @@ def test_pinned_attachment_response_missing_or_different_id_is_rejected_before_b
 
 def test_read_http_412_is_instance_mismatch_without_body_echo() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/":
+            return _health_response(INSTANCE_A)
         if request.url.path.endswith("/items/top"):
             return httpx.Response(
                 412,
@@ -200,3 +203,117 @@ def test_pinned_contexts_are_isolated_for_read_headers() -> None:
     assert result_a.items == []
     assert result_b.items == []
     assert seen_search_ids == [INSTANCE_A, INSTANCE_B]
+
+
+@pytest.mark.parametrize("check_health_first", [False, True])
+def test_service_binds_once_across_independent_tool_contexts(check_health_first: bool) -> None:
+    requests: list[tuple[str, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append((request.url.path, request.headers.get("Zotero-Server-ID")))
+        if request.url.path == "/api/":
+            return _health_response(INSTANCE_A)
+        if request.url.path.endswith("/items/top"):
+            return _children_response(INSTANCE_A)
+        if request.url.path.endswith("/PARENT23"):
+            return _item_response(INSTANCE_A)
+        if request.url.path.endswith("/children"):
+            return _children_response(INSTANCE_B, body={"SECRET": "wrong library"})
+        raise AssertionError(request.url)
+
+    service = ResearchService(zotero=ZoteroLocalClient(transport=httpx.MockTransport(handler)))
+    if check_health_first:
+        assert Context().run(service.health_check).status == "ok"
+    assert Context().run(service.search_items, "paper").items == []
+    with pytest.raises(ZoteroInstanceMismatch) as exc:
+        Context().run(service.get_item_context, "PARENT23")
+    assert "SECRET" not in str(exc.value)
+    assert requests == [
+        ("/api/", None),
+        ("/api/users/0/items/top", INSTANCE_A),
+        ("/api/users/0/items/PARENT23", INSTANCE_A),
+        ("/api/users/0/items/PARENT23/children", INSTANCE_A),
+    ]
+
+
+@pytest.mark.parametrize("changed_id", [INSTANCE_B, None])
+def test_service_health_never_silently_rebinds_or_downgrades(changed_id: str | None) -> None:
+    ids = iter([INSTANCE_A, changed_id])
+    read_headers: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/":
+            return _health_response(next(ids))
+        read_headers.append(request.headers.get("Zotero-Server-ID"))
+        return _children_response(changed_id)
+
+    service = ResearchService(zotero=ZoteroLocalClient(transport=httpx.MockTransport(handler)))
+    assert service.health_check().status == "ok"
+    changed = service.health_check()
+    assert changed.status == "degraded"
+    assert changed.zotero.read_supported is False
+    with pytest.raises(ZoteroInstanceMismatch):
+        service.search_items("paper")
+    assert read_headers == [INSTANCE_A]
+
+
+@pytest.mark.parametrize("server_id", [None, "", "   ", "first, second"])
+def test_unidentified_zotero_10_cannot_supply_data_but_valid_retry_can_bind(
+    server_id: str | None,
+) -> None:
+    ids = iter([server_id, INSTANCE_A])
+    reads: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/":
+            return _health_response(next(ids))
+        reads.append(request.headers.get("Zotero-Server-ID"))
+        return _children_response(INSTANCE_A)
+
+    service = ResearchService(zotero=ZoteroLocalClient(transport=httpx.MockTransport(handler)))
+    with pytest.raises(ZoteroInstanceMismatch):
+        service.search_items("private query")
+    assert reads == []
+    assert service.search_items("paper").total == 0
+    assert reads == [INSTANCE_A]
+
+
+def test_legacy_v3_reads_require_consistent_zotero_headers_without_inventing_an_id() -> None:
+    legacy = {"Zotero-API-Version": "3", "X-Zotero-Version": "9.0.6"}
+    responses = iter([legacy, {}, {**legacy, "X-Zotero-Version": "10.0.1"}])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert "Zotero-Server-ID" not in request.headers
+        if request.url.path == "/api/":
+            return httpx.Response(200, headers=legacy)
+        return httpx.Response(200, headers=next(responses), json=[])
+
+    service = ResearchService(zotero=ZoteroLocalClient(transport=httpx.MockTransport(handler)))
+    report = service.health_check()
+    assert report.status == "ok"
+    assert report.zotero.server_id is None
+    assert report.zotero.detail
+    assert service.search_items("paper").items == []
+    with pytest.raises(ZoteroInstanceMismatch):
+        service.search_items("paper")
+    with pytest.raises(ZoteroInstanceMismatch):
+        service.search_items("paper")
+
+
+def test_service_does_not_bind_to_arbitrary_http_200_or_failed_probes() -> None:
+    responses = iter(
+        [httpx.Response(200, text="SECRET"), httpx.Response(503), _health_response(INSTANCE_A)]
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/":
+            return next(responses)
+        assert request.headers["Zotero-Server-ID"] == INSTANCE_A
+        return _children_response(INSTANCE_A)
+
+    service = ResearchService(zotero=ZoteroLocalClient(transport=httpx.MockTransport(handler)))
+    report = service.health_check()
+    assert report.status == "degraded"
+    assert "SECRET" not in report.model_dump_json()
+    assert service.health_check().zotero.reachable is False
+    assert service.search_items("paper").items == []

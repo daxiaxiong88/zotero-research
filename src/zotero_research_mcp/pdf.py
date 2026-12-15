@@ -24,6 +24,10 @@ class PdfExtractionError(RuntimeError):
     """Raised when a PDF cannot be read safely."""
 
 
+class PdfFileError(PdfExtractionError):
+    """A per-file failure with a path-free reason for the selection report."""
+
+
 class PdfExtractor:
     """Extract selectable text quickly and escalate only when explicitly allowed."""
 
@@ -45,9 +49,13 @@ class PdfExtractor:
         if force_heavy and not allow_heavy_fallback:
             raise ValueError("force_heavy=True requires allow_heavy_fallback=True")
 
-        resolved_path = path.resolve()
-        if not resolved_path.is_file():
-            raise PdfExtractionError(f"PDF attachment does not exist: {resolved_path.name}")
+        try:
+            resolved_path = path.resolve()
+            is_file = resolved_path.is_file()
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise PdfFileError("PDF attachment path is inaccessible") from exc
+        if not is_file:
+            raise PdfFileError("PDF attachment does not exist")
 
         fast_pages = self._extract_with_pymupdf(resolved_path)
         fast_quality = assess_pdf_quality(fast_pages)
@@ -101,11 +109,11 @@ class PdfExtractor:
         try:
             with pymupdf.open(path) as document:  # type: ignore[no-untyped-call]
                 if not document.is_pdf:
-                    raise PdfExtractionError(
+                    raise PdfFileError(
                         "Attachment is not a PDF (PyMuPDF detected another document format)."
                     )
                 if document.needs_pass:
-                    raise PdfExtractionError("Encrypted PDF requires a password.")
+                    raise PdfFileError("Encrypted PDF requires a password.")
                 return [
                     PdfPage(number=index + 1, text=_normalize_page_text(page.get_text("text")))
                     for index, page in enumerate(document)
@@ -113,7 +121,7 @@ class PdfExtractor:
         except PdfExtractionError:
             raise
         except (OSError, RuntimeError, ValueError) as exc:
-            raise PdfExtractionError(f"Unable to parse PDF: {path.name}") from exc
+            raise PdfFileError("Unable to parse PDF") from exc
 
 
 def assess_pdf_quality(pages: list[PdfPage]) -> PdfQuality:

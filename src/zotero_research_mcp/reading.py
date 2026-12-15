@@ -23,22 +23,24 @@ _SECTION_SPECS: tuple[tuple[ReadingSectionKey, str, str], ...] = (
     (
         'research_question',
         'Research question',
-        'research question objective hypothesis aim compared',
+        'research question objective hypothesis aim compared 研究问题 目的 假设 目标 动机',
     ),
     (
         'methods',
         'Methods',
-        'methods study design experiment randomized participants sample measurement',
+        'methods study design experiment randomized participants sample measurement '
+        '方法 设计 实验 样本 测量',
     ),
     (
         'key_findings',
         'Key findings',
-        'results key findings effect outcome endpoint increased decreased',
+        'results key findings effect outcome endpoint increased decreased 结果 发现 结论 效应',
     ),
     (
         'limitations',
         'Limitations',
-        'limitations uncertainty bias generalizability short follow-up future work',
+        'limitations uncertainty bias generalizability short follow-up future work '
+        '局限 不足 偏倚 不确定性 展望',
     ),
 )
 
@@ -81,7 +83,7 @@ class ReadingCardBuilder:
         evidence_by_id: dict[str, EvidenceSpan] = {}
         warnings: list[str] = []
         for key, _title, query in _SECTION_SPECS:
-            result = self._retriever.retrieve(extraction, query, top_k=2)
+            result = self._retriever.retrieve(extraction, query, top_k=2, whole_keywords=True)
             evidence_by_section[key] = result.evidence
             for evidence in result.evidence:
                 evidence_by_id.setdefault(evidence.evidence_id, evidence)
@@ -89,12 +91,18 @@ class ReadingCardBuilder:
                 if warning not in warnings:
                     warnings.append(warning)
 
+        missing = [title for key, title, _ in _SECTION_SPECS if not evidence_by_section[key]]
+        overview = self._retriever.overview(extraction) if missing else None
+        if overview is not None:
+            evidence_by_id.setdefault(overview.evidence_id, overview)
+            warnings.append(f'{"、".join(missing)} 未命中对应关键词，概览摘录仅供参考。')
+
         ordered_evidence = sorted(
             evidence_by_id.values(),
             key=lambda evidence: (evidence.page, evidence.chunk_index),
         )
         if self._model is None:
-            sections = self._extractive_sections(evidence_by_section)
+            sections = self._extractive_sections(evidence_by_section, overview)
             return ReadingCard(
                 item_key=item.key,
                 attachment_key=extraction.attachment_key,
@@ -135,11 +143,18 @@ class ReadingCardBuilder:
     @staticmethod
     def _extractive_sections(
         evidence_by_section: Mapping[ReadingSectionKey, list[EvidenceSpan]],
+        overview: EvidenceSpan | None,
     ) -> list[ReadingCardSection]:
         sections: list[ReadingCardSection] = []
         for key, title, _query in _SECTION_SPECS:
             evidence = evidence_by_section[key]
-            summary = evidence[0].text if evidence else 'No matching evidence found.'
+            if evidence:
+                summary = evidence[0].text
+            elif overview is not None:
+                summary = f'概览摘录（本节未直接命中）\n{overview.text}'
+                evidence = [overview]
+            else:
+                summary = '未提取到可检索的原文。'
             sections.append(
                 ReadingCardSection(
                     key=key,

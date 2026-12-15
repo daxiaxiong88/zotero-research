@@ -235,87 +235,135 @@
   }
 
   /** Heuristic: a $…$ span is math when it looks like math, not currency. */
-  function looksLikeMath(content) {
-    var value = String(content || '').trim();
+  function looksLikeMath(content, following) {
+    // A price can precede another price or a real formula. In either case
+    // leave the second dollar available as a possible opening delimiter.
+    if (/\d/.test(following) || /^\s/.test(content) !== /\s$/.test(content)) return false;
+    var value = content.trim();
     if (!value || value.length > 400) return false;
-    // A bare number between dollar signs is more likely a price than math.
-    if (/^[+-]?\d[\d,.]*$/.test(value)) return false;
+    // Don't match through a code span or across surrounding Markdown in
+    // e.g. "**$5** for **$x$**". Still accept "$2x$", "$ x^2 $" and "$30^\circ$".
+    if (value.includes('`') || /^[+-]?\d[\d,.]*$/.test(value)) return false;
+    if (/^[+-]?\d/.test(value) && /(?:\*\*|~~|\[|\()$/.test(value)) return false;
     return /[\\^_{}=<>+*/]|[A-Za-zα-ωΑ-Ω]/.test(value);
   }
 
-  // One combined inline pattern; group order matters (see renderInline).
-  var INLINE = new RegExp(
-    '(' + /\*\*([^*]+)\*\*/.source + ')'
-    + '|(' + /(^|[^*])\*([^*\n]+)\*(?!\*)/.source + ')'
-    + '|(' + /`([^`\n]+)`/.source + ')'
-    + '|(' + /~~([^~]+)~~/.source + ')'
-    + '|(' + /\[([^\]]*)\]\((https?:\/\/[^)\s]+)\)/.source + ')',
-    'g',
-  );
+  /** Hide complete code/math spans from Markdown delimiters, keeping source
+   * offsets. No placeholder in model text can impersonate a token. */
+  function inlineTokens(text) {
+    var marks = [];
+    var delimiters = /`+|\\[\\$()\[\]]|\$/g;
+    var match;
+    while ((match = delimiters.exec(text)) !== null) {
+      if (match[0] !== '\\\\' && match[0] !== '\\$') {
+        marks.push({ marker: match[0], start: match.index });
+      }
+    }
+    if (!marks.length) return { masked: text, tokens: [] };
+    // Index the next compatible close once. Unfinished streamed delimiters
+    // must not trigger repeated searches through the remainder of the line.
+    var next = new Map();
+    for (var i = marks.length - 1; i >= 0; i -= 1) {
+      var marker = marks[i].marker;
+      var close = marker === '\\(' ? '\\)' : marker === '\\[' ? '\\]' : marker;
+      marks[i].close = next.get(close);
+      next.set(marker, marks[i].start);
+    }
 
-  function appendText(node, value) {
-    node.appendChild(node.ownerDocument.createTextNode(value));
+    var tokens = [];
+    var masked = '';
+    var cursor = 0;
+    for (var j = 0; j < marks.length; j += 1) {
+      var mark = marks[j];
+      var start = mark.start;
+      var end = mark.close;
+      var open = mark.marker;
+      if (start < cursor || end === undefined || open === '\\)' || open === '\\]') continue;
+      // Pair dollars individually first so adjacent $x$$y$ still works.
+      if (open === '$' && end === start + 1) {
+        end = marks[j + 1].close;
+        if (end === undefined || text[end + 1] !== '$') continue;
+        open = '$$';
+      }
+      if (end <= start + open.length) continue;
+      var value = text.slice(start + open.length, end);
+      if (open === '$' && !looksLikeMath(value, text[end + 1])) continue;
+      end += open.length;
+      tokens.push({ start: start, end: end, value: value, code: open[0] === '`',
+        display: open === '$$' || open === '\\[' });
+      masked += text.slice(cursor, start) + ' '.repeat(end - start);
+      cursor = end;
+    }
+    return { masked: masked + text.slice(cursor), tokens: tokens };
   }
 
-  /** Core inline pass: bold/italic/code/strike/links, all built as DOM nodes. */
-  function renderInlineCore(doc, parent, source) {
-    var text = String(source || '');
-    var cursor = 0;
-    var match;
-    INLINE.lastIndex = 0;
-    while ((match = INLINE.exec(text)) !== null) {
-      if (match.index > cursor) appendText(parent, text.slice(cursor, match.index));
-      if (match[1] !== undefined) {
-        parent.appendChild(create(doc, 'strong', '', match[2]));
-      } else if (match[3] !== undefined) {
-        if (match[4]) appendText(parent, match[4]);
-        parent.appendChild(create(doc, 'em', '', match[5]));
-      } else if (match[6] !== undefined) {
-        parent.appendChild(create(doc, 'code', 'zrp-md-code', match[7]));
-      } else if (match[8] !== undefined) {
-        parent.appendChild(create(doc, 'del', '', match[9]));
-      } else if (match[10] !== undefined) {
-        // Links: http/https only, label shown as plain text.
-        var anchor = create(doc, 'a', 'zrp-md-link', match[11] || match[12]);
-        anchor.setAttribute('href', match[12]);
-        parent.appendChild(anchor);
-      }
-      cursor = match.index + match[0].length;
-    }
-    if (cursor < text.length) appendText(parent, text.slice(cursor));
-  }
+  // Each label excludes its own delimiter, bounding nesting to one emphasis,
+  // one strike and one link. A URL cannot contain a masked space or span
+  // successive unfinished "(https://" openings.
+  var INLINE_SOURCE = /\*\*([^*]+)\*\*/.source
+    + '|' + /(?<!\*)\*([^*]+)\*(?!\*)/.source
+    + '|' + /~~([^~]+)~~/.source
+    + '|' + /\[([^\[\]]*)\]\((https?:\/\/(?:[^()\s]|\([^()\s]*\))+)\)/.source;
 
-  /** Inline pass with $…$, $$…$$ and \(…\) math before Markdown rules. */
-  function renderInline(doc, parent, source) {
-    var text = String(source || '');
-    var math = /`[^`\n]+`|\\\((.+?)\\\)|\$\$([^$\n]+)\$\$|\$([^$\n]+)\$|\\\[(.+?)\\\]/g;
-    var cursor = 0;
-    var match;
-    while ((match = math.exec(text)) !== null) {
-      if (match.index > cursor) renderInlineCore(doc, parent, text.slice(cursor, match.index));
-      if (match[0][0] === '`') {
-        renderInlineCore(doc, parent, match[0]);
-        cursor = match.index + match[0].length;
-        continue;
+  function renderInline(doc, parent, text) {
+    var inline = inlineTokens(text);
+    var tokenIndex = 0;
+    function appendRange(node, start, end) {
+      while (tokenIndex < inline.tokens.length && inline.tokens[tokenIndex].start < end) {
+        var token = inline.tokens[tokenIndex++];
+        if (start < token.start) node.appendChild(doc.createTextNode(text.slice(start, token.start)));
+        if (token.code) node.appendChild(create(doc, 'code', 'zrp-md-code', token.value));
+        else renderMathSpan(doc, node, token.value, token.display);
+        start = token.end;
       }
-      var expression = match[1] !== undefined ? match[1]
-        : (match[2] !== undefined ? match[2] : (match[3] !== undefined ? match[3] : match[4]));
-      if (match[1] !== undefined || match[2] !== undefined || match[4] !== undefined || looksLikeMath(expression)) {
-        renderMathSpan(doc, parent, expression, match[2] !== undefined || match[4] !== undefined);
-      }
-      else appendText(parent, match[0]);
-      cursor = match.index + match[0].length;
+      if (start < end) node.appendChild(doc.createTextNode(text.slice(start, end)));
     }
-    if (cursor < text.length) renderInlineCore(doc, parent, text.slice(cursor));
+
+    function appendFormatted(node, masked, offset) {
+      var pattern = new RegExp(INLINE_SOURCE, 'g');
+      var cursor = offset;
+      var match;
+      while ((match = pattern.exec(masked)) !== null) {
+        var start = offset + match.index;
+        appendRange(node, cursor, start);
+        var tag = match[1] ? 'strong' : match[2] ? 'em' : match[3] ? 'del' : 'a';
+        var child = create(doc, tag, tag === 'a' ? 'zrp-md-link' : '');
+        var label = match[1] || match[2] || match[3] || match[4];
+        if (tag === 'a') child.setAttribute('href', match[5]);
+        if (label) appendFormatted(child, label, start + (tag === 'em' || tag === 'a' ? 1 : 2));
+        else child.textContent = match[5];
+        node.appendChild(child);
+        cursor = offset + pattern.lastIndex;
+      }
+      appendRange(node, cursor, offset + masked.length);
+    }
+    appendFormatted(parent, inline.masked, 0);
   }
 
   function isTableDivider(line) {
-    return /^\s*\|?[\s:|-]+\|[\s:|-]*$/.test(line) && line.indexOf('-') >= 0;
+    return line.indexOf('-') >= 0 && line.indexOf('|', 1) >= 0 && /^[\s:|-]+$/.test(line);
   }
 
   function splitTableRow(line) {
-    return line.replace(/^\s*\|/, '').replace(/\|\s*$/, '').split('|')
-      .map(function trim(cell) { return cell.trim(); });
+    var text = line.trim();
+    var masked = inlineTokens(text).masked;
+    var cells = [];
+    var cell = '';
+    var cursor = 0;
+    var pipes = /\\\\|\\\||\|/g;
+    var match;
+    while ((match = pipes.exec(masked)) !== null) {
+      if (match[0] === '\\\\') continue; // An even pair does not escape a following pipe.
+      cell += text.slice(cursor, match.index);
+      cursor = pipes.lastIndex;
+      if (match[0] === '\\|') cell += '|';
+      else if (match.index > 0) {
+        cells.push(cell.trim());
+        cell = '';
+      }
+    }
+    if (cell || cursor < text.length) cells.push((cell + text.slice(cursor)).trim());
+    return cells;
   }
 
   /** Block pass: math blocks, fenced code, headings, lists, quotes, tables, rules, paragraphs. */
@@ -422,11 +470,12 @@
         var tbody = create(doc, 'tbody', '');
         bodyRows.forEach(function addBody(row) {
           var tr = create(doc, 'tr', '');
-          headCells.forEach(function addCell(_cell, cellIndex) {
+          var width = Math.max(headCells.length, row.length);
+          for (var cellIndex = 0; cellIndex < width; cellIndex += 1) {
             var td = create(doc, 'td', 'zrp-md-td');
             renderInline(doc, td, row[cellIndex] || '');
             tr.appendChild(td);
-          });
+          }
           tbody.appendChild(tr);
         });
         table.appendChild(tbody);

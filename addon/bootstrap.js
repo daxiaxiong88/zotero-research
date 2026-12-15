@@ -1952,6 +1952,10 @@ function zraCreateAddon(data) {
       documents.delete(win.document);
     },
     async stop() {
+      // Let panels enqueue their last snapshot while the session queues still
+      // accept writes and the relay can confirm any already delivered answer.
+      for (const record of records.values()) record.panel?.destroy();
+      records.clear();
       alive = false;
       browserLauncher.destroy();
       // Existing jobs notice shutdown in their bounded process-wait loop.
@@ -1968,8 +1972,6 @@ function zraCreateAddon(data) {
       relayStore?.destroy();
       Zotero.Reader.unregisterEventListener('renderTextSelectionPopup', selectionListener);
       try { Services.obs.removeObserver(reconnectObserver, ZRA_TOPIC); } catch (_) {}
-      for (const record of records.values()) record.panel?.destroy();
-      records.clear();
       await flushSessionQueues();
       if (sectionID) Zotero.ItemPaneManager.unregisterSection(sectionID);
       if (preferenceID) Zotero.PreferencePanes.unregister(preferenceID);

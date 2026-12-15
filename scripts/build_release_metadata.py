@@ -8,6 +8,11 @@ import re
 import zipfile
 from pathlib import Path
 
+if __package__:
+    from .build_addon import ALLOWED_RUNTIME_FILES, REQUIRED_RUNTIME_FILES, RUNTIME_DIRECTORIES
+else:
+    from build_addon import ALLOWED_RUNTIME_FILES, REQUIRED_RUNTIME_FILES, RUNTIME_DIRECTORIES
+
 ROOT = Path(__file__).resolve().parents[1]
 REPOSITORY = "https://github.com/daxiaxiong88/zotero-research"
 
@@ -15,12 +20,20 @@ REPOSITORY = "https://github.com/daxiaxiong88/zotero-research"
 def metadata_contents(xpi_path: Path) -> tuple[str, str]:
     manifest = json.loads((ROOT / "addon/manifest.json").read_text(encoding="utf-8"))
     with zipfile.ZipFile(xpi_path) as archive:
+        entries = archive.namelist()
+        names = set(entries)
+        missing = REQUIRED_RUNTIME_FILES.union(RUNTIME_DIRECTORIES) - names
+        unexpected = names - ALLOWED_RUNTIME_FILES - set(RUNTIME_DIRECTORIES)
+        if missing or unexpected or len(entries) != len(names):
+            raise ValueError(
+                f"Invalid XPI file list: missing={sorted(missing)}, "
+                f"unexpected={sorted(unexpected)}, "
+                f"duplicates={len(entries) - len(names)}"
+            )
         if json.loads(archive.read("manifest.json")) != manifest:
             raise ValueError("XPI manifest does not match the current release")
-        for name in archive.namelist():
-            if not name.endswith("/") and (
-                archive.read(name) != (ROOT / "addon" / name).read_bytes()
-            ):
+        for name in sorted(names - set(RUNTIME_DIRECTORIES)):
+            if archive.read(name) != (ROOT / "addon" / name).read_bytes():
                 raise ValueError(f"XPI source is stale: {name}")
     script = (ROOT / "userscripts/zotero-research-webai.user.js").read_text(encoding="utf-8")
     header = script.split("// ==/UserScript==", 1)[0] + "// ==/UserScript==\n"

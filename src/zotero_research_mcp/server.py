@@ -21,7 +21,8 @@ from .models import (
     SearchResults,
 )
 from .pdf_geometry import QuoteLocation
-from .service import ResearchService
+from .service import NoMatchingPdf, NoReadablePdf, ResearchService
+from .zotero import AttachmentLocationError, ZoteroInstanceMismatch
 
 _READ_ONLY = ToolAnnotations(
     readOnlyHint=True,
@@ -29,11 +30,11 @@ _READ_ONLY = ToolAnnotations(
     idempotentHint=True,
     openWorldHint=False,
 )
-_MODEL_PROCESSING = ToolAnnotations(
+_LOCAL_PROCESSING = ToolAnnotations(
     readOnlyHint=False,
     destructiveHint=False,
     idempotentHint=True,
-    openWorldHint=True,
+    openWorldHint=False,
 )
 _T = TypeVar('_T')
 
@@ -43,6 +44,14 @@ def _safe_content_call(operation: Callable[[], _T]) -> _T:
 
     try:
         return operation()
+    except ZoteroInstanceMismatch as exc:
+        raise ValueError('Zotero 实例已变化或缺少标识，请核对文献库后重新连接。') from exc
+    except NoMatchingPdf as exc:
+        raise ValueError('该文献没有匹配的 PDF 附件。') from exc
+    except AttachmentLocationError as exc:
+        raise ValueError('指定附件没有可用的本地 PDF 路径。') from exc
+    except NoReadablePdf as exc:
+        raise ValueError(f'没有可读的本地 PDF。{exc.details}') from exc
     except ModelResponseError as exc:
         raise ValueError('模型结果格式无效，未返回内容。') from exc
     except httpx.HTTPError as exc:
@@ -69,7 +78,7 @@ def create_mcp_server(*, service: ResearchService) -> FastMCP[None]:
     )
 
     @server.tool(
-        description='检查 Zotero 连接、PDF 解析器和可用模型。',
+        description='检查 Zotero Local API 连接、版本和读取支持情况。',
         annotations=_READ_ONLY,
         structured_output=True,
     )
@@ -82,7 +91,7 @@ def create_mcp_server(*, service: ResearchService) -> FastMCP[None]:
         structured_output=True,
     )
     def search_items(query: str, limit: int = 20) -> SearchResults:
-        return service.search_items(query, limit=limit)
+        return _safe_content_call(lambda: service.search_items(query, limit=limit))
 
     @server.tool(
         description='读取一条 Zotero 文献及其附件、子笔记元数据。',
@@ -134,7 +143,7 @@ def create_mcp_server(*, service: ResearchService) -> FastMCP[None]:
 
     @server.tool(
         description='生成四部分证据关联的论文阅读卡。',
-        annotations=_MODEL_PROCESSING,
+        annotations=_LOCAL_PROCESSING,
         structured_output=True,
     )
     def generate_reading_card(
@@ -154,7 +163,7 @@ def create_mcp_server(*, service: ResearchService) -> FastMCP[None]:
 
     @server.tool(
         description='基于 PDF 证据进行精读、问答、解释、翻译或同行评审。',
-        annotations=_MODEL_PROCESSING,
+        annotations=_LOCAL_PROCESSING,
         structured_output=True,
     )
     def analyze_paper(

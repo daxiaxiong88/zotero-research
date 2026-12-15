@@ -337,7 +337,7 @@ function sessionHarness(options = {}) {
       let adapter;
       h.context.ZoteroResearchPanel.mount = (_body, value) => {
         adapter = value;
-        return { setContext() {}, destroy() {} };
+        return { setContext() {}, destroy() { options.onPanelDestroy?.(value); } };
       };
       const doc = {
         defaultView: {}, createElementNS: () => ({}), documentElement: { appendChild() {} },
@@ -606,6 +606,25 @@ test('session queues are independent across items and continue after read/write 
   fixture.failRead(false);
   assert.equal(await adapter.saveChatSession('ITEMB001', { messages: [{ role: 'user', content: 'after-read-failure' }] }), true);
   await fixture.h.context.shutdown({}, 4);
+});
+
+test('shutdown accepts the last synchronous panel snapshot before closing the session queues', async () => {
+  let saved;
+  const fixture = sessionHarness({
+    onPanelDestroy(adapter) {
+      saved = adapter.saveChatSession('STOP002', { messages: [
+        { role: 'user', content: 'Question' },
+        { role: 'assistant', content: 'Latest fragment', incomplete: true, error: 'Interrupted' },
+      ] });
+    },
+  });
+  const adapter = await fixture.start();
+  await fixture.h.context.shutdown({}, 4);
+  assert.equal(await saved, true);
+  const snapshot = JSON.parse(fixture.files.get(fixture.pathFor('STOP002', '.json')));
+  assert.equal(snapshot.messages[1].content, 'Latest fragment');
+  assert.equal(snapshot.messages[1].incomplete, true);
+  assert.equal(await adapter.saveChatSession('STOP002', { messages: [] }), false);
 });
 
 test('shutdown waits for an in-flight session write without polling', async () => {

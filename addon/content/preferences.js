@@ -10,6 +10,11 @@ const API_FIELDS = {
   'zra-api-key': 'apiKey',
 };
 
+function validAPIBaseUrl(value) {
+  if (!/^https?:\/\/[^/?#\s]/i.test(value) || /\s/.test(value)) return false;
+  try { return Boolean(new URL(value).hostname); } catch (_) { return false; }
+}
+
 function resolveAPIProtocol(protocol, baseUrl) {
   const selected = String(protocol || 'auto').trim().toLowerCase();
   if (selected === 'anthropic' || selected === 'openai') return selected;
@@ -127,29 +132,62 @@ var ZoteroResearchPreferences = {
     }
   },
 
-  save() {
-    for (const [id, preference] of Object.entries(MINERU_FIELDS)) {
-      const element = document.getElementById(id);
-      if (element) Zotero.Prefs.set('researchAssistant.' + preference, (element.value || '').trim());
+  save(imported = null) {
+    // The manual Save button also saves MinerU. Import must leave its drafts alone.
+    if (!imported) {
+      for (const [id, preference] of Object.entries(MINERU_FIELDS)) {
+        const element = this.field(id);
+        if (element) Zotero.Prefs.set('researchAssistant.' + preference, (element.value || '').trim());
+      }
+      const mineruStatus = this.field('zra-mineru-status');
+      if (mineruStatus) mineruStatus.textContent = 'MinerU 路径已保存。';
     }
-    const mineruStatus = document.getElementById('zra-mineru-status');
-    if (mineruStatus) mineruStatus.textContent = 'MinerU 路径已保存。';
-    const base = (this.field('zra-api-base')?.value || '').trim();
-    const model = (this.field('zra-api-model')?.value || '').trim();
-    const key = (this.field('zra-api-key')?.value || '').trim();
-    if (base && !/^https?:\/\//i.test(base)) {
-      this.status('Base URL 必须以 http(s):// 开头。');
-      return;
-    }
+    const values = imported || {};
+    const fields = [];
     for (const [id, preference] of Object.entries(API_FIELDS)) {
       const element = this.field(id);
-      if (!element) continue;
-      const value = id === 'zra-api-protocol' ? element.value : (element.value || '').trim();
-      Zotero.Prefs.set('researchAssistant.' + preference, value);
+      if (!element) {
+        this.status('API 设置尚未加载，未保存。');
+        return false;
+      }
+      if (!imported) values[preference] = (element.value || '').trim();
+      fields.push({ element, preference });
     }
-    this.status(base && model
+    const base = values.apiBaseUrl;
+    if (base && !validAPIBaseUrl(base)) {
+      this.status('Base URL 必须以 http(s):// 开头并包含有效的主机名，未保存。');
+      return false;
+    }
+
+    // Zotero writes one preference at a time. Avoid mixing a new endpoint
+    // with the previous key if a later write fails.
+    const previous = [];
+    try {
+      for (const { preference } of fields) {
+        const name = 'researchAssistant.' + preference;
+        const oldValue = Zotero.Prefs.get(name);
+        const value = values[preference];
+        if (oldValue === value) continue;
+        previous.push({ name, oldValue });
+        if (Zotero.Prefs.set(name, value) === false || Zotero.Prefs.get(name) !== value) {
+          throw new Error('Write failed');
+        }
+      }
+    } catch (_) {
+      for (const { name, oldValue } of previous.reverse()) {
+        try { Zotero.Prefs.set(name, oldValue); } catch (_) {}
+      }
+      this.status('API 设置保存失败，请检查 Zotero 偏好设置。');
+      return false;
+    }
+    if (imported) {
+      for (const { element, preference } of fields) element.value = values[preference];
+      return true;
+    }
+    this.status(base && values.apiModel
       ? '已保存。在侧栏选择“API 直连”即可使用。'
       : '已保存（字段为空时侧栏的 API 直连不可用）。');
+    return true;
   },
 
   /** Read the provider CC Switch synced into ~/.claude/settings.json. */
@@ -161,23 +199,22 @@ var ZoteroResearchPreferences = {
       const raw = await Zotero.File.getContentsAsync(settingsPath);
       const settings = JSON.parse(raw);
       const env = settings && settings.env ? settings.env : {};
-      const baseUrl = env.ANTHROPIC_BASE_URL || '';
-      const apiKey = env.ANTHROPIC_AUTH_TOKEN || env.ANTHROPIC_API_KEY || '';
+      const baseUrl = (env.ANTHROPIC_BASE_URL || '').trim();
+      const apiKey = (env.ANTHROPIC_AUTH_TOKEN || '').trim() || (env.ANTHROPIC_API_KEY || '').trim();
       // CC Switch writes long-context markers like "[1M]" into the model id;
       // the gateway API expects the bare model name.
-      const model = String(env.ANTHROPIC_MODEL || '').replace(/\s*\[\d+[KkMm]\]\s*$/i, '');
+      const model = (env.ANTHROPIC_MODEL || '').trim().replace(/\[\d+[km]\]$/i, '').trim();
       if (!baseUrl || !model) {
         status('未在 ~/.claude/settings.json 中找到 CC Switch 当前提供方（需要 ANTHROPIC_BASE_URL 和 ANTHROPIC_MODEL）。');
-        return;
+        return false;
       }
-      this.field('zra-api-protocol').value = 'anthropic';
-      this.field('zra-api-base').value = baseUrl;
-      this.field('zra-api-model').value = model;
-      this.field('zra-api-key').value = apiKey;
-      this.save();
+      if (!this.save({ apiProtocol: 'anthropic', apiBaseUrl: baseUrl, apiModel: model, apiKey })) return false;
       status('已导入 CC Switch 当前提供方：' + model + ' @ ' + baseUrl + '（已保存）。');
-    } catch (error) {
-      status('导入失败：' + String(error?.message || error));
+      return true;
+    } catch (_) {
+      // JSON parse errors can contain fragments of the API key.
+      status('导入失败，请检查 ~/.claude/settings.json 文件及其配置格式。');
+      return false;
     }
   },
 

@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-PACKAGE_VERSION = "0.10.1"
+PACKAGE_VERSION = "0.10.2"
 EXPECTED_ADDON_ID = "zotero-research@local.invalid"
 EXPECTED_ZOTERO_MIN_VERSION = "10.0"
 EXPECTED_ZOTERO_MAX_VERSION = "10.0.*"
@@ -50,7 +50,7 @@ ALLOWED_RUNTIME_FILES = frozenset(
     }
 )
 REQUIRED_RUNTIME_FILES = ALLOWED_RUNTIME_FILES
-_DIRECTORY_ENTRIES = (
+RUNTIME_DIRECTORIES = (
     "content/",
     "locale/",
     "locale/en-US/",
@@ -505,7 +505,7 @@ def _write_xpi_atomically(output: Path, files: dict[str, bytes]) -> None:
     temporary_path = _temporary_path(output)
     try:
         with zipfile.ZipFile(temporary_path, "w", compression=zipfile.ZIP_STORED) as archive:
-            for relative_path in sorted((*_DIRECTORY_ENTRIES, *files)):
+            for relative_path in sorted((*RUNTIME_DIRECTORIES, *files)):
                 info = zipfile.ZipInfo(relative_path, date_time=_ZIP_TIMESTAMP)
                 info.compress_type = zipfile.ZIP_STORED
                 info.create_system = 0

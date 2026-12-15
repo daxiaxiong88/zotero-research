@@ -4,6 +4,7 @@ import hashlib
 import importlib
 import json
 import re
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -47,6 +48,26 @@ def test_metadata_check_detects_stale_feed_and_package(tmp_path: Path) -> None:
     update_path.write_text('{}', encoding='utf-8')
     with pytest.raises(ValueError, match='stale'):
         module.build_metadata(package.xpi_path, tmp_path, check=True)
+
+
+@pytest.mark.parametrize('change', ['missing', 'directory', 'extra', 'duplicate'])
+def test_metadata_rejects_invalid_runtime_inventory(tmp_path: Path, change: str) -> None:
+    module = importlib.import_module('scripts.build_release_metadata')
+    package = build_addon(output=tmp_path / 'release.xpi')
+    invalid = tmp_path / 'invalid.xpi'
+    with zipfile.ZipFile(package.xpi_path) as src, zipfile.ZipFile(invalid, 'w') as dst:
+        omitted = {'missing': 'bootstrap.js', 'directory': 'locale/zh-CN/'}.get(change)
+        for name in src.namelist():
+            if name != omitted:
+                dst.writestr(name, src.read(name))
+        if change == 'extra':
+            dst.writestr('unlisted.js', b'')
+        if change == 'duplicate':
+            with pytest.warns(UserWarning, match='Duplicate'):
+                dst.writestr('bootstrap.js', src.read('bootstrap.js'))
+    for check in (False, True):
+        with pytest.raises(ValueError, match='XPI file list'):
+            module.build_metadata(invalid, tmp_path, check=check)
 
 
 def test_checked_in_update_feed_and_meta_advertise_the_current_release() -> None:

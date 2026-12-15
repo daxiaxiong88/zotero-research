@@ -13,8 +13,13 @@ from __future__ import annotations
 import json
 import math
 import os
+import signal
 import subprocess
+import sys
 import tempfile
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -73,8 +78,7 @@ class MinerUParser:
             )
 
         page_count = _source_page_count(input_path)
-        with tempfile.TemporaryDirectory(prefix="zotero-mineru-") as temporary_directory:
-            output_directory = Path(temporary_directory)
+        with _temporary_output() as output_directory:
             config_path = output_directory / "mineru.json"
             _write_local_config(config_path, model_path)
             environment = _offline_environment(config_path)
@@ -97,6 +101,32 @@ class MinerUParser:
             content_list_path = _find_content_list(output_directory, input_path.stem)
             payload = _read_json(content_list_path)
             return _pages_from_content_list(payload, page_count)
+
+
+@contextmanager
+def _temporary_output() -> Iterator[Path]:
+    directory = tempfile.TemporaryDirectory(prefix="zotero-mineru-")
+    primary: BaseException | None = None
+    try:
+        yield Path(directory.name)
+    except BaseException as exc:
+        primary = exc
+        raise
+    finally:
+        # File handles may take a moment to close after a Windows job exits.
+        for delay in (0.05, 0.15, 0.3, 0):
+            try:
+                directory.cleanup()
+                break
+            except OSError as exc:
+                if delay and isinstance(exc, PermissionError):
+                    time.sleep(delay)
+                    continue
+                message = f"MinerU temporary output cleanup failed ({type(exc).__name__})."
+                if primary is None:
+                    raise MinerUParserError(message) from exc
+                primary.add_note(message)
+                break
 
 
 def _resolve_input_pdf(path: Path) -> Path:
@@ -196,21 +226,48 @@ def _write_local_config(path: Path, model_path: Path) -> None:
         raise MinerUParserError(f"Unable to create temporary MinerU config: {exc}") from exc
 
 
-def _run_mineru(
-    command: list[str], environment: dict[str, str], timeout_seconds: float
-) -> subprocess.CompletedProcess[str]:
+def _run_cli(command: list[str], *, cwd: Path, env: dict[str, str], timeout: float) -> int:
+    if sys.platform == "win32":
+        from ._mineru_windows import run_in_job
+
+        return run_in_job(command, cwd=cwd, env=env, timeout=timeout)
+
+    process = subprocess.Popen(
+        command,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        shell=False,
+        start_new_session=True,
+    )
     try:
-        completed = subprocess.run(
+        return process.wait(timeout=timeout)
+    except BaseException as exc:
+        # The session leader's PID is the private group ID. Signal it before
+        # reaping the leader, while that ID cannot be reused for a new group.
+        if process.returncode is None:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError as error:
+                exc.add_note(f"MinerU process group termination failed: {error}")
+                with suppress(OSError):
+                    process.kill()
+            with suppress(OSError, subprocess.TimeoutExpired):
+                process.wait(timeout=5)
+        raise
+
+
+def _run_mineru(command: list[str], environment: dict[str, str], timeout_seconds: float) -> None:
+    try:
+        returncode = _run_cli(
             command,
-            check=False,
             cwd=Path(command[command.index("-o") + 1]),
             env=environment,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            text=True,
             timeout=timeout_seconds,
-            shell=False,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except FileNotFoundError as exc:
         raise MinerUParserError(f"MinerU CLI executable was not found: {command[0]}") from exc
@@ -221,20 +278,17 @@ def _run_mineru(
     except OSError as exc:
         raise MinerUParserError(f"Unable to execute local MinerU CLI: {exc}") from exc
 
-    if completed.returncode != 0:
+    if returncode != 0:
         raise MinerUParserError(
             "Local MinerU CLI failed with exit code "
-            f"{completed.returncode}; inspect the local MinerU installation and model path."
+            f"{returncode}; inspect the local MinerU installation and model path."
         )
-    return completed
 
 
 def _find_content_list(output_directory: Path, document_stem: str) -> Path:
     expected_name = f"{document_stem}_content_list.json"
     exact_matches = [
-        candidate
-        for candidate in output_directory.rglob(expected_name)
-        if candidate.is_file()
+        candidate for candidate in output_directory.rglob(expected_name) if candidate.is_file()
     ]
     if len(exact_matches) == 1:
         return exact_matches[0]

@@ -26,7 +26,7 @@ class ZoteroStatus(BaseModel):
 
 
 class HealthReport(BaseModel):
-    """Connection and parser health exposed through ``health_check``."""
+    """Service version and Zotero Local API status exposed through ``health_check``."""
 
     status: Literal["ok", "degraded"]
     service_version: str

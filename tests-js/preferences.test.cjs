@@ -35,6 +35,7 @@ function preferences({ fetchImpl = async () => assert.fail('unexpected API reque
     setTimeout,
     clearTimeout,
     AbortController,
+    URL,
     fetch: fetchImpl,
     Zotero: {
       Prefs: {
@@ -56,6 +57,15 @@ function preferences({ fetchImpl = async () => assert.fail('unexpected API reque
     context: context,
     fields,
     events,
+    mockCCSwitch(env) {
+      context.Ci = { nsIFile: 'file' };
+      context.Services.dirsvc = { get: () => ({ path: '/home/test' }) };
+      context.PathUtils = { join: path.posix.join };
+      context.Zotero.File = { getContentsAsync: async (file) => {
+        assert.equal(file, '/home/test/.claude/settings.json');
+        return JSON.stringify({ env });
+      } };
+    },
     mountFragment() {
       fragmentRoot = { id: 'zra-preferences-root' };
       getElementById('zra-backend-path');
@@ -110,13 +120,89 @@ test('save persists API fields into Zotero preferences', () => {
   api.field('zra-api-base').value = 'https://api.example.com/anthropic';
   api.field('zra-api-model').value = 'test-model';
   api.field('zra-api-key').value = 'sk-test';
-  api.save();
+  assert.equal(api.save(), true);
   const values = h.context.Zotero.Prefs.values;
   assert.equal(values.get('researchAssistant.apiProtocol'), 'anthropic');
   assert.equal(values.get('researchAssistant.apiBaseUrl'), 'https://api.example.com/anthropic');
   assert.equal(values.get('researchAssistant.apiModel'), 'test-model');
   assert.equal(values.get('researchAssistant.apiKey'), 'sk-test');
   assert.match(api.field('zra-api-status').textContent, /已保存/);
+});
+
+test('save reports invalid API settings and keeps the saved provider', () => {
+  const h = preferences();
+  h.mountFragment();
+  h.api.field('zra-api-base').value = 'missing-scheme.example.org';
+  assert.equal(h.api.save(), false);
+  assert.equal(h.context.Zotero.Prefs.get('researchAssistant.apiBaseUrl'), '');
+  assert.match(h.api.field('zra-api-status').textContent, /http/);
+});
+
+test('failed CC Switch imports keep unsaved fields and saved settings intact', async () => {
+  const h = preferences();
+  const prefs = h.context.Zotero.Prefs;
+  prefs.set('researchAssistant.apiBaseUrl', 'https://old.example.org');
+  prefs.set('researchAssistant.apiKey', 'old-key');
+  h.mountFragment();
+  h.api.field('zra-api-protocol').value = 'openai';
+  h.api.field('zra-api-base').value = 'https://draft.example.org';
+  h.api.field('zra-api-model').value = 'draft-model';
+  h.api.field('zra-api-key').value = 'draft-key';
+  h.api.field('zra-mineru-model').value = 'draft-path';
+  const form = () => Array.from(h.fields, ([id, field]) => [id, field.value]);
+  const before = form();
+  const saved = new Map(prefs.values);
+  const provider = {
+    ANTHROPIC_BASE_URL: 'https://new.example.org', ANTHROPIC_MODEL: 'new-model', ANTHROPIC_AUTH_TOKEN: 'new-key',
+  };
+  for (const invalid of [
+    { ANTHROPIC_BASE_URL: 'missing-scheme.example.org' },
+    { ANTHROPIC_BASE_URL: 'https://' },
+    { ANTHROPIC_BASE_URL: '  ' },
+    { ANTHROPIC_MODEL: '  [1M] ' },
+    { ANTHROPIC_MODEL: {} },
+  ]) {
+    h.mockCCSwitch({ ...provider, ...invalid });
+    assert.equal(await h.api.importFromCCSwitch(), false);
+    const message = h.api.field('zra-api-status').textContent;
+    assert.match(message, /Base URL|提供方|失败/);
+    assert.doesNotMatch(message, /已导入|已保存|new-key/);
+    assert.deepEqual(form(), before);
+    assert.deepEqual(prefs.values, saved);
+  }
+  h.mockCCSwitch(provider);
+  const set = prefs.set.bind(prefs);
+  for (const fail of [() => { throw new Error('write failed'); }, () => undefined]) {
+    prefs.set = (name, value) => value === 'new-key' ? fail() : set(name, value);
+    assert.equal(await h.api.importFromCCSwitch(), false);
+    assert.match(h.api.field('zra-api-status').textContent, /失败|未保存/);
+    assert.deepEqual(form(), before);
+    assert.deepEqual(prefs.values, saved);
+  }
+});
+
+test('CC Switch imports only the normalized API settings and confirms successful storage', async () => {
+  const h = preferences();
+  h.mountFragment();
+  h.api.field('zra-mineru-model').value = 'draft-path';
+  h.mockCCSwitch({
+    ANTHROPIC_BASE_URL: ' https://gateway.example.org/anthropic ',
+    ANTHROPIC_MODEL: ' test-model [1M] ',
+    ANTHROPIC_API_KEY: ' test-key ',
+  });
+  assert.equal(await h.api.importFromCCSwitch(), true);
+  const values = h.context.Zotero.Prefs.values;
+  for (const [field, name, expected] of [
+    ['protocol', 'apiProtocol', 'anthropic'], ['base', 'apiBaseUrl', 'https://gateway.example.org/anthropic'],
+    ['model', 'apiModel', 'test-model'], ['key', 'apiKey', 'test-key'],
+  ]) {
+    assert.equal(values.get('researchAssistant.' + name), expected);
+    assert.equal(h.api.field('zra-api-' + field).value, expected);
+  }
+  assert.equal(values.has('researchAssistant.mineruModelPath'), false);
+  const message = h.api.field('zra-api-status').textContent;
+  assert.match(message, /已导入.*已保存/);
+  assert.doesNotMatch(message, /test-key/);
 });
 
 test('API connection tests use the same protocol and normalized endpoint as direct requests', async () => {

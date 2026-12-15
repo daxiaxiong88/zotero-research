@@ -618,6 +618,206 @@ test('interrupted answers retain provenance across provider changes and never en
   assert.match(el('error').textContent, /还没有可沉淀/);
 });
 
+function sessionAdapter() {
+  const archives = new Map();
+  return {
+    archives, composerDrafts: new Map(),
+    loadChatSession: async key => archives.get(key),
+    saveChatSession: async (key, data) => { archives.set(key, JSON.parse(JSON.stringify(data))); },
+    clearChatSession: async key => { archives.delete(key); },
+  };
+}
+
+test('网页首问切走再切回，保留最后一个未渲染的片段和下一问草稿，不带入沉淀或 API', async t => {
+  const store = sessionAdapter();
+  const calls = [];
+  const { input, send, panel, relay, el, dom } = uxHarness(t, {
+    ...store, getAPIConfig: () => ({ baseUrl: 'https://example.test', model: 'm' }),
+    callModelAPI: async request => { calls.push(request); return { text: '新的回答' }; },
+  });
+  await settle();
+  input.value = '第一篇的首问';
+  send.click(); await settle();
+  input.value = '下一问草稿';
+  const url = geminiHome + '/aaa';
+  relay.emit({ type: 'progress', id: 'task-1', text: '旧片段', meta: { answerUrl: url } });
+  relay.emit({ type: 'progress', id: 'task-1', text: '最新片段' });
+  panel.setContext({ ...CONTEXT, item_key: 'ITEM-2', attachment_key: 'ATT-2' });
+  relay.emit({ type: 'answer', id: 'task-1', text: '迟到终包' });
+  await settle();
+  assert.equal(input.value, '');
+  assert.ok(el('webai-chat-empty'));
+  assert.equal(store.archives.has('ITEM-2'), false);
+  panel.setContext(CONTEXT); await settle();
+  assert.equal(el('webai-chat-message-0')?.querySelector('.zrp-message-content').textContent, '第一篇的首问');
+  assert.match(el('webai-chat-message-1').textContent, /最新片段.*中断/);
+  assert.equal(store.archives.get(CONTEXT.item_key).webUrls.gemini, url);
+  assert.equal(el('answer-note-1'), null);
+  assert.equal(el('answer-copy-1').textContent, '复制片段');
+  assert.equal(el('edit-question-1').textContent, '编辑重试');
+  el('edit-question-1').click();
+  assert.equal(input.value, '下一问草稿');
+  el('quick-distill').click(); await settle();
+  assert.match(el('error').textContent, /还没有可沉淀/);
+  assert.equal(relay.calls.length, 1);
+  el('webai-provider').value = 'api';
+  el('webai-provider').dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  send.click(); await settle();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].messages.length, 1);
+  assert.doesNotMatch(JSON.stringify(calls[0].messages), /第一篇的首问|片段|迟到终包/);
+  el('quick-distill').click(); await settle();
+  assert.match(JSON.stringify(calls[1].messages), /新的回答/);
+  assert.doesNotMatch(JSON.stringify(calls[1].messages), /第一篇的首问|片段|迟到终包/);
+});
+
+test('API 流式传输中关闭侧栏，重开保留片段和草稿，取消后的回调不改写新会话', async t => {
+  const store = sessionAdapter();
+  let request, finish;
+  const options = {
+    ...store, getProvider: () => 'api', getAPIConfig: () => ({ baseUrl: 'https://example.test', model: 'm' }),
+    callModelAPI: req => new Promise(resolve => { request = req; finish = resolve; }),
+  };
+  const first = uxHarness(t, options);
+  await settle();
+  first.input.value = 'API 首问';
+  first.send.click(); await settle();
+  const pending = store.archives.get(CONTEXT.item_key).messages;
+  assert.equal(pending[0].content, 'API 首问');
+  assert.equal(pending[1].incomplete, true);
+  assert.match(pending[1].content, /未收到完整的 API 回答/);
+  assert.equal(first.send.disabled, true);
+  request.onDelta({ text: '片段一' });
+  request.onDelta({ text: '片段二' });
+  first.input.value = '独立草稿';
+  first.panel.destroy();
+  assert.equal(request.signal.aborted, true);
+  const { input, el, send } = uxHarness(t, options);
+  await settle();
+  assert.equal(input.value, '独立草稿');
+  assert.equal(send.disabled, false);
+  assert.match(el('webai-chat-message-1')?.textContent || '', /片段一片段二.*中断/);
+  assert.equal(el('answer-note-1'), null);
+  input.value = '';
+  el('edit-question-1').click();
+  assert.equal(input.value, 'API 首问');
+  request.onDelta({ text: '迟到增量' });
+  finish({ text: '迟到终包' }); await settle();
+  const messages = store.archives.get(CONTEXT.item_key).messages;
+  assert.equal(messages.length, 2);
+  assert.equal(messages[1].content, '片段一片段二');
+  assert.equal(messages[1].incomplete, true);
+  assert.equal(messages[1].provider, 'api');
+});
+
+test('API 切文献后，旧完成回调不解锁新请求，清空和撤销只恢复静态片段', async t => {
+  const store = sessionAdapter();
+  const calls = [];
+  const { panel, input, send, el } = uxHarness(t, {
+    ...store, getProvider: () => 'api', getAPIConfig: () => ({ baseUrl: 'https://example.test', model: 'm' }),
+    callModelAPI: req => new Promise((resolve, reject) => calls.push({ ...req, resolve, reject })),
+  });
+  await settle();
+  input.value = '问题 A'; send.click(); await settle();
+  calls[0].onDelta({ text: '片段 A' });
+  panel.setContext({ ...CONTEXT, item_key: 'B', attachment_key: 'BB' }); await settle();
+  input.value = '问题 B'; send.click(); await settle();
+  assert.equal(calls[0].signal.aborted, true);
+  calls[0].resolve({ text: '迟到的回答 A' }); await settle();
+  assert.equal(send.disabled, true);
+  assert.equal(store.archives.get(CONTEXT.item_key).messages[1].content, '片段 A');
+  calls[1].onDelta({ text: '片段 B' });
+  input.value = 'B 的下一问';
+  el('webai-clear').click();
+  assert.equal(calls[1].signal.aborted, true);
+  assert.equal(store.archives.has('B'), false);
+  assert.ok(el('webai-chat-empty'));
+  el('undo-clear').click();
+  calls[1].reject(new Error('取消后才报错')); await settle();
+  assert.equal(input.value, 'B 的下一问');
+  assert.equal(send.disabled, false);
+  assert.equal(el('edit-question-1').textContent, '编辑重试');
+  const savedB = store.archives.get('B').messages;
+  assert.equal(savedB.length, 2);
+  assert.equal(savedB[0].content, '问题 B');
+  assert.equal(savedB[1].content, '片段 B');
+  assert.equal(savedB[1].incomplete, true);
+  assert.doesNotMatch(JSON.stringify(savedB), /取消后才报错|片段 A/);
+  send.click(); await settle();
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].messages.length, 1);
+  calls[2].resolve({ text: '已完成 B' }); await settle();
+  calls[2].onDelta({ text: '完成后到达的增量' });
+  panel.setContext(null);
+  assert.equal(calls[2].signal.aborted, false);
+  assert.equal(store.archives.get('B').messages[3].content, '已完成 B');
+});
+
+test('网页错误终包没有正文时仍保存最后的片段，失败不覆盖下一问草稿', async t => {
+  const store = sessionAdapter();
+  const { panel, input, send, el, relay } = uxHarness(t, store);
+  await settle();
+  input.value = '解释原文'; send.click(); await settle();
+  input.value = '草稿留在这里';
+  relay.emit({ type: 'progress', id: 'task-1', text: '收到的片段' });
+  relay.emit({ type: 'progress', id: 'task-1', notice: '等待网页' });
+  relay.emit({ type: 'answer', id: 'task-1', text: '', error: '连接中断' });
+  assert.equal(input.value, '草稿留在这里');
+  panel.setContext(null); panel.setContext(CONTEXT); await settle();
+  assert.match(el('webai-chat-message-1').textContent, /收到的片段.*连接中断/);
+  assert.equal(el('edit-question-1').textContent, '编辑重试');
+  assert.equal(input.value, '草稿留在这里');
+  assert.equal(relay.calls.length, 1);
+});
+
+for (const action of ['读取失败', '切换文献']) {
+  test(`网页 PDF 准备期间${action}，未发送的问题和下一问草稿都能找回`, async t => {
+    const store = sessionAdapter();
+    let fail;
+    const { panel, input, send, el, relay } = uxHarness(t, {
+      ...store, getWebPDFAttachment: () => new Promise((_, reject) => { fail = reject; }),
+    });
+    await settle();
+    el('attach-pdf').checked = true;
+    input.value = '带附件的问题'; send.click(); await settle();
+    assert.equal(store.archives.size, 0);
+    input.value = '正在写的草稿';
+    if (action === '切换文献') panel.setContext(null);
+    fail(new Error('无法读取附件')); await settle();
+    if (action === '读取失败') panel.setContext(null);
+    panel.setContext(CONTEXT); await settle();
+    assert.equal(input.value, '正在写的草稿');
+    assert.equal(el('attach-pdf').checked, false);
+    assert.match(el('webai-chat-message-1').textContent, /本轮未发送/);
+    assert.equal(el('answer-copy-1'), null);
+    assert.equal(el('answer-note-1'), null);
+    input.value = '';
+    el('edit-question-1').click();
+    assert.equal(input.value, '带附件的问题');
+    assert.equal(relay.calls.length, 0);
+  });
+}
+
+test('中继已收终包但面板漏掉通知，关闭时以确认的终包为准', async t => {
+  const store = sessionAdapter();
+  const relay = require('../addon/content/relay.js').createRelayStore();
+  const sessionSecret = 'close-after-final';
+  relay.connect({ ai: 'Gemini', sessionSecret, url: geminiHome, capabilities: ['paper-session-v1'] });
+  const { input, send, panel } = uxHarness(t, store, { relay: {
+    ...relay, subscribe: fn => relay.subscribe(event => { if (event.type !== 'answer') fn(event); }),
+  } });
+  await settle();
+  input.value = '终包确认'; send.click(); await settle();
+  const { task } = await claimCurrent(relay, sessionSecret);
+  relay.update({ id: task.id, sessionSecret, text: '进度' });
+  relay.update({ id: task.id, sessionSecret, text: '确认的完整正文', isDone: true, sent: true, url: geminiHome + '/bbb' });
+  panel.destroy();
+  const session = store.archives.get(CONTEXT.item_key);
+  assert.equal(session?.messages[1].content, '确认的完整正文');
+  assert.ok(!session.messages[1].incomplete);
+  assert.equal(session.webUrls.gemini, geminiHome + '/bbb');
+});
+
 test('selected text shortcuts link only supplied pages, copy and notes use the answer without reasoning', async t => {
   const notes = [], clipboard = [];
   const { relay, el, panel, adapter, input } = uxHarness(t, {
@@ -924,6 +1124,7 @@ test('网页 PDF 只在发送时读取，与选文和截图同轮发送，上传
   assert.deepEqual(keys, ['ATT-1']);
   assert.match(byId('webai-chat-status').textContent, /正在读取/);
   assert.equal(harness.relay.calls.length, 0);
+  assert.equal(saved.length, 0, 'a file still being read has not been queued');
   finishRead(WEB_PDF);
   await settle();
   const messages = harness.relay.calls[0].request.messages;
@@ -936,6 +1137,11 @@ test('网页 PDF 只在发送时读取，与选文和截图同轮发送，上传
   assert.doesNotMatch(messages[0].text, /等待上传|我将上传/);
   assert.equal(checkbox.checked, false);
   assert.match(byId('webai-chat-status').textContent, /等待网页确认/);
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].messages[0].hadImage, true);
+  assert.equal(saved[0].messages[0].hadPdf, true);
+  assert.equal(saved[0].messages[0].contextNotice, '');
+  assert.equal(saved[0].messages[1].incomplete, true);
   harness.relay.emit({ type: 'session', connected: true });
   assert.match(byId('webai-chat-status').textContent, /等待网页确认/);
   harness.relay.emit({ type: 'progress', id: 'task-1', notice: '网页已确认 PDF 上传就绪' });
@@ -943,11 +1149,11 @@ test('网页 PDF 只在发送时读取，与选文和截图同轮发送，上传
   assert.match(byId('webai-chat-message-1').textContent, /网页已确认 PDF 上传就绪/);
   assert.match(byId('webai-chat-status').textContent, /网页已确认 PDF 上传就绪/);
   harness.relay.emit({ type: 'answer', id: 'task-1', text: '选段解释' });
-  assert.equal(saved.length, 1);
+  assert.equal(saved.length, 2);
   assert.match(byId('webai-chat-message-0').textContent, /已随本轮发送 PDF/);
-  assert.equal(saved[0].messages[0].contextNotice, '已随本轮发送 PDF 和截图');
+  assert.equal(saved.at(-1).messages[0].contextNotice, '已随本轮发送 PDF 和截图');
   assert.doesNotMatch(JSON.stringify(saved), /JVBERi1URVNU|c2hvdA==|测试论文\.pdf/);
-  assert.match(saved[0].messages[0].sourceContext, /当轮请求附上全文 PDF/);
+  assert.match(saved.at(-1).messages[0].sourceContext, /当轮请求附上全文 PDF/);
 
   send('请继续');
   await settle();
@@ -1298,7 +1504,7 @@ test('知识沉淀：需先有对话；完成后提供写入子笔记与复制',
   panel.destroy();
 });
 
-test('会话持久化：回答后保存，重开文献自动恢复并提示继续', async () => {
+test('会话持久化：已提交问题先存为可重试，完整回答覆盖同一轮，重开文献自动恢复并提示继续', async () => {
   const saved = [];
   const harness = makeRelayHarness();
   const adapter = makeAdapter(harness, {
@@ -1317,19 +1523,27 @@ test('会话持久化：回答后保存，重开文献自动恢复并提示继�
   first.root.querySelector('[data-testid="webai-chat-input"]').value = '问题一';
   first.root.querySelector('[data-testid="webai-chat-send"]').click();
   await settle();
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].session.messages[0].content, '问题一');
+  assert.equal(saved[0].session.messages[1].incomplete, true);
+  assert.match(saved[0].session.messages[1].error, /中断/);
+  assert.doesNotMatch(JSON.stringify(saved[0].session), /"pending"|"taskId"/);
   harness.relay.emit({ type: 'answer', id: 'task-1', done: true, text: '回答一（第2页）',
     meta: { answerUrl: 'https://gemini.google.com/app/abc123' } });
   await settle();
   first.panel.destroy();
-  assert.equal(saved.length, 1);
-  assert.equal(saved[0].session.messages.length, 2);
-  assert.equal(saved[0].session.aiUrl, 'https://gemini.google.com/app/abc123');
+  assert.equal(saved.length, 2);
+  assert.equal(saved.at(-1).session.messages.length, 2);
+  assert.equal(saved.at(-1).session.messages[1].incomplete, false);
+  assert.equal(saved.at(-1).session.aiUrl, 'https://gemini.google.com/app/abc123');
 
   // Reopen the paper in a fresh panel: history restored, resume visible.
   const second = setupWithMarkdown(adapter);
   second.panel.setContext(CONTEXT);
   await new Promise((resolve) => setTimeout(resolve, 30));
   assert.ok(second.root.textContent.includes('回答一（第2页）'), 'previous answer restored');
+  assert.doesNotMatch(second.root.textContent, /中断/);
+  assert.ok(second.root.querySelector('[data-testid="answer-note-1"]'));
   assert.equal(second.root.querySelector('[data-testid="webai-resume"]').hidden, false);
   second.root.querySelector('[data-testid="webai-resume"]').click();
   await settle();
@@ -2195,25 +2409,49 @@ test('API 附件尚在读取时切换文献不会发出旧请求', async (t) => 
 });
 
 for (const action of ['switch', 'clear', 'destroy']) {
-  test(`已入队问题在 ${action} 时撤销，不再从旧文献延迟发到网页`, async () => {
+  test(`已入队问题在 ${action} 时撤销，不再从旧文献延迟发到网页`, async t => {
     const harness = makeRelayHarness();
     const cancelled = [];
+    const store = sessionAdapter();
+    const saved = [];
     harness.relay.cancelTask = id => {
       cancelled.push(id);
       harness.relay.emit({ type: 'answer', id, text: 'cancelled', error: 'cancelled', done: true });
     };
-    const saved = [];
-    const { root, panel } = setupWithMarkdown(makeAdapter(harness, { saveChatSession: key => saved.push(key) }));
-    panel.setContext(CONTEXT);
-    root.querySelector('[data-testid="webai-chat-input"]').value = 'Pending old question';
-    root.querySelector('[data-testid="webai-chat-send"]').click();
+    const view = uxHarness(t, {
+      ...store, saveChatSession(key, session) {
+        saved.push({ key, session });
+        return store.saveChatSession(key, session);
+      },
+    }, harness);
     await settle();
-    if (action === 'switch') panel.setContext({ ...CONTEXT, item_key: 'ITEM-2', attachment_key: 'ATT-2' });
-    if (action === 'clear') root.querySelector('[data-testid="webai-clear"]').click();
-    if (action === 'destroy') panel.destroy();
+    view.input.value = 'Pending old question';
+    view.send.click(); await settle();
+    if (action === 'switch') view.panel.setContext({ ...CONTEXT, item_key: 'ITEM-2', attachment_key: 'ATT-2' });
+    if (action === 'clear') view.el('webai-clear').click();
+    if (action === 'destroy') view.panel.destroy();
     assert.deepEqual(cancelled, ['task-1']);
-    assert.deepEqual(saved, [], 'synchronous cancellation does not archive into the next paper');
-    panel.destroy();
+    assert.ok(saved.length > 0 && saved.every(entry => entry.key === CONTEXT.item_key));
+    assert.doesNotMatch(JSON.stringify(saved), /cancelled/);
+    if (action === 'clear') {
+      assert.equal(saved.length, 1, 'clear must not write the interrupted turn back');
+      assert.equal(store.archives.size, 0);
+      view.panel.setContext(null);
+    }
+    if (action !== 'destroy') view.panel.setContext(CONTEXT);
+    const restored = action === 'destroy' ? uxHarness(t, store, harness) : view;
+    await settle();
+    if (action === 'clear') {
+      assert.ok(restored.el('webai-chat-empty'));
+    } else {
+      assert.equal(restored.input.value, '');
+      assert.equal(restored.send.disabled, false);
+      assert.match(restored.el('webai-chat-message-1').textContent, /中断/);
+      assert.equal(restored.el('answer-copy-1'), null);
+      restored.el('edit-question-1').click();
+      assert.equal(restored.input.value, 'Pending old question');
+    }
+    assert.equal(harness.relay.calls.length, 1);
   });
 }
 

@@ -43,6 +43,27 @@ test('renderMarkdown typesets inline and display math while keeping currency int
   assert.ok(block.querySelector('math'));
 });
 
+test('dollar amounts stay literal and do not steal the next formula delimiter', (t) => {
+  const { JSDOM } = require('jsdom');
+  const dom = new JSDOM('<body></body>');
+  t.after(() => dom.window.close());
+  const doc = dom.window.document;
+  for (const line of ['The cost is $5 and $10 per item.', '$1,200.50 to $2,000 or $3/month.', '$5/$10']) {
+    const result = md.renderMarkdown(doc, line);
+    assert.equal(result.textContent, line);
+    assert.equal(result.querySelector('.zrp-math-inline'), null);
+  }
+  const mixed = md.renderMarkdown(doc, 'Pay $5 for $x$ and $10 for $2x + 1$; angle $30^\\circ$.');
+  assert.deepEqual(Array.from(mixed.querySelectorAll('annotation'), node => node.textContent),
+    ['x', '2x + 1', '30^\\circ']);
+  assert.match(mixed.textContent, /Pay \$5 for .* and \$10 for /);
+  const formatted = md.renderMarkdown(doc, '**$5** for **$x$**, $10 for `$y$`. Also $ x^2 $.');
+  assert.equal(formatted.querySelector('strong').textContent, '$5');
+  assert.equal(formatted.querySelector('strong annotation')?.textContent, 'x');
+  assert.equal(formatted.querySelector('code')?.textContent, '$y$');
+  assert.deepEqual(Array.from(formatted.querySelectorAll('annotation'), node => node.textContent), ['x', 'x^2']);
+});
+
 test('malformed math falls back to safe literal text', () => {
   const { JSDOM } = require('jsdom');
   const dom = new JSDOM('<!doctype html><body></body>');

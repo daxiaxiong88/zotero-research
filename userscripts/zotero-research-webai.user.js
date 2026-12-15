@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Zotero 网页 AI 中继
 // @namespace    zotero-research
-// @version      1.1.13
+// @version      1.1.14
 // @updateURL    https://github.com/daxiaxiong88/zotero-research/releases/latest/download/zotero-research-webai.meta.js
 // @downloadURL  https://github.com/daxiaxiong88/zotero-research/releases/latest/download/zotero-research-webai.user.js
 // @supportURL   https://github.com/daxiaxiong88/zotero-research/issues
@@ -875,6 +875,23 @@
       || /"(?:done|complete|completed|finished|finished_successfully)"\s*:\s*true/i.test(source);
   }
 
+  // Some providers close a valid response without a terminal event. Keep the
+  // idle fallback for that case, but never for a visibly unfinished frame.
+  function incompleteResponse(site, raw, text) {
+    if (!text || site === 'ChatGPT' || site === 'Gemini') { return false; }
+    if (text.startsWith('<think>') && !text.includes('</think>')) { return true; }
+    if (site === 'AIStudio') { return !parseJson(raw); }
+    if (site !== 'Claude' && site !== 'DeepSeek') { return false; }
+    if (/^event:\s*(?:error|abort|failed)\s*$/im.test(raw)) { return true; }
+    return ssePayloads(raw).some(payload => {
+      if (!payload || payload === '[DONE]') { return false; }
+      const data = parseJson(payload);
+      return (!data && (payload.startsWith('{') || payload.startsWith('[')))
+        || data?.type === 'error' || Boolean(data?.error)
+        || (data?.p === 'response/status' && /^(?:FAILED|ERROR|ABORTED|CANCELED|CANCELLED)$/i.test(data.v));
+    });
+  }
+
   // Read the rendered answer as Markdown, retaining the original math source
   // instead of concatenating KaTeX's accessibility text and visible glyphs.
   function chatGPTAnswerMarkdown(root) {
@@ -946,23 +963,31 @@
     },
     DeepSeek: {
       hosts: ['chat.deepseek.com'],
-      input: { text: { selector: 'textarea', method: 'react' }, send: '._52c986b', message: '._4f9bf79' },
-      output: { type: 'network', regex: /completion$/, parser: parseDeepSeek },
+      input: { text: { selector: 'textarea', method: 'react' }, send: '._52c986b',
+        message: '[data-um-id], ._4f9bf79, .ds-message[data-role="user"]' },
+      output: { type: 'network', regex: /\/completion\/?(?:\?|$)/, parser: parseDeepSeek,
+        assistant: '.ds-message[data-role="assistant"], [data-role="assistant"], .ds-markdown' },
     },
     Kimi: {
       hosts: ['www.kimi.com', 'kimi.moonshot.cn'],
-      input: { text: { selector: '[contenteditable="true"]', method: 'lexical' }, send: '.send-button-container', message: '.chat-content-item' },
-      output: { type: 'network', regex: /ChatService\/Chat(?:\?|$)/, parser: parseKimi },
+      input: { text: { selector: '[contenteditable="true"]', method: 'lexical' }, send: '.send-button-container',
+        message: '.chat-content-item-user, .chat-content-item.user, .chat-content-item[data-role="user"], .segment-user' },
+      output: { type: 'network', regex: /ChatService\/Chat(?:\?|$)/, parser: parseKimi,
+        assistant: '.chat-content-item-assistant, .chat-content-item.assistant, .chat-content-item[data-role="assistant"], .segment-assistant' },
     },
     Claude: {
       hosts: ['claude.ai'],
-      input: { text: { selector: '[contenteditable="true"]', method: 'div' }, send: 'button[aria-label="Send message"], button[aria-label="發送訊息"]', message: '[data-test-render-count]' },
-      output: { type: 'network', regex: /chat_conversations\/.+\/completion/, parser: parseClaude },
+      input: { text: { selector: '[contenteditable="true"]', method: 'div' }, send: 'button[aria-label="Send message"], button[aria-label="發送訊息"]',
+        message: '[data-testid="user-message"], [data-user-message-bubble="true"], .font-user-message' },
+      output: { type: 'network', regex: /chat_conversations\/.+\/completion/, parser: parseClaude,
+        assistant: '[data-testid="assistant-message"], .font-claude-response, [data-is-streaming] .standard-markdown' },
     },
     AIStudio: {
       hosts: ['aistudio.google.com'],
-      input: { text: { selector: '.text-wrapper textarea', method: 'standard' }, send: 'ms-run-button button', message: 'ms-chat-turn' },
-      output: { type: 'network', regex: /GenerateContent$/, parser: parseAIStudio },
+      input: { text: { selector: '.text-wrapper textarea', method: 'standard' }, send: 'ms-run-button button',
+        message: 'ms-chat-turn:is([data-turn-role="user" i], [data-role="user" i]), ms-chat-turn :is(.user-prompt-container, .chat-turn-container.user, [data-turn-role="user" i], [data-role="user" i])' },
+      output: { type: 'network', regex: /GenerateContent(?:\?|$)/, parser: parseAIStudio,
+        assistant: 'ms-chat-turn:is([data-turn-role="model" i], [data-role="model" i]), ms-chat-turn :is(.model-prompt-container, .chat-turn-container.model, [data-turn-role="model" i], [data-role="model" i])' },
     },
   };
 
@@ -1067,9 +1092,9 @@
       const selectors = {
         ChatGPT: '[data-turn="user"], [data-message-author-role="user"]',
         Gemini: 'user-query, user-query-content, .user-query-bubble-with-background',
-        DeepSeek: '[data-um-id], ._4f9bf79, .ds-message[data-role="user"]',
-        Kimi: '.chat-content-item-user, .chat-content-item.user, .chat-content-item[data-role="user"], .segment-user',
-        Claude: '[data-testid="user-message"], [data-user-message-bubble="true"], .font-user-message',
+        DeepSeek: SITES.DeepSeek.input.message,
+        Kimi: SITES.Kimi.input.message,
+        Claude: SITES.Claude.input.message,
         AIStudio: 'ms-chat-turn',
       };
       const candidates = [...document.querySelectorAll(selectors[this.config.name])].filter(node => {
@@ -1174,6 +1199,7 @@
     }
 
     scheduleIdle(taskId) {
+      if (this.connector.currentTaskId !== taskId || this.connector.doneSignal) { return; }
       this.clearIdle();
       if (this.connector.config.name === 'Gemini') {
         this.connector.scheduleGeminiCompletion();
@@ -1187,7 +1213,8 @@
       }
       // A model/tool pause is not transport completion. Only arm an idle
       // fallback after every response stream belonging to this task closes.
-      if (this.activeStreams.get(taskId) || this.activeRequests.get(taskId)) { return; }
+      if (this.activeStreams.get(taskId) || this.activeRequests.get(taskId)
+        || this.connector.lastDataSource !== 'network' || this.answerEpoch !== this.connector.captureEpoch) { return; }
       // Pace through the timer-worker sleep so a hidden tab does not stretch
       // the idle-completion wait; a token cancels superseded schedules.
       const token = (this.idleToken = {});
@@ -1216,9 +1243,8 @@
     }
 
     handleCapture(allText, taskId, captureEpoch) {
-      if (this.connector.currentTaskId !== taskId || !this.connector.isRunning) { return; }
-      if (['ChatGPT', 'Gemini'].includes(this.connector.config.name) && captureEpoch !== undefined
-        && captureEpoch !== this.connector.captureEpoch) { return; }
+      if (this.connector.currentTaskId !== taskId || !this.connector.isRunning || this.connector.doneSignal
+        || (captureEpoch !== undefined && captureEpoch !== this.connector.captureEpoch)) { return; }
       if (this.connector.lastTask) {
         this.connector.lastTask.networkCaptures += 1;
         this.connector.lastTask.networkChars = allText.length;
@@ -1266,12 +1292,28 @@
         return parsed;
       }
       if (parsed.text) {
+        this.answerEpoch = this.connector.captureEpoch;
         this.connector.onNewData(parsed.text, parsed.done, 'network');
         if (parsed.done || parsed.waitingForResponse) { this.clearIdle(); }
         else { this.scheduleIdle(taskId); }
       } else if (parsed.done && this.connector.accumulatedText) {
         this.connector.onNewData(this.connector.accumulatedText, true, 'network');
       }
+    }
+
+    interrupt(taskId, epoch) {
+      const c = this.connector;
+      if (!c.isRunning || c.currentTaskId !== taskId || c.doneSignal || epoch !== c.captureEpoch) { return; }
+      this.clearIdle();
+      c.stopDomWatcher();
+      // Use the normal ordered update path so a delayed progress ACK or a
+      // temporary bridge outage cannot turn the failed snapshot into success.
+      c.transferError = '网页回答传输中断，已保留收到的内容。请检查网页后重试。';
+      c.doneSignal = true;
+      c.hasPendingData = true;
+      if (c.lastTask) { c.lastTask.phase = 'interrupted'; }
+      c.recordDiagnostic('stream-interrupted');
+      c.flushData();
     }
 
     setupFetch() {
@@ -1291,12 +1333,12 @@
             const taskId = self.connector.currentTaskId;
             const release = self.beginRequest(taskId);
             fetchPromise.then(async (response) => {
-              if (!response.ok) { return; }
+              if (!response.ok) { self.interrupt(taskId, release.captureEpoch); return; }
               try {
                 const cloned = response.clone();
                 if (cloned.body) { await self.readStream(cloned.body, taskId, release.captureEpoch); }
-              } catch (_) { /* ignore */ }
-            }).catch(() => {}).finally(release);
+              } catch (_) { /* Uncloneable responses can still be read from the page. */ }
+            }, () => self.interrupt(taskId, release.captureEpoch)).finally(release);
           }
           return fetchPromise;
         },
@@ -1309,13 +1351,14 @@
       const reader = stream.getReader();
       this.clearIdle();
       this.activeStreams.set(taskId, (this.activeStreams.get(taskId) || 0) + 1);
-      const decoder = new TextDecoder();
+      // Kimi prefixes JSON objects with binary frame lengths.
+      const decoder = new TextDecoder('utf-8', { fatal: this.connector.config.name !== 'Kimi' });
       let allText = '';
       try {
         while (true) {
           const { done, value } = await reader.read();
           if (done) { break; }
-          if (this.connector.currentTaskId !== taskId) { break; }
+          if (this.connector.currentTaskId !== taskId || this.connector.captureEpoch !== captureEpoch) { break; }
           allText += decoder.decode(value, { stream: true });
           const parsed = this.handleCapture(allText, taskId, captureEpoch);
           if (this.connector.config.name === 'ChatGPT' && parsed?.streamDone) {
@@ -1330,8 +1373,11 @@
           allText += tail;
           this.handleCapture(allText, taskId, captureEpoch);
         }
-      } catch (error) {
-        if (error?.name !== 'AbortError') { console.warn('[Zotero relay] readStream', error); }
+        if (incompleteResponse(this.connector.config.name, allText, this.connector.accumulatedText)) {
+          this.interrupt(taskId, captureEpoch);
+        }
+      } catch (_) {
+        this.interrupt(taskId, captureEpoch);
       } finally {
         const remaining = (this.activeStreams.get(taskId) || 1) - 1;
         if (remaining) { this.activeStreams.set(taskId, remaining); }
@@ -1358,9 +1404,11 @@
             let release = null;
             let capturedLength = -1;
             const started = () => { release = self.beginRequest(taskId); };
+            const interrupted = () => self.interrupt(taskId, release?.captureEpoch);
             const captured = function () {
-              if (self.connector.currentTaskId !== taskId) { return; }
+              if (self.connector.currentTaskId !== taskId || self.connector.doneSignal) { return; }
               if (![3, 4].includes(this.readyState)) { return; }
+              if (this.status >= 400) { interrupted(); return; }
               try {
                 const body = this.responseText;
                 // progress and readystatechange may describe the same bytes.
@@ -1373,13 +1421,17 @@
             };
             const ended = () => {
               captured.call(this);
+              if (capturedLength > 0 && incompleteResponse(self.connector.config.name,
+                this.responseText, self.connector.accumulatedText)) { interrupted(); }
               if (release) { release(); }
+              for (const event of ['abort', 'error', 'timeout']) { this.removeEventListener(event, interrupted); }
               this.removeEventListener('loadstart', started);
               this.removeEventListener('readystatechange', captured);
               this.removeEventListener('progress', captured);
               this.removeEventListener('loadend', ended);
             };
             this.addEventListener('loadstart', started, { once: true });
+            for (const event of ['abort', 'error', 'timeout']) { this.addEventListener(event, interrupted); }
             this.addEventListener('readystatechange', captured);
             this.addEventListener('progress', captured);
             this.addEventListener('loadend', ended, { once: true });
@@ -1516,7 +1568,7 @@
               } else if (this.config.name === 'ChatGPT') {
                 this.scheduleChatGPTCompletion();
                 this.sampleChatGPTAnswer();
-              }
+              } else { this.manualDomTick?.(); }
               this.flushData();
             } catch (error) {
               if (this.lastTask) { this.lastTask.resumeError = String(error?.message || error).slice(0, 300); }
@@ -1877,6 +1929,7 @@
       this.updateSequence = 0;
       this.taskRoute = '';
       this.currentTaskId = null;
+      this.transferError = '';
       this.doneSignal = false;
       this.accumulatedText = '';
       this.lastDataSource = null;
@@ -1918,7 +1971,7 @@
     }
 
     onNewData(text, isDone, source = 'unknown') {
-      if (!this.isRunning) { return; }
+      if (!this.isRunning || this.transferError) { return; }
       const rawText = String(text || '');
       // Network parsing and visible-DOM fallback converge here. Keep the
       // cleanup at this shared boundary as well, otherwise a manually
@@ -1942,7 +1995,7 @@
       // Network parsers return the latest complete value, so even a shorter
       // replace/snapshot is authoritative. Before network data arrives,
       // retain the old length guard for unknown/DOM-compatible callers.
-      const stableText = networkData || chatGPTDom || geminiDom ? nextText
+      const stableText = networkData || chatGPTDom || geminiDom || (source === 'dom' && this.manualDomTick) ? nextText
         : (nextText.length < this.accumulatedText.length
           ? this.accumulatedText : (nextText || this.accumulatedText));
       const nextDone = Boolean(isDone);
@@ -1951,10 +2004,7 @@
       else if (networkData) { this.lastDataSource = 'network'; }
       else if (source === 'dom' && this.lastDataSource !== 'network') { this.lastDataSource = 'dom'; }
       if (stableText === this.accumulatedText && nextDone === this.doneSignal) { return; }
-      if (networkData && stableText && this.config.name === 'Gemini' && this.manualBaseline && this.lastTask?.send?.clicked) {
-        this.lastTask.sendAcknowledged = true;
-        this.lastTask.send.acknowledgement = 'network-answer';
-      }
+      if (networkData && stableText && this.manualBaseline) { this.acknowledgeManualSend('network-answer'); }
       this.clearManualFallback();
       this.accumulatedText = stableText;
       if (this.lastTask) {
@@ -2010,6 +2060,7 @@
       try {
         const request = gmRequest({
           action: 'update', id: tid, text: textToSend || '', isDone: doneToSend,
+          ...(this.transferError ? { failed: this.transferError } : {}),
           ...(this.taskRoute ? { url: this.liveRoute(), sent: Boolean(this.lastTask?.sendAcknowledged || this.lastTask?.send?.clicked) } : {}),
           ...(this.supportsOrderedUpdates ? { updateSequence: sequence } : {}),
           sessionSecret: this.sessionSecret,
@@ -2037,7 +2088,8 @@
         if (!response?.ok) { throw new Error(response?.error || 'Zotero 未确认收到回答'); }
         this.isSendingUpdate = false;
         if (doneToSend) {
-          this.resetTaskState('delivered');
+          if (this.transferError) { setStatus(this.transferError); }
+          this.resetTaskState(this.transferError ? 'failed' : 'delivered');
           this.startPolling();
         } else if (this.hasPendingData) { this.performUpdate(); }
         else { this.schedulePolling(); }
@@ -2152,7 +2204,7 @@
         this.checkTaskRoute();
         if (this.config.name === 'ChatGPT') { this.captureChatGPTTurn(); }
         if (this.config.name === 'Gemini') { this.captureGeminiTurn(); }
-        if (this.config.name === 'ChatGPT' && this.hasStreamingControl()) {
+        if (this.config.name === 'ChatGPT' && this.composerStreaming()) {
           throw new Error('ChatGPT 仍在生成上一轮回答，请等它结束或在网页停止后再发送。');
         }
         const textMessages = (task.messages || []).filter((m) => m.type !== 'file' && m.type !== 'image');
@@ -2257,13 +2309,13 @@
           await this.reportFailure('未能确认网页 AI 发送；请手动点击发送按钮。');
           return;
         }
-        this.lastTask.sendAcknowledged = !this.manualBaseline && !this.awaitingManualSend;
+        this.lastTask.sendAcknowledged ||= !this.manualBaseline && !this.awaitingManualSend;
         if (this.taskRoute && (pdfs.length || images.length) && this.lastTask.sendAcknowledged) {
           void this.notifySidebar('附件已随问题发送，等待回答…');
         }
         this.setTaskPhase(this.awaitingManualSend ? 'waiting-manual-send'
           : this.manualBaseline ? 'waiting-send-confirmation' : 'waiting-answer');
-        if (this.config.output?.type === 'dom' || ['ChatGPT', 'Gemini'].includes(this.config.name)) { this.startDomWatcher(); }
+        if (!this.doneSignal && (this.config.output?.type === 'dom' || ['ChatGPT', 'Gemini'].includes(this.config.name))) { this.startDomWatcher(); }
         this.isSendingUpdate = false;
         this.flushData();
       } catch (error) {
@@ -3622,10 +3674,13 @@
       return this.isStreamingStopControl(button);
     }
 
-    observedManualSend(baseline) {
-      return this.hasPendingData || this.doneSignal || Boolean(this.accumulatedText)
-        || this.conversationAdvanced(baseline)
-        || this.hasStreamingControl();
+    composerStreaming() {
+      // Gemini often puts Submit next to the editor's inner form.
+      const scope = this.composerWatchScope();
+      if (scope && scope !== document.body && !scope.matches('main, html')) { return this.hasStreamingControl(scope); }
+      // Without a composer boundary only trust the actual submit control.
+      return [...document.querySelectorAll(this.config.input.send)]
+        .some(button => this.controlIsVisible(button) && this.sendButtonAccepted(button));
     }
 
     async handleSend(send, messageSelector, checkAttachments) {
@@ -3639,6 +3694,7 @@
       if (this.config.name === 'ChatGPT' && !this.chatGPTBaseline) { this.captureChatGPTTurn(); }
       const gemini = this.config.name === 'Gemini';
       const baseline = this.captureBaseline(gemini ? 'user-query, user-query-content' : messageSelector);
+      const streamingBefore = this.composerStreaming();
       const requestStarts = this.proxy?.requestStarts.get(taskId) || 0;
       this.killPoll();
       this.isSendingUpdate = true;
@@ -3663,11 +3719,11 @@
       let clicked = false;
       let buttonWasStreaming = false;
       const sendConfirmed = (button = null) => {
-        if (sendDiagnostic.acknowledgement) { return true; }
+        if (sendDiagnostic.acknowledgement || this.transferError) { return true; }
         const advanced = this.conversationAdvanced(baseline);
         const requestStarted = (this.proxy?.requestStarts.get(taskId) || 0) > requestStarts;
         const cleared = inputWasCleared();
-        const composerStreaming = this.hasStreamingControl(this.composerWatchScope());
+        const composerStreaming = this.composerStreaming();
         const transitioned = clicked && !buttonWasStreaming && this.controlIsVisible(button)
           && this.sendButtonAccepted(button);
         if (gemini && (composerStreaming || transitioned)) { this.geminiSawStop = true; }
@@ -3678,15 +3734,22 @@
             : clicked && this.lastDataSource === 'network' && this.accumulatedText ? 'network-answer'
               : cleared && transitioned && composerStreaming ? 'composer-transition' : '')
           : (advanced ? 'new-user-turn' : this.accumulatedText ? 'answer'
-            : cleared ? 'editor-cleared' : this.sendButtonAccepted(button) || this.hasStreamingControl() ? 'generating-control' : '');
+            : clicked && cleared ? 'editor-cleared'
+              : transitioned || (clicked && !streamingBefore && composerStreaming) ? 'generating-control' : '');
         if (reason) { sendDiagnostic.acknowledgement = reason; }
         return Boolean(reason);
       };
       let sentButton = null;
       if (typeof send === 'string') {
         const findButton = () => {
-          const scope = checkAttachments ? this.pdfScope(this.taskEditor()) : gemini ? this.composerWatchScope() : document;
-          if (!scope || !gemini) { return scope && this.findUsable(send, scope); }
+          const form = this.taskEditor()?.closest('form');
+          const scope = checkAttachments ? this.pdfScope(this.taskEditor())
+            : gemini ? this.composerWatchScope() : form?.querySelector(send) ? form : document;
+          if (!scope) { return null; }
+          if (!gemini) {
+            const button = this.findUsable(send, scope);
+            return button && !this.sendButtonAccepted(button) ? button : null;
+          }
           const buttons = this.geminiSendButtons(scope, send).filter(button => this.controlIsVisible(button));
           if (buttons.some(button => this.sendButtonAccepted(button))) { return null; }
           return buttons.find(button => {
@@ -3697,19 +3760,17 @@
         };
         const ready = await this.waitForCondition(() => {
           if (cancelled()) { return { cancelled: true }; }
-          if (gemini ? sendConfirmed() : this.observedManualSend(baseline)) { return { manual: true }; }
+          if (sendConfirmed()) { return { manual: true }; }
           const button = findButton();
           return button ? { button } : null;
         }, SEND_BUTTON_WAIT_MS);
         if (cancelled()) { return false; }
-        checkDraft();
         if (ready?.manual) {
-          if (gemini) { this.clearManualFallback(); return true; }
-          this.manualBaseline = baseline;
-          this.awaitingManualSend = true;
-          this.startDomWatcher();
+          this.acknowledgeManualSend(sendDiagnostic.acknowledgement);
+          if (this.config.output.assistant && !this.accumulatedText) { this.startDomWatcher(baseline); }
           return true;
         }
+        checkDraft();
         const button = ready?.button;
         sentButton = button;
         if (!button) {
@@ -3730,9 +3791,9 @@
         button.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, composed: gemini }));
         if (cancelled()) { return false; }
         checkDraft();
-        if (gemini && findButton() !== button) {
+        if (findButton() !== button) {
           if (sendConfirmed(button)) { return true; }
-          throw new Error('Gemini 发送按钮已切换或不可用，请检查网页中的本轮对话和草稿。');
+          throw new Error(this.config.name + ' 发送按钮已切换或不可用，请检查网页中的本轮对话和草稿。');
         }
         clicked = true;
         Object.assign(sendDiagnostic, { clicked: true, clickedAt: new Date().toISOString(),
@@ -3790,6 +3851,17 @@
     clearManualFallback() {
       this.awaitingManualSend = false;
       this.manualBaseline = null;
+    }
+
+    acknowledgeManualSend(reason) {
+      if (this.lastTask) {
+        this.lastTask.sendAcknowledged = true;
+        if (this.lastTask.send) {
+          this.lastTask.send.acknowledgement = reason;
+          if (reason === 'new-user-turn') { this.lastTask.send.newUserTurn = true; }
+        }
+      }
+      this.clearManualFallback();
     }
 
     captureChatGPTTurn() {
@@ -3858,6 +3930,7 @@
           && !baseline.userIDs.has(node.getAttribute('data-message-id')));
       }
       if (!this.chatGPTUser) { reading.waitingFor = 'new-user-boundary'; return; }
+      if (this.manualBaseline) { this.acknowledgeManualSend('new-user-turn'); }
       reading.boundUser = true;
       const nextUser = users.find(node => node !== this.chatGPTUser && follows(node, this.chatGPTUser));
       const answers = Array.from(document.querySelectorAll('[data-message-author-role="assistant"]')).filter(node =>
@@ -3884,7 +3957,7 @@
         + (this.proxy?.activeRequests.get(this.currentTaskId) || 0);
       const busy = this.composerWatchScope()?.matches('[aria-busy="true"]')
         || this.composerWatchScope()?.querySelector('[aria-busy="true"]');
-      const streaming = this.hasStreamingControl();
+      const streaming = this.taskEditor() ? this.composerStreaming() : this.hasStreamingControl();
       Object.assign(reading, { actions, busy: Boolean(busy), streaming });
       // A terminal response plus a settled current-turn DOM is completion
       // evidence even when ChatGPT remounts or changes its action toolbar.
@@ -3985,11 +4058,7 @@
       if (this.manualBaseline) {
         if (!this.conversationAdvanced(this.manualBaseline)) { reading.waitingFor = 'new-user-boundary'; return; }
         this.geminiUser = users.at(-1);
-        this.clearManualFallback();
-        if (this.lastTask) {
-          this.lastTask.sendAcknowledged = true;
-          if (this.lastTask.send) { Object.assign(this.lastTask.send, { acknowledgement: 'new-user-turn', newUserTurn: true }); }
-        }
+        this.acknowledgeManualSend('new-user-turn');
         this.setTaskPhase('waiting-answer');
       }
       if (!this.geminiUser?.isConnected) {
@@ -4150,7 +4219,7 @@
     // --- DOM fallback watcher (dom-mode sites, or manual send recovery) ---
     async startDomWake() {
       const id = this.currentTaskId;
-      const needsWake = () => (this.config.name === 'Gemini' || this.config.name === 'ChatGPT')
+      const needsWake = () => (this.config.name === 'Gemini' || this.config.name === 'ChatGPT' || this.manualDomTick)
         && Boolean(this.domWatchInterval || this.cancelGeminiCompletion || this.cancelChatGPTCompletion)
         && (document.hidden || !timerWorker);
       const eligible = () => this.supportsDomWake
@@ -4179,7 +4248,7 @@
             this.sampleGeminiAnswer();
           } else if (this.config.name === 'ChatGPT') {
             this.sampleChatGPTAnswer();
-          }
+          } else { this.manualDomTick?.(); }
           this.flushData();
         } catch (error) {
           const aborted = this.domWakeRequest !== request || error?.name === 'AbortError';
@@ -4199,13 +4268,55 @@
       }
     }
 
-    startDomWatcher() {
+    manualAnswer(turn) {
+      const selector = this.config.input.message;
+      const users = [...document.querySelectorAll(selector)]
+        .filter(node => !node.parentElement?.closest(selector));
+      if (!turn.user) {
+        if (!this.conversationAdvanced(turn.baseline)) { return null; }
+        turn.user = users.at(-1);
+        if (!turn.user) { return null; }
+        this.acknowledgeManualSend('new-user-turn');
+      }
+      // Never drift into a later question or the preceding answer toolbar.
+      if (!turn.user.isConnected || users.at(-1) !== turn.user) { return null; }
+      const follows = (node, before) => !before.contains(node) && Boolean(before.compareDocumentPosition(node) & 4);
+      const assistant = this.config.output.assistant;
+      const answers = [...document.querySelectorAll(assistant)].filter(node =>
+        follows(node, turn.user) && !node.closest(selector)
+        && !node.parentElement?.closest(assistant)
+        && !node.closest('form, aside, nav, [contenteditable="true"], [data-role="thinking"], [data-testid*="thinking"]')
+        && this.controlIsVisible(node));
+      const last = answers.at(-1);
+      const streaming = this.composerStreaming()
+        || last?.closest('[aria-busy="true"], [data-is-streaming="true"]');
+      if (streaming) { turn.sawStreaming = true; }
+      if (!last) { return null; }
+      const text = answers.map(chatGPTAnswerMarkdown).filter(Boolean).join('\n\n');
+      if (!text) { return null; }
+      const active = streaming || this.proxy?.activeStreams.get(this.currentTaskId)
+        || this.proxy?.activeRequests.get(this.currentTaskId);
+      const root = last.closest('.ds-message, ms-chat-turn, .chat-content-item, [data-test-render-count], article');
+      const scope = root && root !== last ? root : last.parentElement;
+      const terminal = !active && (turn.sawStreaming || last.closest('[data-is-streaming="false"], [data-status="complete"]')
+        || [...scope.querySelectorAll('button, [role="button"]')].some(button => {
+          if ((!last.contains(button) && !follows(button, last))
+            || button.closest('form, nav, aside, pre, code') || !this.controlIsVisible(button)) { return false; }
+          const label = ['aria-label', 'title', 'data-testid'].map(key => button.getAttribute(key) || '').join(' ')
+            + ' ' + button.textContent;
+          return /copy|regenerate|thumbs?[-_ ]?(up|down)|复制|重新生成|重新回答|点赞|点踩/i.test(label);
+        }));
+      return { text, isDone: Boolean(terminal) };
+    }
+
+    startDomWatcher(baseline = this.manualBaseline) {
       if (this.domWatchInterval) { return; }
       if (this.config.name === 'ChatGPT' && !this.chatGPTBaseline) { this.captureChatGPTTurn(); }
       if (this.config.name === 'Gemini' && !this.geminiBaseline) { this.captureGeminiTurn(); }
       const outputConfig = this.config.output;
-      let lastLength = 0;
-      let stableCycles = 0;
+      const turn = { baseline };
+      let stableText = '';
+      let terminalSince = null;
       let ticking = false;
       let lastRun = 0;
       const tick = async () => {
@@ -4215,29 +4326,19 @@
           if (typeof document === 'undefined' || !document.documentElement || !this.isRunning || !this.currentTaskId) { this.stopDomWatcher(); return; }
           if (this.config.name === 'ChatGPT') { this.sampleChatGPTAnswer(); return; }
           if (this.config.name === 'Gemini') { this.sampleGeminiAnswer(); return; }
-          if (this.awaitingManualSend && this.manualBaseline) {
-            if (!this.conversationAdvanced(this.manualBaseline)) { return; }
-            this.clearManualFallback();
-          }
           let result = null;
           if (outputConfig?.type === 'dom' && typeof outputConfig.parser === 'function') {
             try { result = outputConfig.parser(); } catch (_) { result = null; }
-          } else {
-            // Manual-send recovery on a network site: read the visible answer.
-            const node = [...document.querySelectorAll(this.config.input.message)].at(-1);
-            const content = node ? String(node.innerText || node.textContent || '') : '';
-            result = { text: content, isDone: false };
+          } else if (baseline && outputConfig?.assistant) {
+            result = this.manualAnswer(turn);
           }
-          if (!result || typeof result.text !== 'string') { return; }
-          if (result.isDone) {
-            if (result.text.length > lastLength) { stableCycles = 0; this.onNewData(result.text, false, 'dom'); }
-            else if (++stableCycles >= 5) { this.onNewData(result.text, true, 'dom'); this.stopDomWatcher(); }
-            else { this.onNewData(result.text, false, 'dom'); }
-          } else {
-            stableCycles = 0;
-            this.onNewData(result.text, false, 'dom');
-          }
-          lastLength = result.text.length;
+          if (!result?.isDone || result.text !== stableText) { terminalSince = null; }
+          if (!result?.text) { return; }
+          stableText = result.text;
+          if (result.isDone && terminalSince === null) { terminalSince = Date.now(); }
+          const complete = terminalSince !== null && Date.now() - terminalSince >= 1000;
+          this.onNewData(result.text, complete, 'dom');
+          if (complete) { this.stopDomWatcher(); }
         } catch (error) {
           if (this.lastTask) { this.lastTask.domError = String(error?.message || error).slice(0, 300); }
         } finally {
@@ -4265,6 +4366,7 @@
         lastRun = nowMs;
         void tick();
       };
+      if (baseline && outputConfig?.assistant) { this.manualDomTick = paced; }
       this.domWatchInterval = setInterval(paced, 200);
       this.startDomWake();
       if (typeof MutationObserver === 'function' && document.documentElement) {
@@ -4275,9 +4377,14 @@
           });
         } catch (_) { this.domWatchObserver = null; }
       }
+      // Send acknowledgement may be the same DOM mutation as the first
+      // answer. Observers only see future changes, and a hidden tab can
+      // suspend the interval until after the next replacement snapshot.
+      void tick();
     }
 
     stopDomWatcher() {
+      this.manualDomTick = null;
       this.domWakeRequest?.abort();
       this.domWakeRequest = null;
       this.cancelDomWakeRetry?.();

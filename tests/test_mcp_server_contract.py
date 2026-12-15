@@ -38,6 +38,11 @@ def test_mcp_exposes_only_scoped_zotero_research_tools() -> None:
     assert "path" not in by_name["extract_pdf"]["inputSchema"]["properties"]
     assert by_name["search_items"]["annotations"]["readOnlyHint"] is True
     assert by_name["generate_reading_card"]["annotations"]["readOnlyHint"] is False
+    for name in ("generate_reading_card", "analyze_paper"):
+        assert by_name[name]["annotations"]["openWorldHint"] is False
+    description = by_name["health_check"]["description"]
+    assert "Zotero" in description and "API" in description
+    assert "解析器" not in description and "模型" not in description
     assert all(tool["annotations"]["destructiveHint"] is False for tool in by_name.values())
     assert "delete" not in by_name
     for tool in by_name.values():

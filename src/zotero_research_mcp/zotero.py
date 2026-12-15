@@ -11,6 +11,7 @@ import re
 from collections.abc import Mapping
 from contextvars import ContextVar
 from pathlib import Path
+from threading import Lock
 from typing import Any
 from urllib.parse import unquote, urlparse
 from urllib.request import url2pathname
@@ -30,10 +31,16 @@ from .models import (
 from .net import is_loopback_hostname
 
 DEFAULT_LOCAL_API_URL = "http://127.0.0.1:23119/api/"
+_INSTANCE_ERROR = "Zotero instance mismatch or missing server ID; reconnect to the correct library"
+_VERSION_ERROR = "Only Zotero Local API v3 is supported."
 
 
 class ZoteroInstanceMismatch(ValueError):
     """The response came from a different or unidentified Zotero instance."""
+
+
+class AttachmentLocationError(ValueError):
+    """The attachment location cannot be used for local PDF processing."""
 
 
 class ZoteroLocalClient:
@@ -58,7 +65,11 @@ class ZoteroLocalClient:
             transport=transport,
             trust_env=False,
         )
-        self._pinned_server_id: ContextVar[str | None] = ContextVar(
+        # MCP tool calls can run in different contexts. Share the first verified
+        # binding for this client, keeping explicit caller pins context-local.
+        self._binding: ZoteroStatus | None = None
+        self._binding_lock = Lock()
+        self._explicit_instance: ContextVar[ZoteroStatus | None] = ContextVar(
             "zotero_research_instance", default=None
         )
 
@@ -66,63 +77,105 @@ class ZoteroLocalClient:
         self._client.close()
 
     def pin_instance(self, expected_server_id: str) -> None:
-        status = self.health()
-        if not expected_server_id or status.server_id != expected_server_id:
-            raise ValueError("Zotero instance mismatch; reconnect from the correct local sidebar")
-        self._pinned_server_id.set(expected_server_id)
-
-    def _read_headers(self) -> dict[str, str]:
-        instance = self._pinned_server_id.get()
-        return {"Zotero-Server-ID": instance} if instance else {}
-
-    def _check_response_instance(
-        self,
-        response: httpx.Response,
-        *,
-        expected_server_id: str | None = None,
-    ) -> None:
-        if response.status_code == 412:
-            raise ZoteroInstanceMismatch(
-                "Zotero instance mismatch; reconnect from the correct local sidebar"
-            )
-        expected = expected_server_id or self._pinned_server_id.get()
-        if expected is not None and response.headers.get("Zotero-Server-ID") != expected:
-            raise ZoteroInstanceMismatch(
-                "Zotero instance mismatch; reconnect from the correct local sidebar"
-            )
+        """Verify an explicit pin for callers managing independent contexts."""
+        with self._binding_lock:
+            status = self._probe(self._binding)
+        if (
+            not status.read_supported
+            or not status.server_id
+            or status.server_id != expected_server_id
+        ):
+            raise ZoteroInstanceMismatch(_INSTANCE_ERROR)
+        self._explicit_instance.set(status)
 
     def health(self) -> ZoteroStatus:
         try:
-            response = self._client.get("")
-            response.raise_for_status()
+            return self._instance(refresh=True).model_copy()
         except httpx.HTTPError as exc:
             return ZoteroStatus(reachable=False, detail=str(exc))
+        except ZoteroInstanceMismatch:
+            return ZoteroStatus(reachable=True, detail=_INSTANCE_ERROR)
 
+    def _probe(self, expected: ZoteroStatus | None = None) -> ZoteroStatus:
+        response = self._client.get("")
+        if response.status_code == 412:
+            raise ZoteroInstanceMismatch(_INSTANCE_ERROR)
+        response.raise_for_status()
         version = response.headers.get("X-Zotero-Version")
         api_version = _parse_int_header(response.headers, "Zotero-API-Version")
-        schema_version = _parse_int_header(response.headers, "Zotero-Schema-Version")
         server_id = response.headers.get("Zotero-Server-ID")
+        # Zotero 10 introduced the database ID. Earlier v3 clients can only
+        # advertise compatibility, never a verifiable database identity.
+        legacy = server_id is None and re.match(r"^[789]\.\d", version or "") is not None
+        valid_id = bool(
+            server_id
+            and server_id.isascii()
+            and server_id.isprintable()
+            and " " not in server_id
+            and "," not in server_id
+        )
+        readable = api_version == 3 and (legacy or valid_id)
+        detail = None
+        if api_version != 3:
+            detail = _VERSION_ERROR
+        elif expected is not None and not _matches_instance(expected, response.headers):
+            readable = False
+            detail = _INSTANCE_ERROR
+        elif legacy:
+            detail = "Zotero before 10 has no server ID. Library changes may go undetected."
+        elif not readable:
+            detail = _INSTANCE_ERROR
         return ZoteroStatus(
             reachable=True,
             version=version,
             api_version=api_version,
-            schema_version=schema_version,
+            schema_version=_parse_int_header(response.headers, "Zotero-Schema-Version"),
             server_id=server_id,
-            read_supported=api_version == 3,
-            detail=None if api_version == 3 else "Only Zotero Local API v3 is supported.",
+            read_supported=readable,
+            detail=detail,
         )
+
+    def _instance(self, *, refresh: bool = False) -> ZoteroStatus:
+        explicit = self._explicit_instance.get()
+        if explicit is not None:
+            return self._probe() if refresh else explicit
+        with self._binding_lock:
+            if self._binding is not None and not refresh:
+                return self._binding
+            status = self._probe(self._binding)
+            if self._binding is None and status.read_supported:
+                self._binding = status
+            return status
+
+    def _read(
+        self,
+        path: str,
+        *,
+        params: dict[str, str | int] | None = None,
+        accept: str = "application/json",
+    ) -> httpx.Response:
+        instance = self._instance()
+        if instance.api_version != 3:
+            raise ValueError(_VERSION_ERROR)
+        if not instance.read_supported:
+            raise ZoteroInstanceMismatch(_INSTANCE_ERROR)
+        headers = {"Accept": accept}
+        if instance.server_id:
+            headers["Zotero-Server-ID"] = instance.server_id
+        response = self._client.get(path, headers=headers, params=params)
+        if response.status_code == 412 or not _matches_instance(instance, response.headers):
+            raise ZoteroInstanceMismatch(_INSTANCE_ERROR)
+        response.raise_for_status()
+        return response
 
     def search_items(self, query: str, *, limit: int = 20) -> SearchResults:
         if not 1 <= limit <= 100:
             raise ValueError("limit must be between 1 and 100")
 
-        response = self._client.get(
+        response = self._read(
             "users/0/items/top",
-            headers=self._read_headers(),
             params={"q": query, "limit": limit, "format": "json"},
         )
-        self._check_response_instance(response)
-        response.raise_for_status()
         payload = _require_json_list(response)
         items = [_parse_item_summary(raw) for raw in payload]
         total = _parse_int_header(response.headers, "Total-Results")
@@ -130,17 +183,8 @@ class ZoteroLocalClient:
 
     def get_item_context(self, item_key: str) -> ItemContext:
         _validate_item_key(item_key)
-        item_response = self._client.get(f"users/0/items/{item_key}", headers=self._read_headers())
-        self._check_response_instance(item_response)
-        item_response.raise_for_status()
-        raw_item = _require_json_object(item_response)
-
-        children_response = self._client.get(
-            f"users/0/items/{item_key}/children", headers=self._read_headers()
-        )
-        self._check_response_instance(children_response)
-        children_response.raise_for_status()
-        raw_children = _require_json_list(children_response)
+        raw_item = _require_json_object(self._read(f"users/0/items/{item_key}"))
+        raw_children = _require_json_list(self._read(f"users/0/items/{item_key}/children"))
 
         attachments: list[AttachmentSummary] = []
         notes: list[NoteSummary] = []
@@ -179,16 +223,18 @@ class ZoteroLocalClient:
         """Resolve an attachment through Zotero without scanning its data directory."""
 
         _validate_item_key(attachment_key)
-        response = self._client.get(
-            f"users/0/items/{attachment_key}/file/view/url",
-            headers={**self._read_headers(), "Accept": "text/plain"},
+        response = self._read(
+            f"users/0/items/{attachment_key}/file/view/url", accept="text/plain"
         )
-        self._check_response_instance(response)
-        response.raise_for_status()
-        location = response.text.strip()
-        if not location:
-            raise ValueError("Zotero returned an empty attachment location")
+        try:
+            return self._local_pdf_path(response.text.strip())
+        except (OSError, ValueError) as exc:
+            raise AttachmentLocationError("Invalid local PDF attachment location") from exc
 
+    @staticmethod
+    def _local_pdf_path(location: str) -> Path:
+        if not location or "\x00" in location:
+            raise ValueError("Zotero returned an invalid attachment location")
         parsed = urlparse(location)
         if parsed.scheme and parsed.scheme.lower() != "file":
             raise ValueError("Zotero attachment location must use the file scheme")
@@ -209,6 +255,18 @@ class ZoteroLocalClient:
         if str(path).startswith(("\\\\", "//")):
             raise ValueError("Network-share attachments are not allowed in local-only processing")
         return path
+
+
+def _matches_instance(expected: ZoteroStatus, headers: httpx.Headers) -> bool:
+    server_id: str | None = headers.get("Zotero-Server-ID")
+    if expected.server_id is not None:
+        return server_id == expected.server_id
+    return (
+        server_id is None
+        and headers.get("X-Zotero-Version") == expected.version
+        and _parse_int_header(headers, "Zotero-API-Version") == 3
+    )
+
 
 def _parse_item_summary(raw: Mapping[str, Any]) -> ItemSummary:
     data = _item_data(raw)

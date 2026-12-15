@@ -319,36 +319,41 @@
     var imageReadGeneration = 0;
     var MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 
+    function sessionMessages() {
+      var messages = [];
+      state.messages.forEach(function pack(m, i) {
+        var waiting = state.messages[i + 1]?.pending;
+        // Omit temporary placeholders during preparation. Once accepted,
+        // archive an inert, retryable copy without changing the live stream.
+        if (state.queueing && (m.pending || waiting)) return;
+        if (!m.pending && !m.content) return;
+        messages.push({
+          role: m.role,
+          content: m.content || (m.provider === 'api' ? '未收到完整的 API 回答。' : '未收到完整的网页回答。'),
+          sourceContext: m.sourceContext || '',
+          evidence: m.evidence || [],
+          contextNotice: waiting ? '' : m.contextNotice || '',
+          distill: Boolean(m.distill && !m.pending),
+          distillRequest: Boolean(m.distillRequest),
+          timelineStar: Boolean(m.timelineStar),
+          provider: m.provider,
+          command: m.command,
+          error: m.pending ? '本轮回答已中断，可编辑重试。' : m.error,
+          incomplete: m.pending || m.incomplete,
+          startThread: m.startThread,
+          hadImage: m.hadImage,
+          hadPdf: m.hadPdf,
+          attachmentKey: m.attachmentKey,
+          selectionPage: m.selectionPage,
+        });
+      });
+      return messages;
+    }
+
     function persistSession() {
       if (!state.context || !state.context.item_key) return;
       if (!adapter || typeof adapter.saveChatSession !== 'function') return;
-      var messages = state.messages
-        .filter(function keep(m, i) {
-          return !m.pending && Boolean(m.content) && !state.messages[i + 1]?.pending;
-        })
-        .map(function pack(m) {
-          return {
-            role: m.role,
-            content: m.content,
-            sourceContext: m.sourceContext || '',
-            evidence: m.evidence || [],
-            contextNotice: m.contextNotice || '',
-            // Keep the distillation flags: restored documents must stay
-            // writable to a note and copyable.
-            distill: Boolean(m.distill),
-            distillRequest: Boolean(m.distillRequest),
-            timelineStar: Boolean(m.timelineStar),
-            provider: m.provider,
-            command: m.command,
-            error: m.error,
-            incomplete: m.incomplete,
-            startThread: m.startThread,
-            hadImage: m.hadImage,
-            hadPdf: m.hadPdf,
-            attachmentKey: m.attachmentKey,
-            selectionPage: m.selectionPage,
-          };
-        });
+      var messages = sessionMessages();
       if (!messages.length) return;
       var generation = contextGeneration;
       function saveFailed() {
@@ -831,6 +836,10 @@
         && typeof relayAdapter.finishPartialTask === 'function';
     }
 
+    function isAnswerPlaceholder(content) {
+      return /^(本轮未发送|未收到完整的网页回答|网页 AI 返回了空回答|API 返回了空回答|未收到完整的 API 回答)。$/.test(content);
+    }
+
     function atEnd() {
       var box = refs.chatMessages;
       return box.scrollHeight - box.clientHeight - box.scrollTop < 28;
@@ -953,7 +962,7 @@
           if (!message.error && !message.incomplete) {
             operation(message.distill ? 'distill-copy' : 'answer-copy', '复制 Markdown');
             operation(message.distill ? 'distill-note' : 'answer-note', '写入子笔记');
-          } else if (message.content && !/^(未收到完整的网页回答|网页 AI 返回了空回答|API 返回了空回答|未收到完整的 API 回答)。$/.test(message.content)) {
+          } else if (!isAnswerPlaceholder(message.content)) {
             operation('answer-copy', '复制片段');
           }
           if (state.messages[index - 1]?.role === 'user') {
@@ -1103,6 +1112,7 @@
     }
 
     function findAssistantMessage(taskId) {
+      if (!taskId) return null;
       for (var index = state.messages.length - 1; index >= 0; index -= 1) {
         var message = state.messages[index];
         if (message.role === 'assistant' && message.taskId === taskId) return message;
@@ -1117,14 +1127,22 @@
 
     // The store may already have committed the final answer even if this
     // mounted panel missed its notification. Never infer completion from idle text.
+    function completedRelayAnswer(id) {
+      if (!id || typeof relayAdapter.completedAnswer !== 'function') return null;
+      try {
+        var answer = relayAdapter.completedAnswer(id);
+        return answer?.type === 'answer' && answer.id === id ? answer : null;
+      } catch (_) { return null; }
+    }
+
     function checkRelayCompletion(id) {
       if (destroyed || state.pendingTaskId !== id || typeof relayAdapter.completedAnswer !== 'function') return;
-      var answer = relayAdapter.completedAnswer(id);
+      var answer = completedRelayAnswer(id);
       if (answer) onRelayEvent(answer);
       else completionTimer = view.setTimeout(function recheck() { checkRelayCompletion(id); }, 2000);
     }
 
-    function onRelayEvent(event) {
+    function onRelayEvent(event, closing) {
       if (destroyed || !isObject(event)) return;
       if (event.type === 'session') {
         renderSession();
@@ -1139,11 +1157,12 @@
         sessionMeta.webUrls[message.provider] = answerUrl;
         sessionMeta.launch = '';
         selectDestination();
-        renderSession();
+        if (!closing) renderSession();
       }
       if (event.type === 'progress') {
         if (state.pendingTaskId !== event.id) return;
-        message.content = stripWebAIInternalCitations(event.text);
+        var progress = stripWebAIInternalCitations(event.text);
+        if (progress.trim()) message.content = progress;
         message.pending = true;
         message.notice = message.content ? '' : text(event.notice, '') || message.notice;
         var pendingQuestion = state.messages[state.messages.indexOf(message) - 1];
@@ -1164,10 +1183,11 @@
           view.clearTimeout(renderThrottleTimer);
           renderThrottleTimer = null;
         }
-        message.content = stripWebAIInternalCitations(event.text)
+        var finalText = stripWebAIInternalCitations(event.text);
+        message.content = finalText.trim() ? finalText : message.content
           || (event.error ? '未收到完整的网页回答。' : '网页 AI 返回了空回答。');
         message.pending = false;
-        message.error = text(event.error, '') || (!event.text?.trim() ? '网页没有返回正文，可编辑重试。' : '');
+        message.error = text(event.error, '') || (!finalText.trim() ? '网页没有返回正文，可编辑重试。' : '');
         message.incomplete = Boolean(message.error || event.keptPartial);
         if (event.keptPartial) {
           message.distill = false;
@@ -1188,6 +1208,7 @@
           state.pendingTaskId = null;
           stopCompletionCheck();
         }
+        if (closing) return; // The caller will save or clear this session.
         var status = message.error ? '网页联动失败，可编辑重试。' : '回答已接收。';
         setStatus(event.keptPartial ? '已保留当前回答，可以继续提问。' : status);
         renderControls();
@@ -1263,6 +1284,7 @@
           pendingImage = null;
           renderImageChip();
         }
+        persistSession();
       }
       setError('');
       renderMessages();
@@ -1403,10 +1425,10 @@
             assistant.webPdfRequested = true;
             assistant.notice = 'PDF 已读取，等待网页确认上传…';
           }
-          accepted();
           assistant.taskId = taskId;
           state.pendingTaskId = taskId;
           state.queueing = false;
+          accepted();
           checkRelayCompletion(taskId);
           renderMessages();
         })
@@ -1414,12 +1436,8 @@
           if (destroyed || generation !== contextGeneration) return;
           state.queueing = false;
           var at = state.messages.indexOf(outgoing);
-          var keepFailure = !options && refs.chatInput.value && refs.chatInput.value !== clean;
-          if (keepFailure) {
-            assistant.pending = false;
-            assistant.incomplete = true;
-            assistant.content = '本轮未发送。';
-            assistant.error = text(error?.message, '消息发送失败。');
+          if (hasNextDraft()) {
+            keepUnsentQuestion(assistant, text(error?.message, '消息发送失败。'));
           } else if (at >= 0) state.messages.splice(at, 2);
           state.pendingTaskId = null;
           // Give the question back so a failed send never costs the typing.
@@ -1429,6 +1447,18 @@
           if (webPdf) setStatus('本次 PDF 消息发送失败。');
           setError(text(error && error.message, '消息发送失败。'));
         });
+    }
+
+    function hasNextDraft() {
+      return currentSend && refs.chatInput.value && refs.chatInput.value !== currentSend.clean;
+    }
+
+    function keepUnsentQuestion(assistant, reason) {
+      assistant.pending = false;
+      assistant.incomplete = true;
+      assistant.content = '本轮未发送。';
+      assistant.error = reason;
+      persistSession();
     }
 
     function sendViaAPI(prompt, context, assistant, outgoing, generation, image, hasPdf) {
@@ -1453,7 +1483,7 @@
       var answer = '';
       var lastRender = 0;
       function applyDelta(delta) {
-        if (destroyed || generation !== contextGeneration) return;
+        if (destroyed || generation !== contextGeneration || !assistant.pending) return;
         if (delta && delta.type === 'thinking') thinking += String(delta.text || '');
         else answer += String((delta && delta.text) || '');
         assistant.content = (thinking ? '<think>' + thinking + '</think>\n' : '') + answer;
@@ -1586,7 +1616,36 @@
       });
     }
 
-    function cancelPendingRelayTask() {
+    function reconcileRelayAnswer() {
+      var answer = completedRelayAnswer(state.pendingTaskId);
+      if (answer) onRelayEvent(answer, true);
+    }
+
+    function leaveContext() {
+      parkDraft();
+      // Snapshot the old paper synchronously before changing its key, aborting
+      // the API request, or letting cancelTask emit its own terminal event.
+      if (state.pendingTaskId || state.apiBusy) {
+        reconcileRelayAnswer();
+        persistSession();
+      } else if (state.queueing && hasNextDraft()) {
+        keepUnsentQuestion(state.messages.at(-1), '发送准备已中断，可编辑重试。');
+      }
+      stopChatWork();
+    }
+
+    function stopChatWork() {
+      contextGeneration += 1;
+      currentSend = null;
+      state.restoring = false;
+      state.queueing = false;
+      state.apiBusy = false;
+      if (apiAbort) {
+        try { apiAbort.abort(); } catch (_) { /* already settled */ }
+        apiAbort = null;
+      }
+      if (renderThrottleTimer !== null) view.clearTimeout(renderThrottleTimer);
+      renderThrottleTimer = null;
       stopCompletionCheck();
       var id = state.pendingTaskId;
       state.pendingTaskId = null;
@@ -1597,26 +1656,16 @@
     }
 
     function clearChat() {
-      var kept = state.messages.filter(function settled(m, i) {
-        return !m.pending && !state.messages[i + 1]?.pending;
-      });
+      reconcileRelayAnswer();
+      var kept = sessionMessages();
       undoSession = kept.length ? { messages: kept, meta: sessionMeta } : null;
       refs.undo.hidden = !undoSession;
       toggleMenu(false);
-      contextGeneration += 1;
-      currentSend = null;
+      stopChatWork();
       followLatest = true;
       refs.attachPdf.checked = false;
       resetDeepParseUI();
       discardPendingImage();
-      state.restoring = false;
-      if (apiAbort) {
-        try { apiAbort.abort(); } catch (_) { /* already settled */ }
-        apiAbort = null;
-      }
-      state.queueing = false;
-      state.apiBusy = false;
-      cancelPendingRelayTask();
       state.messages = [];
       sessionMeta = emptySession();
       sessionMeta.freshThread = true;
@@ -2104,7 +2153,7 @@
               hadImage: !!m.hadImage,
               error: text(m.error),
               incomplete: Boolean(m.incomplete || m.error || (role === 'assistant' &&
-                (/已手动结束等待/.test(m.contextNotice || '') || /^(未收到完整的网页回答|网页 AI 返回了空回答|API 返回了空回答)。$/.test(m.content)))),
+                (/已手动结束等待/.test(m.contextNotice || '') || isAnswerPlaceholder(m.content)))),
             };
           });
           var turns = Math.floor(state.messages.length / 2);
@@ -2127,11 +2176,12 @@
 
     return {
       setContext(nextContext) {
+        if (destroyed) return;
         var changed = !state.context || !nextContext
           || state.context.item_key !== nextContext.item_key
           || state.context.attachment_key !== nextContext.attachment_key
           || state.context.library_id !== nextContext.library_id;
-        if (changed) parkDraft();
+        if (changed) leaveContext();
         state.context = nextContext ? {
           item_key: nextContext.item_key,
           title: nextContext.title,
@@ -2141,8 +2191,6 @@
         if (!state.context) state.selection = null;
         else if (!state.selection || state.selection.attachment_key !== state.context.attachment_key) state.selection = null;
         if (changed) {
-          contextGeneration += 1;
-          currentSend = null;
           undoSession = null;
           refs.undo.hidden = true;
           refs.browserNotice.hidden = true;
@@ -2154,14 +2202,6 @@
           resetDeepParseUI();
           discardPendingImage();
           takeDraft();
-          state.restoring = false;
-          if (apiAbort) {
-            try { apiAbort.abort(); } catch (_) { /* already settled */ }
-            apiAbort = null;
-          }
-          state.apiBusy = false;
-          state.queueing = false;
-          cancelPendingRelayTask();
           state.messages = [];
           sessionMeta = emptySession();
           refs.webaiResume.hidden = true;
@@ -2179,21 +2219,13 @@
       },
       focusQuestion() { refs.chatInput.focus(); },
       destroy() {
-        parkDraft();
+        if (destroyed) return;
+        leaveContext();
+        destroyed = true;
         if (timeline) timeline.destroy();
-        if (renderThrottleTimer !== null && typeof view.clearTimeout === 'function') {
-          view.clearTimeout(renderThrottleTimer);
-        }
-        renderThrottleTimer = null;
         messageDomCache.clear();
         resetDeepParseUI();
         discardPendingImage();
-        destroyed = true;
-        cancelPendingRelayTask();
-        if (apiAbort) {
-          try { apiAbort.abort(); } catch (_) { /* already settled */ }
-          apiAbort = null;
-        }
         cleanups.forEach(function cleanup(fn) { fn(); });
         if (root.parentNode) root.parentNode.removeChild(root);
       },

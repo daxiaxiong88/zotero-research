@@ -37,27 +37,25 @@ class EvidenceRetriever:
         query: str,
         *,
         top_k: int = 5,
+        whole_keywords: bool = False,
     ) -> EvidenceResults:
         normalized_query = query.strip()
-        query_tokens = _tokenize(normalized_query)
+        pattern = _TOKEN_PATTERN
+        if whole_keywords:
+            # For curated keyword lists, match Chinese phrases before falling
+            # back to individual characters. Free-text searches stay unchanged.
+            phrases = [re.escape(word) for word in normalized_query.split() if not word.isascii()]
+            pattern = re.compile("|".join([*phrases, pattern.pattern]), re.IGNORECASE)
+        query_tokens = _tokenize(normalized_query, pattern)
         if not query_tokens:
             raise ValueError("query must contain searchable text")
         if not 1 <= top_k <= 20:
             raise ValueError("top_k must be between 1 and 20")
 
-        chunks = self._chunks(extraction)
+        chunks = self._chunks(extraction, pattern)
         ranked = self._rank(chunks, query_tokens, normalized_query)
         evidence = [
-            EvidenceSpan(
-                evidence_id=(f"{extraction.attachment_key}:p{chunk.page}:c{chunk.index}"),
-                page=chunk.page,
-                chunk_index=chunk.index,
-                text=chunk.text,
-                score=round(score, 6),
-                source=(
-                    f"zotero://open-pdf/library/items/{extraction.attachment_key}?page={chunk.page}"
-                ),
-            )
+            _span(extraction.attachment_key, chunk, score)
             for score, chunk in ranked[:top_k]
         ]
         warnings = (
@@ -73,11 +71,24 @@ class EvidenceRetriever:
             warnings=warnings,
         )
 
-    def _chunks(self, extraction: PdfExtraction) -> list[_Chunk]:
+    def overview(self, extraction: PdfExtraction) -> EvidenceSpan | None:
+        """Prefer an abstract, otherwise cite the first searchable chunk."""
+        chunks = self._chunks(extraction)
+        if not chunks:
+            return None
+        abstract = next(
+            (c for c in chunks if re.search(r"摘\s*要|\babstract\b", c.text, re.IGNORECASE)),
+            chunks[0],
+        )
+        return _span(extraction.attachment_key, abstract, 0.0)
+
+    def _chunks(
+        self, extraction: PdfExtraction, pattern: re.Pattern[str] = _TOKEN_PATTERN
+    ) -> list[_Chunk]:
         chunks: list[_Chunk] = []
         for page in extraction.pages:
             for index, text in enumerate(self._split_text(page.text), start=1):
-                tokens = tuple(_tokenize(text))
+                tokens = tuple(_tokenize(text, pattern))
                 if tokens:
                     chunks.append(_Chunk(page=page.number, index=index, text=text, tokens=tokens))
         return chunks
@@ -143,5 +154,16 @@ class EvidenceRetriever:
         return ranked
 
 
-def _tokenize(text: str) -> list[str]:
-    return [match.group(0).casefold() for match in _TOKEN_PATTERN.finditer(text)]
+def _span(attachment_key: str, chunk: _Chunk, score: float) -> EvidenceSpan:
+    return EvidenceSpan(
+        evidence_id=f"{attachment_key}:p{chunk.page}:c{chunk.index}",
+        page=chunk.page,
+        chunk_index=chunk.index,
+        text=chunk.text,
+        score=round(score, 6),
+        source=f"zotero://open-pdf/library/items/{attachment_key}?page={chunk.page}",
+    )
+
+
+def _tokenize(text: str, pattern: re.Pattern[str]) -> list[str]:
+    return [match.group(0).casefold() for match in pattern.finditer(text)]

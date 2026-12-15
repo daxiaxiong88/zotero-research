@@ -36,8 +36,11 @@ def _save_blank_pdf(path: Path) -> None:
 def _zotero_transport_for_attachment(path: Path) -> httpx.MockTransport:
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.method == "GET"
+        headers = {"Zotero-API-Version": "3", "Zotero-Server-ID": "pdf-library"}
+        if request.url.path == "/api/":
+            return httpx.Response(200, headers=headers)
         assert request.url.path == "/api/users/0/items/PDFKEY23/file/view/url"
-        return httpx.Response(200, text=path.resolve().as_uri())
+        return httpx.Response(200, headers=headers, text=path.resolve().as_uri())
 
     return httpx.MockTransport(handler)
 

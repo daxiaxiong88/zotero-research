@@ -1,0 +1,51 @@
+name: Windows checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.11"
+      - run: uv sync --locked
+      - run: npm ci --registry=https://registry.npmjs.org --replace-registry-host=always
+      - run: npm run check:userscript
+      - run: uv run --locked ruff check src tests scripts
+      - run: uv run --locked python -m mypy src
+      - run: uv run --locked python -m pytest -rs
+      - run: npm run test:js
+      - run: uv run --locked python scripts/build_addon.py
+      - run: uv run --locked python scripts/build_release_metadata.py --check
+
+  browser:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --registry=https://registry.npmjs.org --replace-registry-host=always
+      - run: npx playwright install ${{ matrix.browser }}
+      - run: npx playwright test tests-browser --browser=${{ matrix.browser }} --workers=1 --reporter=line

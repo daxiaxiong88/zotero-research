@@ -6,6 +6,8 @@ import pytest
 from zotero_research_mcp.service import ResearchService
 from zotero_research_mcp.zotero import ZoteroLocalClient
 
+_HEADERS = {"Zotero-API-Version": "3", "Zotero-Server-ID": "test-library"}
+
 
 def test_local_api_client_rejects_non_loopback_or_invalid_port() -> None:
     with pytest.raises(ValueError, match="loopback"):
@@ -59,12 +61,14 @@ def test_health_check_requires_local_api_v3() -> None:
 def test_search_items_returns_normalized_top_level_results() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.method == "GET"
+        if request.url.path == "/api/":
+            return httpx.Response(200, headers=_HEADERS)
         assert request.url.path == "/api/users/0/items/top"
         assert request.url.params["q"] == "protein folding"
         assert request.url.params["limit"] == "5"
         return httpx.Response(
             200,
-            headers={"Total-Results": "1"},
+            headers={**_HEADERS, "Total-Results": "1"},
             json=[
                 {
                     "key": "ABCD2345",
@@ -103,9 +107,12 @@ def test_search_items_returns_normalized_top_level_results() -> None:
 
 def test_get_item_context_separates_attachments_and_notes() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/":
+            return httpx.Response(200, headers=_HEADERS)
         if request.url.path == "/api/users/0/items/PARENT23":
             return httpx.Response(
                 200,
+                headers=_HEADERS,
                 json={
                     "key": "PARENT23",
                     "version": 3,
@@ -121,6 +128,7 @@ def test_get_item_context_separates_attachments_and_notes() -> None:
         if request.url.path == "/api/users/0/items/PARENT23/children":
             return httpx.Response(
                 200,
+                headers=_HEADERS,
                 json=[
                     {
                         "key": "PDFKEY01",

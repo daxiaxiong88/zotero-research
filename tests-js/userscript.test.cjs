@@ -1034,6 +1034,225 @@ test('network fallback does not replace a complete SSE answer with a shorter DOM
   assert.equal(connector.doneSignal, true);
 });
 
+test('Gemini samples an already mounted first chunk without a timer, mutation or relay wake', t => {
+  const { connector: c, window } = setup('https://gemini.google.com/app');
+  t.after(() => { c.stopDomWatcher(); window.close(); });
+  Object.defineProperty(window.document, 'hidden', { get: () => true });
+  c.isRunning = true; c.isSendingUpdate = true; c.currentTaskId = 'prepainted';
+  c.captureGeminiTurn();
+  window.document.body.insertAdjacentHTML('beforeend', '<user-query>问题</user-query>'
+    + '<model-response><message-content><p>首段正文</p></message-content></model-response>');
+  c.startDomWatcher();
+  assert.equal(c.accumulatedText, '首段正文');
+  assert.equal(c.doneSignal, false);
+});
+
+test('broken DeepSeek stream reports the received prefix as interrupted and never promotes it on idle', async t => {
+  const { connector: c, window } = setup('https://chat.deepseek.com/');
+  t.after(() => window.close());
+  const updates = [];
+  window.GM_xmlhttpRequest = opts => {
+    const data = JSON.parse(opts.data);
+    if (data.action === 'update') updates.push(data);
+    reply(opts, { ok: true });
+    return { abort() {} };
+  };
+  c.currentTaskId = 'partial-stream';
+  c.isRunning = true;
+  const bytes = new TextEncoder().encode('data: {"v":[{"type":"RESPONSE","content":"only a prefix"}]}\n\n');
+  let delivered = false;
+  await c.proxy.readStream({ getReader: () => ({
+    async read() {
+      if (delivered) throw new Error('synthetic transport failure');
+      delivered = true;
+      return { value: bytes, done: false };
+    }, releaseLock() {},
+  }) }, c.currentTaskId);
+  await settleBrowser();
+  const ends = updates.filter(entry => entry.isDone);
+  assert.equal(ends.length, 1);
+  assert.match(ends[0].failed || '', /中断/);
+  assert.equal(ends[0].text, 'only a prefix');
+  assert.equal(c.currentTaskId, null);
+});
+
+for (const fault of ['abort', 'error', 'timeout']) {
+  test('Claude network interruption on XHR ' + fault + ' cannot complete the partial answer', async t => {
+    const { connector: c, window } = setup('https://claude.ai/new', undefined, w => {
+      w.unsafeWindow = { XMLHttpRequest: class extends w.EventTarget { open() {} } };
+    });
+    t.after(() => window.close());
+    c.currentTaskId = 'xhr-fault'; c.isRunning = true; c.supportsOrderedUpdates = true;
+    c.startPolling = c.schedulePolling = () => {};
+    const updates = [];
+    window.GM_xmlhttpRequest = options => {
+      updates.push({ data: JSON.parse(options.data), options });
+      return { abort() {} };
+    };
+    const xhr = new window.unsafeWindow.XMLHttpRequest();
+    xhr.open('POST', '/chat_conversations/id/completion');
+    xhr.dispatchEvent(new window.Event('loadstart'));
+    xhr.readyState = 3;
+    xhr.responseText = 'data: {"type":"completion","completion":"prefix"}\n\n';
+    xhr.dispatchEvent(new window.Event('progress'));
+    xhr.dispatchEvent(new window.Event(fault));
+    xhr.dispatchEvent(new window.Event('loadend'));
+    c.onNewData('spurious late completion', true, 'network');
+    reply(updates[0].options, { ok: true });
+    await settleBrowser();
+    assert.equal(updates.length, 2);
+    const last = updates[1].data;
+    assert.equal(last.updateSequence, 2);
+    assert.equal(last.text, 'prefix');
+    assert.equal(last.isDone, true);
+    assert.match(last.failed || '', /中断/);
+    reply(updates[1].options, { ok: true });
+    await settleBrowser();
+    assert.equal(c.currentTaskId, null);
+    assert.equal(c.proxy.activeRequests.size, 0);
+  });
+}
+
+for (const [kind, suffix] of [
+  ['clean', ''],
+  ['partial EOF', 'data: {"p":"response/content","v":"unfinished'],
+  ['provider error', 'event: error\ndata: {"error":{"code":500}}\n\n'],
+]) {
+  test('DeepSeek stream ends with ' + kind + ' and honors its transport state after idle', async t => {
+    const { connector: c, window } = setup('https://chat.deepseek.com/');
+    t.after(() => window.close());
+    c.currentTaskId = 'eof'; c.isRunning = true; c.isSendingUpdate = true;
+    const timers = [];
+    window.setTimeout = (fn, ms) => { if (ms === 3500) timers.push(fn); return 1; };
+    const release = c.proxy.beginRequest('eof');
+    const raw = 'data: {"v":[{"type":"RESPONSE","content":"visible text"}]}\n\n' + suffix;
+    await c.proxy.readStream(new ReadableStream({ start(controller) {
+      controller.enqueue(new TextEncoder().encode(raw)); controller.close();
+    } }), 'eof', release.captureEpoch);
+    release();
+    for (const tick of timers) tick();
+    await Promise.resolve();
+    assert.equal(c.accumulatedText, 'visible text');
+    assert.equal(c.doneSignal, true);
+    if (kind === 'clean') assert.ok(!c.transferError);
+    else assert.match(c.transferError, /中断/);
+  });
+}
+
+test('a late network interruption from a superseded request cannot fail its replacement', async t => {
+  const { connector: c, window } = setup('https://chat.deepseek.com/');
+  t.after(() => window.close());
+  c.currentTaskId = 'replacement'; c.isRunning = true; c.isSendingUpdate = true;
+  const first = c.proxy.beginRequest('replacement');
+  const second = c.proxy.beginRequest('replacement');
+  c.proxy.handleCapture('data: {"v":[{"type":"RESPONSE","content":"current"}]}\n', 'replacement', second.captureEpoch);
+  c.proxy.handleCapture('data: {"v":[{"type":"RESPONSE","content":"stale"}]}\n', 'replacement', first.captureEpoch);
+  c.proxy.interrupt('replacement', first.captureEpoch);
+  first();
+  assert.equal(c.doneSignal, false);
+  assert.equal(c.accumulatedText, 'current');
+  second();
+});
+
+test('manual DeepSeek send from a fresh route delivers the network reply to the real relay', async t => {
+  const url = 'https://chat.deepseek.com/';
+  const { connector: c, window } = setup(url, '<form><textarea>question</textarea></form>');
+  const store = require('../addon/content/relay.js').createRelayStore();
+  t.after(() => { store.destroy(); window.close(); });
+  const auth = { sessionSecret: 'session-secret-0123456789', url };
+  store.connect({ ...auth, ai: 'DeepSeek', capabilities: ['paper-session-v1'] });
+  const id = store.enqueueTask({ messages: [{ text: 'question' }],
+    meta: { provider: 'deepseek', conversation: { owner: 'A', url: '' } } });
+  const { offer } = await store.poll(auth, 0);
+  const { task } = await store.poll({ ...auth, claimId: offer }, 0);
+  assert.equal(task.route, url);
+  c.sessionSecret = auth.sessionSecret;
+  c.isRunning = true; c.currentTaskId = id; c.lastTask = { id }; c.taskRoute = task.route;
+  c.startPolling = c.schedulePolling = () => {};
+  window.GM_xmlhttpRequest = options => {
+    const data = JSON.parse(options.data);
+    assert.equal(data.action, 'update');
+    reply(options, store.update(data));
+    return { abort() {} };
+  };
+  c.waitForValue = async check => check() || null;
+  await c.handleSend(c.config.input.send, c.config.input.message);
+  assert.equal(c.awaitingManualSend, true);
+  c.isSendingUpdate = false;
+  const next = url + 'a/chat/s/thread';
+  window.history.pushState({}, '', next);
+  c.onNewData('the actual reply', true, 'network');
+  await settleBrowser();
+  const answer = store.completedAnswer(id);
+  assert.equal(answer.error || '', '');
+  assert.equal(answer.meta.answerUrl, next);
+  assert.equal(answer.text, 'the actual reply');
+});
+
+for (const [site, url, user, assistant] of [
+  ['DeepSeek', 'https://chat.deepseek.com/', '<div class="_4f9bf79">question</div>', '<div class="ds-markdown">reply</div>'],
+  ['AI Studio', 'https://aistudio.google.com/prompts/new_chat', '<ms-chat-turn><div class="user-prompt-container">question</div></ms-chat-turn>',
+    '<ms-chat-turn data-turn-role="model">reply</ms-chat-turn>'],
+  ['Kimi', 'https://www.kimi.com/', '<div class="chat-content-item-user">question</div>', '<div class="chat-content-item-assistant">reply</div>'],
+  ['Claude', 'https://claude.ai/new', '<div data-testid="user-message">question</div>', '<div class="font-claude-response">reply</div>'],
+]) {
+  test(site + ' manual DOM recovery binds a new assistant and waits for completion', async t => {
+    const { connector: c, window } = setup(url, '<main>' + user + assistant + '<button>Copy</button></main><form><textarea>question</textarea></form>');
+    t.after(() => window.close());
+    let tick, now = 10000;
+    window.Date.now = () => now;
+    window.setInterval = fn => { tick = fn; return 1; };
+    c.isRunning = true; c.currentTaskId = 'manual'; c.lastTask = { id: c.currentTaskId };
+    c.waitForValue = async check => check() || null;
+    c.notifySidebar = async () => {};
+    await c.handleSend('#missing', c.config.input.message);
+    const main = window.document.querySelector('main');
+    const sample = () => { now += 1000; tick(); };
+    main.insertAdjacentHTML('beforeend', user);
+    sample();
+    assert.equal(c.accumulatedText, '', 'never echo the user prompt or an older answer');
+    assert.equal(c.lastTask.sendAcknowledged, true);
+    main.insertAdjacentHTML('beforeend', assistant);
+    for (let i = 0; i < 8; i++) sample();
+    assert.equal(c.accumulatedText, 'reply');
+    assert.equal(c.doneSignal, false, 'a silent pause and the previous toolbar cannot finish a new answer');
+    main.insertAdjacentHTML('beforeend', '<button aria-label="Copy response">Copy</button>');
+    for (let i = 0; i < 8; i++) sample();
+    assert.equal(c.doneSignal, true);
+  });
+}
+
+test('an old stop button outside the composer cannot acknowledge the new DeepSeek prompt', async t => {
+  const { connector: c, window } = setup('https://chat.deepseek.com/', '<main><button aria-label="Stop generating">Stop</button></main>'
+    + '<form><textarea>question</textarea><button type="button" id="submit">Send</button></form>');
+  t.after(() => window.close());
+  c.isRunning = true; c.currentTaskId = 'stale-stop'; c.lastTask = { id: c.currentTaskId };
+  window.Element.prototype.getBoundingClientRect = () => ({ width: 80, height: 30 });
+  const doc = window.document;
+  let clicks = 0;
+  doc.querySelector('#submit').onclick = () => {
+    clicks++;
+    doc.querySelector('main').insertAdjacentHTML('beforeend', '<div class="question">question</div>');
+  };
+  c.waitForValue = async check => check() || null;
+  c.notifySidebar = async () => {};
+  await c.handleSend('#submit', '.question');
+  assert.equal(clicks, 1);
+});
+
+test('a stop control active before the click cannot acknowledge an ignored send', async t => {
+  const { connector: c, window } = setup('https://chat.deepseek.com/', '<form><textarea>question</textarea>'
+    + '<button aria-label="Stop generating">Stop</button><button id="submit" type="button">Send</button></form>');
+  t.after(() => window.close());
+  c.isRunning = true; c.currentTaskId = 'ignored'; c.lastTask = { id: c.currentTaskId };
+  window.Element.prototype.getBoundingClientRect = () => ({ width: 80, height: 30 });
+  c.waitForValue = async check => check() || null;
+  c.notifySidebar = async () => {};
+  await c.handleSend('#submit', '.question');
+  assert.equal(c.awaitingManualSend, true);
+  assert.ok(!c.lastTask.send.acknowledgement);
+});
+
 test('ChatGPT pause between live stream chunks must not complete or truncate the answer', async (t) => {
   const api = setup('https://chatgpt.com/');
   t.after(() => api.window.close());

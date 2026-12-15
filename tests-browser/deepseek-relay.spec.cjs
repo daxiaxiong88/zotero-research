@@ -5,7 +5,7 @@ const asset = name => fs.readFileSync(path.join(__dirname, '..', name), 'utf8');
 
 // No account or real AI requests: exercise the real userscript, native stream
 // decoder, Zotero relay, and sidebar renderer against a deterministic SSE page.
-test('DeepSeek multiple fragments reach the sidebar verbatim and translation follows an in-page switch', async ({ context }) => {
+async function openDeepSeekFixture(context, url) {
   test.setTimeout(30000);
   const sidebar = await context.newPage();
   const web = await context.newPage();
@@ -52,6 +52,11 @@ test('DeepSeek multiple fragments reach the sidebar verbatim and translation fol
     window.unsafeWindow = window;
     window.fetch = async () => new Response(new ReadableStream({
       async start(controller) {
+        if (window.breakStream) {
+          controller.enqueue(new TextEncoder().encode('data: {"v":[{"type":"RESPONSE","content":"已收到的半段"}]}\n\n'));
+          setTimeout(() => controller.error(new Error('fixture connection lost')), 400);
+          return;
+        }
         const frames = [
           { v: { response: { fragments: [
             { type: 'THINK', content: '先核对原文。' },
@@ -96,9 +101,14 @@ test('DeepSeek multiple fragments reach the sidebar verbatim and translation fol
     }, { once: true });
   });
   await web.addInitScript({ content: asset('userscripts/zotero-research-webai.user.js') });
-  await web.goto('https://chat.deepseek.com/a/chat/s/first');
+  await web.goto(url);
   await expect.poll(() => sidebar.evaluate(() => store.state().connected)).toBe(true);
   const input = sidebar.locator('[data-testid="webai-chat-input"]');
+  return { web, sidebar, errors, input };
+}
+
+test('DeepSeek multiple fragments reach the sidebar verbatim and translation follows an in-page switch', async ({ context }) => {
+  const { web, sidebar, errors, input } = await openDeepSeekFixture(context, 'https://chat.deepseek.com/a/chat/s/first');
   await input.fill('请完整解释，不遗漏中间段落。');
   await input.press('Enter');
   await expect.poll(() => sidebar.evaluate(() => events.filter(event => event.type === 'answer').length), { timeout: 15000 }).toBe(1);
@@ -133,6 +143,55 @@ test('DeepSeek multiple fragments reach the sidebar verbatim and translation fol
   await expect(sidebar.locator('.zrp-message-assistant .zrp-md').last()).toContainText('最后一段不能遗漏。');
   await expect(sidebar.locator('.zrp-error-inline')).toHaveCount(0);
   await expect(sidebar.getByTestId('webai-chat-send')).toBeEnabled();
+  expect(errors).toEqual([]);
+  await sidebar.evaluate(() => { panel.destroy(); store.destroy(); });
+});
+
+test('DeepSeek recovers a manual DOM-only send on a new route, then archives a broken stream as incomplete', async ({ context }) => {
+  const { web, sidebar, errors, input } = await openDeepSeekFixture(context, 'https://chat.deepseek.com/');
+  await web.evaluate(() => {
+    const c = window.__ZRA_TEST__.connector;
+    const wait = c.waitForCondition.bind(c);
+    // Expire only the missing Send button deadline. The rest of the relay runs normally.
+    c.waitForCondition = (check, timeout) => wait(check, timeout === 30000 ? 50 : timeout);
+    document.querySelector('form button').className = '';
+    document.querySelector('main').insertAdjacentHTML('beforeend', '<button aria-label="Stop generating">Stop</button>');
+  });
+  await input.fill('请解释图中曲线。');
+  await input.press('Enter');
+  await expect.poll(() => web.evaluate(() => window.__ZRA_TEST__.connector.awaitingManualSend)).toBe(true);
+  await web.evaluate(() => {
+    const editor = document.querySelector('textarea');
+    const user = document.createElement('div');
+    user.className = '_4f9bf79';
+    user.textContent = editor.value;
+    editor.value = '';
+    history.pushState({}, '', '/a/chat/s/manual');
+    const main = document.querySelector('main');
+    main.append(user);
+    main.insertAdjacentHTML('beforeend', '<div class="ds-markdown">手动回答的第一段。</div>');
+  });
+  await expect(sidebar.locator('.zrp-message-assistant')).toContainText('手动回答的第一段。');
+  await expect(sidebar.getByTestId('webai-chat-send')).toBeDisabled();
+  await web.evaluate(() => {
+    const answer = document.querySelector('.ds-markdown');
+    answer.insertAdjacentHTML('beforeend', '<p>结论已补全。</p>');
+    answer.insertAdjacentHTML('afterend', '<button aria-label="Copy response">复制</button>');
+    document.querySelector('form button').className = '_52c986b';
+    window.breakStream = true;
+  });
+  await expect(sidebar.getByTestId('webai-chat-send')).toBeEnabled();
+  expect(await sidebar.evaluate(() => saved.webUrls.deepseek)).toBe('https://chat.deepseek.com/a/chat/s/manual');
+  expect(await sidebar.evaluate(() => events.filter(e => e.type === 'progress' && e.text).map(e => e.text).join(''))).not.toContain('请解释图中曲线');
+  await expect(sidebar.locator('.zrp-message-assistant')).toContainText('结论已补全。');
+  await input.fill('再问一句');
+  await input.press('Enter');
+  await expect(sidebar.locator('.zrp-message-assistant').last()).toContainText('传输中断');
+  await expect(sidebar.getByTestId('webai-chat-send')).toBeEnabled();
+  const snapshot = await sidebar.evaluate(() => saved.messages.at(-1));
+  expect(snapshot.content).toBe('已收到的半段');
+  expect(snapshot.incomplete).toBe(true);
+  expect(await web.evaluate(() => sends)).toBe(1);
   expect(errors).toEqual([]);
   await sidebar.evaluate(() => { panel.destroy(); store.destroy(); });
 });
