@@ -30,6 +30,32 @@ test('splitThinking separates closed and unclosed think blocks', () => {
   });
 });
 
+test('splitThinking preserves literal tags in code, including unfinished fences', () => {
+  for (const source of [
+    '示例 `<think>` 之后仍是正文',
+    '示例 ``a`<think>`` 后文',
+    '````md\r\n```\r\n<think>示例</think>\r\n````\r\n正文',
+    '~~~xml\n<think>\n仍在输出代码',
+  ]) {
+    assert.deepEqual(markdown.splitThinking(source), { think: '', answer: source });
+  }
+});
+
+test('splitThinking collects multiple blocks and ignores code closers while streaming', () => {
+  const source = '前<think>一 `</think>` 继续</think>中<think>二</think>后<think>三';
+  assert.deepEqual(markdown.splitThinking(source), { think: '一 `</think>` 继续\n\n二\n\n三', answer: '前中后' });
+  const fenced = '~~~xml\n</think>\n~~~';
+  assert.deepEqual(markdown.splitThinking('<think>\n' + fenced + '\n</think>正文'),
+    { think: fenced, answer: '正文' });
+});
+
+test('legacy wrappers may touch the first or last fence of a thought', () => {
+  const fenced = '```xml\n</think>\n```';
+  for (const think of [fenced, '说明\n' + fenced]) {
+    assert.deepEqual(markdown.splitThinking('<think>' + think + '</think>\n正文'), { think, answer: '正文' });
+  }
+});
+
 test('renders headings, lists, bold and inline code', () => {
   const container = render('# 标题\n\n- 项目 **重点**\n- `code`\n\n普通段落');
   assert.equal(container.querySelector('h2').textContent, '标题');
@@ -47,6 +73,20 @@ test('renders fenced code blocks literally', () => {
   assert.equal(container.querySelectorAll('.zrp-md-p').length, 2);
 });
 
+test('a code fence needs a matching marker of sufficient length on its own line', () => {
+  const code = '```js\nx\n```\n````suffix\n~~~';
+  const result = render('````md\n' + code + '\n`````\n后文');
+  assert.equal(result.querySelector('pre code').textContent, code);
+  assert.equal(result.querySelector('p')?.textContent, '后文');
+});
+
+test('escaped backticks cannot start a code span or consume real code', () => {
+  const result = render('文字 \\` 和 `x` 还有 $y$');
+  assert.equal(result.querySelector('code')?.textContent, 'x');
+  assert.match(result.textContent, /` 和 x/);
+  assert.equal(result.querySelector('annotation')?.textContent, 'y');
+});
+
 test('renders markdown tables', () => {
   const container = render('| 方法 | Acc |\n| --- | --- |\n| A | 0.9 |\n| B | 0.8 |');
   const table = container.querySelector('.zrp-md-table');
@@ -59,11 +99,28 @@ test('tables keep escaped and code pipes in their cells, including at row bounda
   const table = render('| a\\|b | sample |\n| --- | --- |\n'
     + '| a\\|b | `x|y` |\n'
     + '``a`|b`` | ends\\|\n'
+    + '```a|b``` | d\n'
     + '| `unfinished | still here |').querySelector('table');
   assert.deepEqual(Array.from(table.querySelectorAll('th'), th => th.textContent), ['a|b', 'sample']);
   assert.deepEqual(Array.from(table.querySelectorAll('td'), td => td.textContent),
-    ['a|b', 'x|y', 'a`|b', 'ends|', '`unfinished', 'still here']);
-  assert.deepEqual(Array.from(table.querySelectorAll('code'), code => code.textContent), ['x|y', 'a`|b']);
+    ['a|b', 'x|y', 'a`|b', 'ends|', 'a|b', 'd', '`unfinished', 'still here']);
+  assert.deepEqual(Array.from(table.querySelectorAll('code'), code => code.textContent), ['x|y', 'a`|b', 'a|b']);
+});
+
+test('tables require actual column breaks and a complete matching divider', () => {
+  for (const source of ['a | b\n--- | --- | ---', 'a | b\n--- | :', '`a|b`\n|---|', 'a\\|b\n|---|']) {
+    assert.equal(render(source).querySelector('table'), null, source);
+  }
+});
+
+test('a borderless table can follow prose and stops at new blocks or literal pipes', () => {
+  for (const [tail, tag] of [['# C | D', 'h2'], ['- C | D', 'ul'], ['> C | D', 'blockquote'],
+    ['正文 `C|D`', 'p'], ['正文 $P(A|B)$', 'p'], ['正文 C\\|D', 'p']]) {
+    const result = render('导语\nA | B\n:--- | ---:\n甲 | 乙\n' + tail);
+    assert.equal(result.firstElementChild.textContent, '导语');
+    assert.equal(result.querySelectorAll('tbody tr').length, 1, tail);
+    assert.equal(result.lastElementChild.localName, tag, tail);
+  }
 });
 
 test('wide table rows keep extra cells and short rows still align with the header', () => {
@@ -91,6 +148,14 @@ test('code and math stay intact inside emphasis, strikethrough and link labels',
     assert.equal(result.querySelector(tag + ' math annotation')?.textContent, formula);
   }
   assert.equal(result.querySelector('a.zrp-md-link').getAttribute('href'), 'https://example.org/paper');
+});
+
+test('bold and italic can nest in either direction around code or math', () => {
+  const result = render('**外层 *内层 `x`* 结尾** 和 *外层 **内层 $y$** 结尾* 与 ***双重***');
+  assert.equal(result.querySelector('strong em code')?.textContent, 'x');
+  assert.equal(result.querySelector('em strong annotation')?.textContent, 'y');
+  assert.ok(Array.from(result.querySelectorAll('strong em, em strong')).some(el => el.textContent === '双重'));
+  assert.doesNotMatch(result.textContent, /\*/);
 });
 
 test('combined formatting keeps the link clickable and the code and math inside it', () => {
@@ -143,6 +208,16 @@ test('paragraph prose with numbers never becomes a link', () => {
   const container = render('实验共 3 组，样本 40 个。');
   assert.equal(container.querySelectorAll('a').length, 0);
   assert.match(container.textContent, /共 3 组/);
+});
+
+test('lists respect indentation, ordered starts and changes of type', () => {
+  const result = render('3. 第三\n   续行\n   - 子项\n     5) 孙项\n   - 子项二\n4. 第四\n- 无序');
+  assert.equal(result.querySelector('ol').start, 3);
+  assert.equal(result.querySelector('li').firstChild.textContent, '第三 续行');
+  assert.equal(result.querySelector('ol > li > ul > li > ol')?.start, 5);
+  assert.equal(result.querySelectorAll(':scope > ol > li > ul > li').length, 2);
+  assert.equal(result.querySelectorAll(':scope > ol > li').length, 2);
+  assert.equal(result.querySelector(':scope > ul > li')?.textContent, '无序');
 });
 
 test('ordered lists, quotes and rules', () => {

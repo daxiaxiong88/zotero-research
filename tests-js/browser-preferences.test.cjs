@@ -51,7 +51,7 @@ test('custom path field toggles, validates, and restores without modifying the o
   h.field('zra-browser-save').click();
   assert.equal(h.values.get('researchAssistant.browserMode'), 'edge');
   assert.match(h.field('zra-browser-status').textContent, /路径|可执行/);
-  h.field('zra-browser-executable').value = ' "D:\\My Browser\\firefox.exe" ';
+  h.field('zra-browser-executable').value = ' "D:/My Browser/firefox.exe" ';
   h.field('zra-browser-save').click();
   assert.equal(h.values.get('researchAssistant.browserMode'), 'custom');
   assert.equal(h.values.get('researchAssistant.browserExecutable'), 'D:\\My Browser\\firefox.exe');
@@ -72,4 +72,18 @@ test('nonexistent custom browser reports a settings error without replacing save
   h.field('zra-browser-save').click();
   assert.match(h.field('zra-browser-status').textContent, /不存在|可执行/);
   assert.equal(h.values.get('researchAssistant.browserMode'), 'default');
+});
+
+test('MinerU has its own save button and leaves invalid API drafts alone', t => {
+  const h = settings(t);
+  h.field('zra-api-base').value = 'invalid API draft';
+  h.field('zra-mineru-executable').value = ' D:\\bin\\mineru.exe ';
+  h.field('zra-mineru-model').value = ' D:\\models ';
+  assert.ok(h.field('zra-mineru-save'));
+  h.field('zra-mineru-save').click();
+  assert.equal(h.values.get('researchAssistant.mineruExecutable'), 'D:\\bin\\mineru.exe');
+  assert.equal(h.values.get('researchAssistant.mineruModelPath'), 'D:\\models');
+  assert.equal(h.values.has('researchAssistant.apiBaseUrl'), false);
+  assert.equal(h.field('zra-api-base').value, 'invalid API draft');
+  assert.match(h.field('zra-mineru-status').textContent, /已保存/);
 });

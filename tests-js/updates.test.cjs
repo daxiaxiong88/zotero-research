@@ -64,6 +64,69 @@ test('offline or malformed metadata is unavailable, never falsely current; manua
   assert.equal((await h.checker.check(true)).status, 'unavailable');
   response = catalog(); assert.equal((await h.checker.check(true)).status, 'available');
 });
+test('an offline refresh keeps a known upgrade, but cannot confirm that a version is current', async () => {
+  let offline = false;
+  const fetchCatalog = async () => { if (offline) throw new Error('offline'); return catalog(); };
+  const older = harness({ fetchCatalog }), current = harness({ fetchCatalog, currentVersion: '0.9.2' });
+  await older.checker.check();
+  older.checker.markNotified('0.9.2');
+  await current.checker.check();
+  offline = true;
+  assert.equal((await older.checker.check(true)).version, '0.9.2');
+  const cached = await older.checker.check();
+  assert.equal(cached.status, 'available');
+  assert.equal(cached.notify, false);
+  assert.equal((await current.checker.check(true)).status, 'unavailable');
+});
+
+test('failed writes keep in-memory backoff and notices despite stale readable storage', async () => {
+  const locked = { readState: () => '{}', writeState: () => { throw new Error('locked'); } };
+  const h = harness(locked);
+  assert.equal((await h.checker.check()).status, 'available');
+  h.checker.markNotified('0.9.2');
+  assert.equal((await h.checker.check()).notify, false);
+  assert.equal(h.requests(), 1);
+  let attempts = 0;
+  const offline = harness({ ...locked, fetchCatalog: async () => { attempts++; throw new Error('offline'); } });
+  await offline.checker.check();
+  await offline.checker.check();
+  assert.equal(attempts, 1);
+  offline.advance(3600000);
+  await offline.checker.check();
+  assert.equal(attempts, 2);
+});
+
+test('corrupt future timestamps cannot disable automatic checking', async () => {
+  let state = { nextCheckAt: Number.MAX_SAFE_INTEGER };
+  const h = harness({ readState: () => state, writeState: value => { state = value; } });
+  await h.checker.check();
+  h.advance(86400000);
+  assert.equal((await h.checker.check()).status, 'available');
+  assert.ok(h.requests() > 0);
+});
+
+test('bad entries cannot hide valid downloads or become candidates', async () => {
+  const response = catalog();
+  response.addons['zotero-research@local.invalid'].updates.unshift(null, { version: 'bad' },
+    { version: '9.9.9', update_link: 'https://example.com/evil.xpi' });
+  const h = harness({ fetchCatalog: async () => response });
+  const release = await h.checker.check();
+  assert.equal(release.version, '0.9.2');
+  assert.equal(release.url, repo + '/releases/download/v0.9.2/zotero-research-0.9.2.xpi');
+});
+
+test('a compatibility check failure only excludes the affected version', async () => {
+  const response = catalog();
+  response.addons['zotero-research@local.invalid'].updates.unshift({
+    version: '0.9.3', update_link: repo + '/releases/download/v0.9.3/zotero-research-0.9.3.xpi',
+  });
+  const h = harness({ fetchCatalog: async () => response, compatible: item => {
+    if (!item.applications) throw new Error('invalid compatibility data');
+    return true;
+  } });
+  assert.equal((await h.checker.check()).version, '0.9.2');
+});
+
 test('storage failure cannot break checking and incompatible native versions are not advertised', async () => {
   const h = harness({ readState: () => { throw new Error('locked'); }, writeState: () => { throw new Error('locked'); }, compatible: () => false });
   assert.equal((await h.checker.check()).status, 'current');

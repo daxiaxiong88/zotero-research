@@ -23,22 +23,32 @@
     }
     const items = catalog?.addons?.['zotero-research@local.invalid']?.updates;
     if (!Array.isArray(items) || !items.length) { throw new Error('Invalid addon release'); }
-    const candidates = items.filter(item => {
-      if (!validVersion(item.version)
+    let latest = null, checked = false;
+    for (const item of items) {
+      if (!validVersion(item?.version)
         || item.update_link !== REPO + '/releases/download/v' + item.version + '/zotero-research-' + item.version + '.xpi') {
-        throw new Error('Invalid addon download');
+        continue;
       }
-      return compare(item.version, options.currentVersion) > 0 && (!options.compatible || options.compatible(item));
-    }).sort((a, b) => compare(b.version, a.version));
-    return candidates.length ? {
-      version: candidates[0].version, url: candidates[0].update_link,
-      notesUrl: REPO + '/releases/tag/v' + candidates[0].version,
+      const newer = compare(item.version, options.currentVersion) > 0;
+      let compatible = true;
+      if (newer && options.compatible) {
+        try { compatible = options.compatible(item); } catch (_) { continue; }
+      }
+      checked = true;
+      if (newer && compatible && (!latest || compare(item.version, latest.version) > 0)) { latest = item; }
+    }
+    if (!checked) { throw new Error('Invalid addon download'); }
+    return latest ? {
+      version: latest.version, url: latest.update_link,
+      notesUrl: REPO + '/releases/tag/v' + latest.version,
     } : null;
   }
   function createChecker(options) {
-    let memory = {}, pending = null;
+    const retry = 3600000, daily = 86400000;
+    let memory = {}, pending = null, unsaved = false;
     const now = options.now || Date.now;
     function read() {
+      if (unsaved) { return memory; }
       try {
         const raw = options.readState();
         const value = typeof raw === 'string' ? JSON.parse(raw) : raw;
@@ -46,26 +56,33 @@
       } catch (_) { /* memory-only fallback */ }
       return memory;
     }
-    function write(value) { memory = value; try { options.writeState(value); } catch (_) { /* checking must not block reading */ } }
+    function write(value) {
+      memory = value;
+      try { unsaved = options.writeState(value) === false; }
+      catch (_) { unsaved = true; } // Ignore stale storage until a write succeeds.
+    }
     function result(force) {
       const saved = read();
-      if (saved.error) { return { status: 'unavailable' }; }
       try {
         const release = available(saved.catalog, options);
+        // A cached upgrade is still useful offline, but cannot prove we are current.
         return release ? { status: 'available', ...release, notify: force || saved.notified !== release.version }
-          : { status: 'current' };
+          : { status: saved.error ? 'unavailable' : 'current' };
       } catch (_) { return { status: 'unavailable' }; }
     }
     return {
       check(force = false) {
         if (pending) { return pending.then(() => result(force)); }
-        if (!force && Number(read().nextCheckAt) > now()) { return Promise.resolve(result(false)); }
-        write({ ...read(), nextCheckAt: now() + 3600000 });
+        const saved = read(), time = now(), remaining = Number(saved.nextCheckAt) - time;
+        if (!force && remaining > 0 && remaining <= (saved.error ? retry : daily)) {
+          return Promise.resolve(result(false));
+        }
+        write({ ...saved, nextCheckAt: time + retry });
         pending = (async () => {
           try {
             const catalog = await options.fetchCatalog(URL);
             available(catalog, options);
-            write({ ...read(), catalog, error: false, nextCheckAt: now() + 86400000 });
+            write({ ...read(), catalog, error: false, nextCheckAt: now() + daily });
           } catch (_) { write({ ...read(), error: true }); }
         })().finally(() => { pending = null; });
         return pending.then(() => result(force));

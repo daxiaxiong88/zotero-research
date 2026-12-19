@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import json
+import os
+import socket
 import subprocess
 import sys
+import time
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pymupdf
 import pytest
@@ -84,8 +88,11 @@ def test_smoke_launch_strips_real_assistant_configuration(
         captured.update({"args": arguments, **kwargs})
         return object()
 
-    monkeypatch.setattr(subprocess, "Popen", capture)
-    launch(executable, tmp_path, 23120)
+    monkeypatch.setattr(prepare_zotero_smoke, "_spawn", capture)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    launch(executable, tmp_path, port)
     assert captured["args"] == [
         str(executable),
         "-no-remote",
@@ -99,7 +106,7 @@ def test_smoke_launch_strips_real_assistant_configuration(
     assert "ZRM_MODEL_API_KEY" not in environment
     assert "ZRM_MODEL_BASE_URL" not in environment
     assert "ZRM_LOCAL_MODEL_NAME" not in environment
-    assert environment["ZRM_ZOTERO_BASE_URL"] == "http://127.0.0.1:23120/api/"
+    assert environment["ZRM_ZOTERO_BASE_URL"] == f"http://127.0.0.1:{port}/api/"
     assert environment["ZRM_STATE_DIRECTORY"] == str(tmp_path / "assistant-state")
 
 
@@ -110,7 +117,7 @@ def test_failed_smoke_report_returns_nonzero_status(
     monkeypatch.setattr(
         prepare_zotero_smoke, "prepare", lambda *_args, **_kwargs: (tmp_path, 23120)
     )
-    monkeypatch.setattr(prepare_zotero_smoke, "launch", lambda *_args: SimpleNamespace(pid=123))
+    monkeypatch.setattr(prepare_zotero_smoke, "launch", lambda *_args: Mock(pid=123))
     monkeypatch.setattr(
         sys,
         "argv",
@@ -124,3 +131,114 @@ def test_failed_smoke_report_returns_nonzero_status(
         ],
     )
     assert prepare_zotero_smoke.main() == 1
+
+
+def test_launch_refuses_a_port_taken_after_preparation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "fixture.xpi"
+    source.touch()
+    root, port = prepare(source, tmp_path, include_research=False)
+    spawn = Mock()
+    monkeypatch.setattr(prepare_zotero_smoke, "_spawn", spawn)
+    with socket.socket() as other:
+        other.bind(("127.0.0.1", port))
+        other.listen()
+        with pytest.raises(OSError):
+            launch(Path(sys.executable), root, port)
+    spawn.assert_not_called()
+
+
+@pytest.mark.parametrize("matches", [False, True])
+def test_smoke_ready_requires_the_fixture_server_on_the_announced_port(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, matches: bool
+) -> None:
+    from zotero_research_mcp.zotero import ZoteroLocalClient
+
+    (tmp_path / "fixture-report.json").write_text(
+        '{"status":"fixture_ready","serverID":"synthetic"}', encoding="utf-8"
+    )
+    health = Mock(
+        return_value=SimpleNamespace(
+            server_id="synthetic" if matches else "other", read_supported=True
+        )
+    )
+    monkeypatch.setattr(ZoteroLocalClient, "health", health)
+    child = Mock(pid=123)
+    monkeypatch.setattr(prepare_zotero_smoke, "launch", lambda *_args: child)
+    monkeypatch.setattr(
+        prepare_zotero_smoke, "prepare", lambda *_args, **_kwargs: (tmp_path, 23120)
+    )
+    monkeypatch.setattr(sys, "argv", ["smoke", "--xpi", "unused.xpi", "--launch"])
+    assert prepare_zotero_smoke.main() == (0 if matches else 1)
+    health.assert_called_once()
+    if matches:
+        child.terminate.assert_not_called()
+    else:
+        child.terminate.assert_called_once()
+
+
+def test_smoke_timeout_terminates_the_launch_tree_after_the_launcher_exits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    marker = tmp_path / "worker"
+    worker = """
+import os, sys, time
+with open(sys.argv[1], "wb") as marker:
+    if os.name == "posix":
+        import fcntl
+        fcntl.flock(marker, fcntl.LOCK_EX)
+    marker.write(b"ready")
+    marker.flush()
+    time.sleep(8)
+"""
+    launcher = (
+        "import subprocess, sys; subprocess.Popen([sys.executable, '-I', '-c', *sys.argv[1:]])"
+    )
+    python = getattr(sys, "_base_executable", sys.executable)
+    args = [python, "-I", "-c", launcher, worker, str(marker)]
+
+    def fake_zotero(*_args: object) -> object:
+        return prepare_zotero_smoke._spawn(args, cwd=tmp_path, env=dict(os.environ))
+
+    def skip_wait(_delay: float) -> None:
+        deadline = time.monotonic() + 4
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        time.sleep(0.1)
+
+    clock = SimpleNamespace(monotonic=Mock(side_effect=[0, 0, 91]), sleep=skip_wait)
+    monkeypatch.setattr(prepare_zotero_smoke, "time", clock)
+    monkeypatch.setattr(prepare_zotero_smoke, "launch", fake_zotero)
+    monkeypatch.setattr(
+        prepare_zotero_smoke, "prepare", lambda *_args, **_kwargs: (tmp_path, 23120)
+    )
+    monkeypatch.setattr(sys, "argv", ["smoke", "--xpi", "unused.xpi", "--launch"])
+    with subprocess.Popen(
+        [python, "-I", "-c", "import time; time.sleep(10)"],
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    ) as unrelated:
+        try:
+            assert prepare_zotero_smoke.main() == 1
+            result = json.loads(capsys.readouterr().out.splitlines()[-1])
+            assert result["status"] == "fixture_timeout"
+            assert unrelated.poll() is None
+            assert marker.read_bytes() == b"ready"
+            # OS handles may outlive job termination by a scheduler tick.
+            deadline = time.monotonic() + 1
+            while True:
+                try:
+                    if os.name == "nt":
+                        marker.unlink()
+                    else:
+                        import fcntl
+
+                        with marker.open("rb") as released:
+                            fcntl.flock(released, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except (PermissionError, BlockingIOError):
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.01)
+        finally:
+            unrelated.kill()

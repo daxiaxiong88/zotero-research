@@ -208,6 +208,7 @@
       if (!dot) { return; }
       const index = entries.findIndex(entry => entry.id === dot.getAttribute('data-entry-id'));
       if (index < 0) { return; }
+      if (event.key === 'Enter' || event.key === ' ') { suppressed = null; }
       if (event.key.toLowerCase() === 's') { event.preventDefault(); star(entries[index]); }
       const step = event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : 0;
       if (step) { event.preventDefault(); nodes.get(entries[Math.max(0, Math.min(entries.length - 1, index + step))].id)?.focus(); }
@@ -228,7 +229,8 @@
         }, 550);
       }
     });
-    for (const name of ['pointerup', 'pointercancel', 'pointerleave']) { listen(markers, name, cancelPress); }
+    listen(markers, 'pointerup', cancelPress);
+    listen(markers, 'pointercancel', () => { cancelPress(); suppressed = null; });
     listen(track, 'scroll', () => { cancelPress(); hidePreview(); }, { passive: true });
     listen(doc, 'scroll', schedulePosition, { capture: true, passive: true });
     listen(view, 'resize', () => { hidePreview(); schedulePosition(); });
@@ -264,6 +266,7 @@
           if (!dot) {
             dot = create('button', { type: 'button', 'data-entry-id': entry.id });
             dot.appendChild(create('span', { class: 'tick', 'aria-hidden': 'true' }));
+            dot.addEventListener('pointerleave', cancelPress);
             for (const event of ['mouseenter', 'focus']) {
               dot.addEventListener(event, () => {
                 const current = entries.find(value => value.id === entry.id);

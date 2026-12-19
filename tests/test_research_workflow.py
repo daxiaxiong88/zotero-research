@@ -8,10 +8,11 @@ import pymupdf
 import pytest
 from mcp.server.fastmcp.exceptions import ToolError
 
+from zotero_research_mcp.mineru import MinerUParserError
 from zotero_research_mcp.models import PdfPage
 from zotero_research_mcp.pdf import PdfExtractionError, PdfExtractor
 from zotero_research_mcp.server import create_mcp_server
-from zotero_research_mcp.service import ResearchService
+from zotero_research_mcp.service import NoReadablePdf, ResearchService
 from zotero_research_mcp.zotero import (
     AttachmentLocationError,
     ZoteroInstanceMismatch,
@@ -182,6 +183,69 @@ def test_explicit_pdf_never_substitutes_another_attachment(tmp_path: Path) -> No
     with pytest.raises(AttachmentLocationError, match='web link'):
         service.analyze_paper('PARENT23', attachment_key='ATTACH25')
     assert reads == ['ATTACH23']
+
+
+@pytest.mark.parametrize('action', ['generate_reading_card', 'analyze_paper'])
+def test_explicit_textless_pdf_is_reported_and_never_substituted(
+    tmp_path: Path, action: str
+) -> None:
+    reads: list[str] = []
+    client = _synthetic_zotero(
+        {
+            'ATTACH22': ('imported_file', _make_pdf(tmp_path / 'scan.pdf', '')),
+            'ATTACH23': ('imported_file', _make_pdf(tmp_path / 'good.pdf')),
+        },
+        reads,
+    )
+    service = ResearchService(zotero=client)
+    with pytest.raises(NoReadablePdf, match=r'ATTACH22.*no extracted text'):
+        getattr(service, action)('PARENT23', attachment_key='ATTACH22')
+    assert reads == ['ATTACH22']
+
+
+@pytest.mark.parametrize('configured', [False, True])
+def test_auto_pdf_can_recover_from_unavailable_or_failed_heavy_fallback(
+    tmp_path: Path, configured: bool
+) -> None:
+    class FailingParser:
+        name = 'failing'
+        is_local = True
+
+        def extract_pages(self, path: Path) -> list[PdfPage]:
+            raise MinerUParserError(f'SECRET {path}')
+
+    good = tmp_path / 'good.pdf'
+    with pymupdf.open() as document:
+        page = document.new_page()
+        page.insert_textbox(page.rect, 'Results from the experiment. ' * 12)
+        document.save(good)
+    scan = _make_pdf(tmp_path / 'scan.pdf', '')
+    reads: list[str] = []
+    files = {'ATTACH22': ('imported_file', scan), 'ATTACH23': ('imported_file', good)}
+    extractor = PdfExtractor(heavy_parser=FailingParser() if configured else None)
+    service = ResearchService(zotero=_synthetic_zotero(files, reads), pdf_extractor=extractor)
+    result = service.analyze_paper('PARENT23', allow_heavy_fallback=True)
+    assert result.attachment_key == 'ATTACH23'
+    assert reads == ['ATTACH22', 'ATTACH23']
+    files.pop('ATTACH23')
+    with pytest.raises(NoReadablePdf, match='ATTACH22') as caught:
+        service.generate_reading_card('PARENT23', allow_heavy_fallback=True)
+    assert 'SECRET' not in str(caught.value) and str(tmp_path) not in str(caught.value)
+
+
+def test_mcp_explains_validation_errors_for_pdf_requests(tmp_path: Path) -> None:
+    path = _make_pdf(tmp_path / 'paper.pdf')
+    service = ResearchService(zotero=_synthetic_zotero({'ATTACH22': ('imported_file', path)}, []))
+    server = create_mcp_server(service=service)
+    args = {'attachment_key': 'ATTACH22'}
+    with pytest.raises(ToolError, match='allow_heavy_fallback'):
+        asyncio.run(server.call_tool('extract_pdf', {**args, 'force_heavy': True}))
+    with pytest.raises(ToolError, match='top_k'):
+        params = {**args, 'query': 'text', 'top_k': 0}
+        asyncio.run(server.call_tool('retrieve_evidence', params))
+    with pytest.raises(ToolError, match='选文'):
+        params = {'item_key': 'PARENT23', 'selected_text': 'other', 'selection_page': 1}
+        asyncio.run(server.call_tool('analyze_paper', params))
 
 
 def test_all_pdf_failures_are_distinct_from_no_pdf_and_redact_paths(tmp_path: Path) -> None:

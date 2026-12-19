@@ -92,6 +92,14 @@ async function runSyntheticNativeChecks(paper, pdf) {
     const shadowServer = Object.create(Zotero.Server);
     shadowServer.Endpoints = Object.create(null);
     const shadowZotero = Object.create(Zotero);
+    let syntheticTrust = '';
+    shadowZotero.Prefs = {
+      get: name => name === 'researchAssistant.pairedBrowsers' ? syntheticTrust : Zotero.Prefs.get(name),
+      set: (name, value) => {
+        if (name === 'researchAssistant.pairedBrowsers') syntheticTrust = value;
+        else Zotero.Prefs.set(name, value);
+      },
+    };
     shadowZotero.ItemPaneManager = {
       registerSection(options) {
         registrations.sections.push(options);
@@ -243,14 +251,20 @@ async function runSyntheticNativeChecks(paper, pdf) {
       return JSON.parse(response[2]);
     };
     const sessionSecret = 'synthetic-native-session-1234';
+    const pairingToken = 'ab'.repeat(32);
+    check((await relayRequest({ action: 'connect', sessionSecret })).error, 'unpaired relay denied');
+    const pending = await relayRequest({ action: 'connect', sessionSecret, pairingToken });
+    check(pending.error === 'PAIRING_REQUIRED' && pending.code?.length === 8, 'first-use pairing challenge');
+    check(registrations.adapter.relay.approvePairing(pending.code), 'local browser approval');
+    check(!syntheticTrust.includes(pairingToken), 'credential not stored in preferences');
     const connected = await relayRequest({
-      action: 'connect', sessionSecret, ai: 'synthetic-no-network', url: 'https://synthetic.invalid/',
+      action: 'connect', sessionSecret, pairingToken, ai: 'synthetic-no-network', url: 'https://synthetic.invalid/',
     });
     check(connected.status === 'connected', 'relay connect');
     let abandonedReply;
     const abandoned = relayRequest({ action: 'poll', sessionSecret })
       .then(result => { abandonedReply = result; });
-    await relayRequest({ action: 'connect', sessionSecret, ai: 'synthetic-no-network', capabilities: ['pdf-upload'] });
+    await relayRequest({ action: 'connect', sessionSecret, pairingToken, ai: 'synthetic-no-network', capabilities: ['pdf-upload'] });
     await waitFor(() => abandonedReply, 'same-page reconnect retires old poll', 1000);
     check(!abandonedReply.task, 'abandoned poll must not claim a task');
     await abandoned;
@@ -299,7 +313,7 @@ async function runSyntheticNativeChecks(paper, pdf) {
       check(first.offer && !first.task, 'paper offer withholds content until route confirmation');
       return relayRequest({ action: 'poll', sessionSecret, url, claimId: first.offer });
     };
-    await relayRequest({ action: 'connect', sessionSecret, ai: 'Gemini', url: home, capabilities: ['paper-session-v1'] });
+    await relayRequest({ action: 'connect', sessionSecret, pairingToken, ai: 'Gemini', url: home, capabilities: ['paper-session-v1'] });
     const ordinaryPoll = claimPaper(home);
     const input = body.querySelector('[data-testid="webai-chat-input"]');
     input.value = 'Explain that briefly.';

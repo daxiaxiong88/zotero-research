@@ -6,14 +6,17 @@ import json
 import os
 import struct
 import time
+import weakref
 import zipfile
 from pathlib import Path
 
 import pytest
 
+from scripts import build_addon as packager
 from scripts.build_addon import (
     DEFAULT_OUTPUT,
     PACKAGE_VERSION,
+    PREVIOUS_STABLE_NAME,
     REPO_ROOT,
     PackageError,
     build_addon,
@@ -82,6 +85,9 @@ def _write_release_package(
     sidecar_addon_id: str | None = None,
     sha_text: str | None = None,
     payload_marker: str = "",
+    omit: tuple[str, ...] = (),
+    extra: str | None = None,
+    zotero_overrides: dict[str, str] | None = None,
 ) -> None:
     manifest = {
         "manifest_version": 2,
@@ -93,12 +99,17 @@ def _write_release_package(
                 "strict_min_version": "10.0",
                 "strict_max_version": "10.0.*",
                 "update_url": "https://zotero-research.invalid/fixture-updates.json",
+                **(zotero_overrides or {}),
             }
         },
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED) as archive:
+        if extra:
+            archive.writestr(extra, b"")
         for relative_path in sorted([*_DIRECTORY_ENTRIES, *_RUNTIME_FILES]):
+            if relative_path in omit:
+                continue
             info = zipfile.ZipInfo(relative_path, date_time=(1980, 1, 1, 0, 0, 0))
             info.compress_type = zipfile.ZIP_STORED
             info.create_system = 0
@@ -398,6 +409,64 @@ def test_build_addon_rejects_symlinked_addon_root(tmp_path: Path) -> None:
         )
 
 
+@pytest.mark.skipif(os.name != "nt", reason="NTFS junctions are Windows-only")
+@pytest.mark.parametrize("at_root", [False, True])
+def test_build_addon_rejects_junctions(tmp_path: Path, at_root: bool) -> None:
+    import _winapi
+
+    addon_dir, output = _valid_inputs(tmp_path)
+    if at_root:
+        target, link = addon_dir, tmp_path / "linked-addon"
+        addon_dir = link
+    else:
+        link = addon_dir / "content"
+        target = link.rename(tmp_path / "outside")
+    _winapi.CreateJunction(str(target), str(link))
+    try:
+        with pytest.raises(PackageError, match="junction"):
+            build_addon(addon_dir=addon_dir, output=output)
+    finally:
+        link.rmdir()
+
+
+@pytest.mark.parametrize(
+    ("filename", "value"),
+    [
+        ("bootstrap.js", "sk-proj-" + "aB34" * 10),
+        ("content/relay.js", "ghp_" + "Ab12" * 9),
+        ("content/panel.js", "AKIA" + "AB12" * 4),
+        ("content/preferences.js", "xoxb-123456789-123456789-" + "Ab12" * 6),
+        ("prefs.js", "local-key-without-known-prefix"),
+    ],
+)
+def test_build_addon_rejects_embedded_secrets_without_printing_them(
+    tmp_path: Path, filename: str, value: str
+) -> None:
+    addon_dir, output = _valid_inputs(tmp_path)
+    text = f'const key = "{value}";'
+    if filename == "prefs.js":
+        text = f'pref("extensions.zotero.researchAssistant.apiKey", "{value}");'
+    (addon_dir / filename).write_text(text, encoding="utf-8")
+    with pytest.raises(PackageError, match="secret") as error:
+        build_addon(addon_dir=addon_dir, output=output)
+    assert value not in str(error.value)
+    assert not output.exists()
+
+
+def test_build_addon_accepts_empty_key_preferences_and_non_secret_text(tmp_path: Path) -> None:
+    addon_dir, output = _valid_inputs(tmp_path)
+    (addon_dir / "prefs.js").write_text(
+        'pref("extensions.zotero.researchAssistant.apiKey", "");', encoding="utf-8"
+    )
+    (addon_dir / "content/preferences.js").write_text(
+        "const token = config.apiKey; const placeholder = 'sk-...';\n"
+        "const example = 'sk-this-is-only-a-placeholder';\n"
+        "const id = 'task-0123456789abcdefghijklmnopqrstuvwxyz';",
+        encoding="utf-8",
+    )
+    build_addon(addon_dir=addon_dir, output=output)
+
+
 def test_xpi_includes_locale_directories_for_jar_discovery(tmp_path: Path) -> None:
     addon_dir, output = _valid_inputs(tmp_path)
     result = build_addon(
@@ -566,6 +635,61 @@ def test_build_addon_skips_corrupt_or_duplicate_release_candidates(
     assert not (output_dir / "zotero-research-previous-stable.xpi").exists()
 
 
+@pytest.mark.parametrize("suffix", ["", ".sha256", ".manifest.json"])
+def test_build_addon_rejects_directory_before_replacing_outputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str
+) -> None:
+    addon_dir, output = _valid_inputs(tmp_path)
+    _write_release_package(output, "0.9.9")
+    target = output.with_name(output.name + suffix)
+    target.unlink()
+    target.mkdir()
+    marker = target / "keep"
+    marker.write_bytes(b"untouched")
+    before = {path: path.read_bytes() for path in output.parent.iterdir() if path.is_file()}
+    replace = os.replace
+    attempts: list[Path] = []
+
+    def track_replace(src: Path, dest: Path) -> None:
+        attempts.append(dest)
+        replace(src, dest)
+
+    monkeypatch.setattr(os, "replace", track_replace)
+    with pytest.raises(PackageError, match="regular file") as error:
+        build_addon(addon_dir=addon_dir, output=output)
+
+    assert str(target) in str(error.value)
+    assert not attempts
+    assert marker.read_bytes() == b"untouched"
+    assert {path: path.read_bytes() for path in output.parent.iterdir() if path.is_file()} == before
+
+
+def test_build_addon_restores_only_replaced_outputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    addon_dir, output = _valid_inputs(tmp_path)
+    _write_release_package(output, "0.9.9", include_sidecars=False)
+    original = output.read_bytes()
+    checksum = output.with_name(output.name + ".sha256")
+    manifest = output.with_name(output.name + ".manifest.json")
+    manifest.write_bytes(b"old manifest")
+
+    def fail_checksum_write(path: Path, text: str) -> None:
+        assert path == checksum
+        # Another writer changed both sidecars after the snapshot.
+        checksum.write_bytes(b"new checksum")
+        manifest.write_bytes(b"new manifest")
+        raise OSError("checksum write failed")
+
+    monkeypatch.setattr(packager, "_write_text_atomically", fail_checksum_write)
+    with pytest.raises(OSError, match="checksum write failed"):
+        build_addon(addon_dir=addon_dir, output=output)
+
+    assert output.read_bytes() == original
+    assert checksum.read_bytes() == b"new checksum"
+    assert manifest.read_bytes() == b"new manifest"
+
+
 def test_build_addon_restores_outputs_when_sidecar_write_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -699,3 +823,104 @@ def test_build_addon_promotes_nothing_without_a_previous_package(tmp_path: Path)
     build_addon(addon_dir=addon_dir, output=output_dir / f"zotero-research-{PACKAGE_VERSION}.xpi")
 
     assert not (output_dir / "zotero-research-previous-stable.xpi").exists()
+
+
+@pytest.mark.parametrize("name", [PREVIOUS_STABLE_NAME, PREVIOUS_STABLE_NAME.upper()])
+def test_build_addon_reserves_rollback_name(tmp_path: Path, name: str) -> None:
+    addon_dir, output = _valid_inputs(tmp_path)
+    slot = output.with_name(PREVIOUS_STABLE_NAME)
+    _write_release_package(slot, "0.9.8")
+    original = slot.read_bytes()
+    with pytest.raises(PackageError, match="reserved"):
+        build_addon(addon_dir=addon_dir, output=output.with_name(name))
+    assert slot.read_bytes() == original
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_failed_rollback_promotion_restores_both_artifact_sets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing: bool
+) -> None:
+    addon_dir, output = _valid_inputs(tmp_path)
+    slot = output.with_name(PREVIOUS_STABLE_NAME)
+    if existing:
+        _write_release_package(slot, "0.9.7")
+        _write_release_package(output, "0.9.9")
+    _write_release_package(output.with_name("candidate.xpi"), "0.9.8")
+    before = {path: path.read_bytes() for path in output.parent.iterdir()}
+    replace = os.replace
+
+    def fail_last_replace(src: Path, dest: Path) -> None:
+        if dest == slot.with_name(slot.name + ".manifest.json"):
+            raise OSError("promotion failed")
+        replace(src, dest)
+
+    monkeypatch.setattr(os, "replace", fail_last_replace)
+    with pytest.raises(OSError, match="promotion failed"):
+        build_addon(addon_dir=addon_dir, output=output)
+    assert {path: path.read_bytes() for path in output.parent.iterdir()} == before
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"omit": ("bootstrap.js",)},
+        {"omit": ("content/updates.js",)},
+        {"omit": ("locale/en-US/",)},
+        {"extra": "extra.js"},
+        {"extra": ".env.local"},
+        {"extra": "content/key.pem"},
+        {"extra": "../unexpected/"},
+        {"zotero_overrides": {"strict_min_version": "9.0"}},
+        {"zotero_overrides": {"strict_max_version": "11.*"}},
+        {"zotero_overrides": {"update_url": ""}},
+        {"payload_marker": "\nconst key = 'sk-" + "Ab12" * 10 + "';"},
+    ],
+)
+def test_build_addon_skips_unsafe_rollback_in_favor_of_valid_package(
+    tmp_path: Path, changes: dict
+) -> None:
+    addon_dir, output = _valid_inputs(tmp_path)
+    older = output.with_name("older.xpi")
+    _write_release_package(older, "0.9.8")
+    _write_release_package(output.with_name("bad.xpi"), "0.9.9", **changes)
+    build_addon(addon_dir=addon_dir, output=output)
+    assert output.with_name(PREVIOUS_STABLE_NAME).read_bytes() == older.read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("version", "omit"),
+    [
+        ("0.8.10", ("content/browser.js", "content/timeline.js", "content/updates.js")),
+        ("0.8.12", ("content/timeline.js", "content/updates.js")),
+        ("0.9.0", ("content/updates.js",)),
+    ],
+)
+def test_rollback_accepts_historical_runtime_layouts(
+    tmp_path: Path, version: str, omit: tuple[str, ...]
+) -> None:
+    addon_dir, output = _valid_inputs(tmp_path)
+    _write_release_package(output, version, omit=omit)
+    original = output.read_bytes()
+    build_addon(addon_dir=addon_dir, output=output)
+    assert output.with_name(PREVIOUS_STABLE_NAME).read_bytes() == original
+
+
+def test_rollback_selection_does_not_retain_all_xpi_payloads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output = tmp_path / "output.xpi"
+    for index in range(8):
+        _write_release_package(tmp_path / f"{index}.xpi", f"0.9.{index}")
+    inspect = packager._inspect_release
+    live: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+
+    def track(path: Path) -> packager._ReleaseCandidate:
+        candidate = inspect(path)
+        assert candidate is not None
+        live[path] = candidate
+        assert len(live) <= 3
+        return candidate
+
+    monkeypatch.setattr(packager, "_inspect_release", track)
+    best = packager._select_previous_release(output, PACKAGE_VERSION)
+    assert best is not None and best.path.name == "7.xpi"

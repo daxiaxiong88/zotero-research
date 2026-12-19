@@ -9,6 +9,7 @@ import httpx
 import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from mcp.server.fastmcp.exceptions import ToolError
 
 from zotero_research_mcp.server import create_mcp_server
 from zotero_research_mcp.service import ResearchService
@@ -37,8 +38,8 @@ def test_mcp_exposes_only_scoped_zotero_research_tools() -> None:
     }
     assert "path" not in by_name["extract_pdf"]["inputSchema"]["properties"]
     assert by_name["search_items"]["annotations"]["readOnlyHint"] is True
-    assert by_name["generate_reading_card"]["annotations"]["readOnlyHint"] is False
-    for name in ("generate_reading_card", "analyze_paper"):
+    for name in ("generate_reading_card", "analyze_paper", "extract_pdf", "retrieve_evidence"):
+        assert by_name[name]["annotations"]["readOnlyHint"] is False
         assert by_name[name]["annotations"]["openWorldHint"] is False
     description = by_name["health_check"]["description"]
     assert "Zotero" in description and "API" in description
@@ -49,6 +50,22 @@ def test_mcp_exposes_only_scoped_zotero_research_tools() -> None:
         properties = tool["inputSchema"].get("properties", {})
         assert "sensitivity" not in properties
         assert "allow_cloud" not in properties
+
+
+def test_mcp_reports_safe_request_errors_and_hides_untrusted_value_errors() -> None:
+    def invalid_response(request: httpx.Request) -> httpx.Response:
+        raise ValueError("SECRET response from local server")
+
+    client = ZoteroLocalClient(transport=httpx.MockTransport(invalid_response))
+    service = ResearchService(zotero=client)
+    server = create_mcp_server(service=service)
+    with pytest.raises(ToolError, match="limit"):
+        asyncio.run(server.call_tool("search_items", {"query": "test", "limit": 101}))
+    with pytest.raises(ToolError, match="8"):
+        asyncio.run(server.call_tool("get_item_context", {"item_key": "invalid"}))
+    with pytest.raises(ToolError) as caught:
+        asyncio.run(server.call_tool("search_items", {"query": "test"}))
+    assert "SECRET" not in str(caught.value)
 
 
 @pytest.mark.parametrize("entrypoint", ["python-module", "installed-script"])

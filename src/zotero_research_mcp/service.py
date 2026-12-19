@@ -121,11 +121,14 @@ class ResearchService:
         if attachment_key is not None:
             if candidates[0].link_mode.casefold() == 'linked_url':
                 raise AttachmentLocationError('The selected PDF is a web link without a local file')
-            return self.extract_pdf(
+            extraction = self.extract_pdf(
                 attachment_key,
                 allow_heavy_fallback=allow_heavy_fallback,
                 force_heavy=force_heavy,
             )
+            if not extraction.quality.text_characters:
+                raise NoReadablePdf([f'{attachment_key} (no extracted text)'])
+            return extraction
 
         # Stored files include imported URLs. Unknown modes still go through
         # Zotero's local path validation, after the known local candidates.
@@ -154,6 +157,12 @@ class ResearchService:
                 failures.append(f'{key} (invalid local path)')
             except PdfFileError as exc:
                 failures.append(f'{key} ({exc})')
+            except PdfExtractionError:
+                # Optional OCR can fail on a scan while another PDF is readable
+                # without it. Never expose parser output or retry a forced parser.
+                if force_heavy:
+                    raise
+                failures.append(f'{key} (PDF extraction failed, check local parser)')
             else:
                 if extraction.quality.text_characters:
                     return extraction

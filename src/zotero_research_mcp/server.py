@@ -18,6 +18,7 @@ from .models import (
     ItemContext,
     PdfExtraction,
     ReadingCard,
+    RequestValidationError,
     SearchResults,
 )
 from .pdf_geometry import QuoteLocation
@@ -58,6 +59,9 @@ def _safe_content_call(operation: Callable[[], _T]) -> _T:
         raise ValueError('Zotero 或模型连接失败，请检查配置。') from exc
     except (OSError, RuntimeError) as exc:
         raise ValueError('本地 PDF 处理失败，请检查附件和解析器配置。') from exc
+    except RequestValidationError:
+        # Only fixed messages from our request validators may pass through.
+        raise
     except ValueError as exc:
         raise ValueError('当前附件或请求不满足处理要求。') from exc
     except Exception as exc:
@@ -103,7 +107,7 @@ def create_mcp_server(*, service: ResearchService) -> FastMCP[None]:
 
     @server.tool(
         description='提取 PDF 的逐页文字；必要时可启用配置好的重解析器。',
-        annotations=_READ_ONLY,
+        annotations=_LOCAL_PROCESSING,
         structured_output=True,
     )
     def extract_pdf(
@@ -120,8 +124,8 @@ def create_mcp_server(*, service: ResearchService) -> FastMCP[None]:
         )
 
     @server.tool(
-        description='检索带稳定附件编号和物理页码的 PDF 证据片段。',
-        annotations=_READ_ONLY,
+        description='检索带稳定附件编号和物理页码的 PDF 证据片段，可启用本地重解析器。',
+        annotations=_LOCAL_PROCESSING,
         structured_output=True,
     )
     def retrieve_evidence(

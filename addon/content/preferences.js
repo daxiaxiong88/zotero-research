@@ -10,62 +10,96 @@ const API_FIELDS = {
   'zra-api-key': 'apiKey',
 };
 
-function validAPIBaseUrl(value) {
-  if (!/^https?:\/\/[^/?#\s]/i.test(value) || /\s/.test(value)) return false;
-  try { return Boolean(new URL(value).hostname); } catch (_) { return false; }
-}
-
-function resolveAPIProtocol(protocol, baseUrl) {
-  const selected = String(protocol || 'auto').trim().toLowerCase();
-  if (selected === 'anthropic' || selected === 'openai') return selected;
-  const source = String(baseUrl || '');
-  return /\/anthropic(?:\/|$)/i.test(source)
-    || /(^|:\/\/)(?:[^/]+\.)?anthropic\.com(?:[/:?#]|$)/i.test(source)
-    || /\/messages(?:[?#]|$)/i.test(source)
-    ? 'anthropic' : 'openai';
-}
-
-function apiEndpoint(baseUrl, protocol) {
-  const source = String(baseUrl || '').trim();
-  const match = source.match(/^([^?#]*)([?#].*)?$/);
-  let path = (match ? match[1] : source).replace(/\/+$/, '');
-  const suffix = protocol === 'anthropic' ? '/messages' : '/chat/completions';
-  const endpoint = protocol === 'anthropic' ? /\/messages$/i : /\/chat\/completions$/i;
-  if (!endpoint.test(path)) {
-    if (!/\/v\d+$/i.test(path)) path += '/v1';
-    path += suffix;
-  }
-  return path + (match?.[2] || '');
-}
-
-async function closeAPIResponse(response) {
+// Zotero writes one preference at a time. Restore the group if a later write
+// fails, so a new endpoint never stays paired with the old key.
+function writePreferences(values) {
+  const previous = [];
   try {
-    if (typeof response?.body?.cancel === 'function') {
-      await response.body.cancel();
-    } else if (typeof response?.text === 'function') {
-      await response.text();
+    for (const [preference, value] of Object.entries(values)) {
+      const name = 'researchAssistant.' + preference;
+      const oldValue = Zotero.Prefs.get(name);
+      if (oldValue === value) continue;
+      previous.push({ name, oldValue });
+      if (Zotero.Prefs.set(name, value) === false || Zotero.Prefs.get(name) !== value) {
+        throw new Error('Write failed');
+      }
     }
-  } catch (_) {}
+    return true;
+  } catch (_) {
+    for (const { name, oldValue } of previous.reverse()) {
+      try { Zotero.Prefs.set(name, oldValue); } catch (_) {}
+    }
+    return false;
+  }
+}
+
+async function validAPIResponse(response, protocol) {
+  // Gateways may return JSON despite stream:true, or label errors as SSE.
+  // Stop at the first model event instead of waiting for the whole answer.
+  const reader = response.body?.getReader?.();
+  try {
+    const decoder = reader && new TextDecoder();
+    let buffer = '';
+    let received = 0;
+    while (received < 65536) {
+      const { done, value } = reader ? await reader.read() : { done: true };
+      const chunk = reader ? decoder.decode(value, { stream: !done }) : await response.text();
+      received += chunk.length;
+      buffer += chunk;
+      if (/^\s*</.test(buffer)) return false;
+      const json = /^\s*\{/.test(buffer);
+      if (json && !done) continue;
+      const frames = json ? [buffer] : buffer.split(/\r\n\r\n|\n\n|\r\r/);
+      if (!done) buffer = frames.pop();
+      for (const frame of frames) {
+        const payload = json ? frame : frame.split(/[\r\n]+/).filter(line => line.startsWith('data:'))
+          .map(line => line.slice(5)).join('\n').trim();
+        if (!payload) continue;
+        if (payload === '[DONE]') return false;
+        const data = JSON.parse(payload);
+        if (data?.error || data?.type === 'error') return false;
+        if (data?.type === 'ping') continue;
+        if (protocol === 'anthropic') {
+          return data?.type === 'message_start' || data?.type === 'content_block_delta'
+            || (Array.isArray(data?.content) && data.content.length > 0);
+        }
+        return Array.isArray(data?.choices) && data.choices.length > 0;
+      }
+      if (done) break;
+    }
+    return false;
+  } catch (_) { return false; }
+  finally {
+    try { reader?.cancel().catch(() => {}); } catch (_) {}
+    try { reader?.releaseLock(); } catch (_) {}
+  }
 }
 
 var ZoteroResearchPreferences = {
   _loadListener: null,
   _controlsBound: false,
+  _apiBusy: false,
 
   bindControls() {
     if (this._controlsBound) return;
-    const ids = ['zra-reconnect', 'zra-api-import', 'zra-api-test', 'zra-api-save', 'zra-browser-save'];
     const actions = {
       'zra-reconnect': () => this.reconnect(),
+      'zra-forget-pairings': () => {
+        if (!window.confirm('取消所有浏览器配对并断开当前网页？等待中的网页任务将停止。')) return;
+        Services.obs.notifyObservers(null, 'zotero-research:reconnect', 'forget-pairings');
+        const status = this.field('zra-settings-status');
+        if (status) status.textContent = '已取消浏览器配对。下次连接请在侧栏重新确认。';
+      },
       'zra-api-import': () => this.importFromCCSwitch(),
       'zra-api-test': () => this.testAPI(),
       'zra-api-save': () => this.save(),
+      'zra-mineru-save': () => this.saveMineru(),
       'zra-browser-save': () => this.saveBrowser(),
     };
-    for (const id of ids) {
+    for (const [id, action] of Object.entries(actions)) {
       const element = document.getElementById(id);
       if (element && typeof element.addEventListener === 'function') {
-        element.addEventListener('click', actions[id]);
+        element.addEventListener('click', action);
       }
     }
     this.field('zra-browser-mode')?.addEventListener?.('change', () => this.updateBrowserFields());
@@ -79,6 +113,14 @@ var ZoteroResearchPreferences = {
   status(message) {
     const element = this.field('zra-api-status');
     if (element) element.textContent = message || '';
+  },
+
+  setAPIBusy(busy) {
+    this._apiBusy = busy;
+    for (const id of [...Object.keys(API_FIELDS), 'zra-api-import', 'zra-api-test', 'zra-api-save']) {
+      const element = this.field(id);
+      if (element) element.disabled = busy;
+    }
   },
 
   init() {
@@ -132,17 +174,25 @@ var ZoteroResearchPreferences = {
     }
   },
 
-  save(imported = null) {
-    // The manual Save button also saves MinerU. Import must leave its drafts alone.
-    if (!imported) {
-      for (const [id, preference] of Object.entries(MINERU_FIELDS)) {
-        const element = this.field(id);
-        if (element) Zotero.Prefs.set('researchAssistant.' + preference, (element.value || '').trim());
+  saveMineru() {
+    const status = this.field('zra-mineru-status');
+    const values = {};
+    for (const [id, preference] of Object.entries(MINERU_FIELDS)) {
+      const element = this.field(id);
+      if (!element) {
+        if (status) status.textContent = 'MinerU 设置尚未加载，未保存。';
+        return false;
       }
-      const mineruStatus = this.field('zra-mineru-status');
-      if (mineruStatus) mineruStatus.textContent = 'MinerU 路径已保存。';
+      values[preference] = (element.value || '').trim();
     }
-    const values = imported || {};
+    const saved = writePreferences(values);
+    if (status) status.textContent = saved ? 'MinerU 路径已保存。' : 'MinerU 路径保存失败，请检查 Zotero 偏好设置。';
+    return saved;
+  },
+
+  save(imported = null) {
+    if (this._apiBusy && !imported) return false;
+    const values = {};
     const fields = [];
     for (const [id, preference] of Object.entries(API_FIELDS)) {
       const element = this.field(id);
@@ -150,33 +200,16 @@ var ZoteroResearchPreferences = {
         this.status('API 设置尚未加载，未保存。');
         return false;
       }
-      if (!imported) values[preference] = (element.value || '').trim();
+      values[preference] = imported ? imported[preference] : (element.value || '').trim();
       fields.push({ element, preference });
     }
     const base = values.apiBaseUrl;
-    if (base && !validAPIBaseUrl(base)) {
+    if (base && !ZoteroResearchBrowser.resolveAPIEndpoint(base, values.apiProtocol)) {
       this.status('Base URL 必须以 http(s):// 开头并包含有效的主机名，未保存。');
       return false;
     }
 
-    // Zotero writes one preference at a time. Avoid mixing a new endpoint
-    // with the previous key if a later write fails.
-    const previous = [];
-    try {
-      for (const { preference } of fields) {
-        const name = 'researchAssistant.' + preference;
-        const oldValue = Zotero.Prefs.get(name);
-        const value = values[preference];
-        if (oldValue === value) continue;
-        previous.push({ name, oldValue });
-        if (Zotero.Prefs.set(name, value) === false || Zotero.Prefs.get(name) !== value) {
-          throw new Error('Write failed');
-        }
-      }
-    } catch (_) {
-      for (const { name, oldValue } of previous.reverse()) {
-        try { Zotero.Prefs.set(name, oldValue); } catch (_) {}
-      }
+    if (!writePreferences(values)) {
       this.status('API 设置保存失败，请检查 Zotero 偏好设置。');
       return false;
     }
@@ -192,6 +225,8 @@ var ZoteroResearchPreferences = {
 
   /** Read the provider CC Switch synced into ~/.claude/settings.json. */
   async importFromCCSwitch() {
+    if (this._apiBusy) return false;
+    this.setAPIBusy(true);
     const status = (message) => this.status(message);
     try {
       const home = Services.dirsvc.get('Home', Ci.nsIFile).path;
@@ -215,69 +250,59 @@ var ZoteroResearchPreferences = {
       // JSON parse errors can contain fragments of the API key.
       status('导入失败，请检查 ~/.claude/settings.json 文件及其配置格式。');
       return false;
+    } finally {
+      this.setAPIBusy(false);
     }
   },
 
   async testAPI() {
+    if (this._apiBusy) return false;
     const base = (this.field('zra-api-base')?.value || '').trim();
     const model = (this.field('zra-api-model')?.value || '').trim();
     const key = (this.field('zra-api-key')?.value || '').trim();
     const protocol = this.field('zra-api-protocol')?.value || 'auto';
     if (!base || !model) {
       this.status('请先填写 Base URL 和模型名称。');
-      return;
+      return false;
     }
+    const endpoint = ZoteroResearchBrowser.resolveAPIEndpoint(base, protocol);
+    if (!endpoint) {
+      this.status('Base URL 必须以 http(s):// 开头并包含有效的主机名。');
+      return false;
+    }
+    this.setAPIBusy(true);
     this.status('测试中…');
-    const resolved = resolveAPIProtocol(protocol, base);
     const Controller = typeof AbortController === 'function' ? AbortController : null;
     const controller = Controller ? new Controller() : null;
     const timer = controller ? setTimeout(() => controller.abort(), 30000) : null;
     try {
-      let response;
-      if (resolved === 'anthropic') {
-        response = await fetch(apiEndpoint(base, resolved), {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'anthropic-version': '2023-06-01',
-            Authorization: 'Bearer ' + key,
-            'x-api-key': key,
-          },
-          body: JSON.stringify({
-            model,
-            max_tokens: 16,
-            stream: true,
-            messages: [{ role: 'user', content: '只回答：ok' }],
-          }),
-          signal: controller?.signal,
-        });
-      } else {
-        response = await fetch(apiEndpoint(base, resolved), {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: 'Bearer ' + key,
-          },
-          body: JSON.stringify({
-            model,
-            max_tokens: 16,
-            stream: true,
-            messages: [{ role: 'user', content: '只回答：ok' }],
-          }),
-          signal: controller?.signal,
-        });
-      }
-      if (response.ok) {
-        await closeAPIResponse(response);
-        this.status('连接成功（HTTP ' + response.status + '），协议 ' + resolved + '。');
-      } else {
+      const response = await fetch(endpoint.url, {
+        method: 'POST',
+        headers: ZoteroResearchBrowser.apiHeaders(endpoint.protocol, key),
+        body: JSON.stringify({
+          model,
+          max_tokens: 16,
+          stream: true,
+          messages: [{ role: 'user', content: '只回答：ok' }],
+        }),
+        signal: controller?.signal,
+      });
+      if (!response.ok) {
         const detail = await response.text().catch(() => '');
         this.status('HTTP ' + response.status + '：' + String(detail).slice(0, 200));
+        return false;
       }
+      if (!await validAPIResponse(response, endpoint.protocol)) {
+        throw new Error('未收到有效的模型响应，请检查 Base URL 和接口协议。');
+      }
+      this.status('连接成功（HTTP ' + response.status + '），协议 ' + endpoint.protocol + '。');
+      return true;
     } catch (error) {
       this.status('连接失败：' + (controller?.signal.aborted ? '测试请求超时。' : String(error?.message || error)));
+      return false;
     } finally {
       if (timer !== null) clearTimeout(timer);
+      this.setAPIBusy(false);
     }
   },
 

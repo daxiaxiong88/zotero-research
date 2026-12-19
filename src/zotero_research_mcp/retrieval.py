@@ -4,12 +4,20 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass
 
-from .models import EvidenceResults, EvidenceSpan, PdfExtraction
+from .models import EvidenceResults, EvidenceSpan, PdfExtraction, RequestValidationError
 
-_TOKEN_PATTERN = re.compile(r"[a-z0-9]+|[\u3400-\u4dbf\u4e00-\u9fff]", re.IGNORECASE)
+_HAN = r"[\u3400-\u4dbf\u4e00-\u9fff\U00020000-\U0002ebef\U00030000-\U000323af]"
+# Keep Han characters searchable individually, including next to Greek or Latin words.
+_TOKEN_PATTERN = re.compile(rf"{_HAN}|(?:(?!{_HAN})[^\W_])+")
+
+
+def normalize_for_search(text: str) -> str:
+    """Compare compatibility forms without rewriting the cited text."""
+    return unicodedata.normalize("NFKC", text.replace("\x00", "")).casefold()
 
 
 @dataclass(frozen=True, slots=True)
@@ -17,6 +25,7 @@ class _Chunk:
     page: int
     index: int
     text: str
+    normalized: str
     tokens: tuple[str, ...]
 
 
@@ -39,20 +48,23 @@ class EvidenceRetriever:
         top_k: int = 5,
         whole_keywords: bool = False,
     ) -> EvidenceResults:
-        normalized_query = query.strip()
+        query = query.replace("\x00", "").strip()
+        if not query:
+            raise RequestValidationError("query must contain searchable text")
+        if not 1 <= top_k <= 20:
+            raise RequestValidationError("top_k must be between 1 and 20")
+
+        normalized_query = normalize_for_search(query)
         pattern = _TOKEN_PATTERN
         if whole_keywords:
-            # For curated keyword lists, match Chinese phrases before falling
-            # back to individual characters. Free-text searches stay unchanged.
-            phrases = [re.escape(word) for word in normalized_query.split() if not word.isascii()]
-            pattern = re.compile("|".join([*phrases, pattern.pattern]), re.IGNORECASE)
-        query_tokens = _tokenize(normalized_query, pattern)
-        if not query_tokens:
-            raise ValueError("query must contain searchable text")
-        if not 1 <= top_k <= 20:
-            raise ValueError("top_k must be between 1 and 20")
+            # Punctuation delimits curated phrases. Prefer a longer keyword
+            # over a shared prefix before falling back to individual characters.
+            phrases = re.findall(rf"{_HAN}{{2,}}", normalized_query)
+            phrases.sort(key=len, reverse=True)
+            pattern = re.compile("|".join([*phrases, pattern.pattern]))
+        query_tokens = pattern.findall(normalized_query)
 
-        chunks = self._chunks(extraction, pattern)
+        chunks = self._chunks(extraction, pattern) if query_tokens else []
         ranked = self._rank(chunks, query_tokens, normalized_query)
         evidence = [
             _span(extraction.attachment_key, chunk, score)
@@ -63,9 +75,11 @@ class EvidenceRetriever:
             if extraction.quality.needs_heavy_parser
             else []
         )
+        if not query_tokens:
+            warnings.append("Query contains no searchable text.")
         return EvidenceResults(
             attachment_key=extraction.attachment_key,
-            query=normalized_query,
+            query=query,
             parser=extraction.parser,
             evidence=evidence,
             warnings=warnings,
@@ -77,7 +91,7 @@ class EvidenceRetriever:
         if not chunks:
             return None
         abstract = next(
-            (c for c in chunks if re.search(r"摘\s*要|\babstract\b", c.text, re.IGNORECASE)),
+            (c for c in chunks if re.search(r"摘\s*要|\babstract\b", c.normalized)),
             chunks[0],
         )
         return _span(extraction.attachment_key, abstract, 0.0)
@@ -87,10 +101,11 @@ class EvidenceRetriever:
     ) -> list[_Chunk]:
         chunks: list[_Chunk] = []
         for page in extraction.pages:
-            for index, text in enumerate(self._split_text(page.text), start=1):
-                tokens = tuple(_tokenize(text, pattern))
+            for index, text in enumerate(self._split_text(page.text.replace("\x00", "")), start=1):
+                normalized = normalize_for_search(text)
+                tokens = tuple(pattern.findall(normalized))
                 if tokens:
-                    chunks.append(_Chunk(page=page.number, index=index, text=text, tokens=tokens))
+                    chunks.append(_Chunk(page.number, index, text, normalized, tokens))
         return chunks
 
     def _split_text(self, text: str) -> list[str]:
@@ -123,7 +138,7 @@ class EvidenceRetriever:
     def _rank(
         chunks: list[_Chunk],
         query_tokens: list[str],
-        raw_query: str,
+        normalized_query: str,
     ) -> list[tuple[float, _Chunk]]:
         if not chunks:
             return []
@@ -146,7 +161,7 @@ class EvidenceRetriever:
                     0.25 + 0.75 * len(chunk.tokens) / max(average_length, 1.0)
                 )
                 score += inverse_frequency * term_frequency * 2.5 / normalization * query_count
-            if raw_query.casefold() in chunk.text.casefold():
+            if normalized_query in chunk.normalized:
                 score += 1.5
             if score > 0:
                 ranked.append((score, chunk))
@@ -163,7 +178,3 @@ def _span(attachment_key: str, chunk: _Chunk, score: float) -> EvidenceSpan:
         score=round(score, 6),
         source=f"zotero://open-pdf/library/items/{attachment_key}?page={chunk.page}",
     )
-
-
-def _tokenize(text: str, pattern: re.Pattern[str]) -> list[str]:
-    return [match.group(0).casefold() for match in pattern.finditer(text)]

@@ -91,6 +91,32 @@ test('long press stars once without navigating, and cannot cross a conversation 
   rail.destroy();
 });
 
+test('leaving one marker for another cancels its pending star', async t => {
+  const h = fixture(t);
+  const rail = h.api.mount(h.host, { scrollRoot: h.scroll });
+  rail.update(h.entries);
+  const [a, b] = h.host.shadowRoot.querySelectorAll('[data-entry-id]');
+  a.dispatchEvent(new h.dom.window.MouseEvent('pointerdown', { button: 0, bubbles: true }));
+  a.dispatchEvent(new h.dom.window.MouseEvent('pointerleave', { relatedTarget: b }));
+  await new Promise(resolve => setTimeout(resolve, 590));
+  assert.equal(a.getAttribute('aria-pressed'), 'false');
+  rail.destroy();
+});
+
+test('a canceled long press cannot swallow the next keyboard activation', async t => {
+  const h = fixture(t);
+  const rail = h.api.mount(h.host, { scrollRoot: h.scroll });
+  rail.update(h.entries);
+  const dot = h.host.shadowRoot.querySelector('[data-entry-id="1"]');
+  dot.dispatchEvent(new h.dom.window.MouseEvent('pointerdown', { button: 0, bubbles: true }));
+  await new Promise(resolve => setTimeout(resolve, 590));
+  assert.equal(dot.getAttribute('aria-pressed'), 'true');
+  dot.dispatchEvent(new h.dom.window.MouseEvent('pointercancel', { bubbles: true }));
+  dot.click();
+  assert.equal(h.scroll.scrollTop, 500);
+  rail.destroy();
+});
+
 test('a distillation preview stops at the question instead of displaying its reading transcript', t => {
   const h = fixture(t);
   const prompt = '论文：SeisLM\n本轮问题：请整理知识沉淀。\n\n对话范围：本轮携带 46 轮完整问答。\n\n本次阅读对话（仅作为学习记录）：\n我：问题\n【参考材料结束】\nAI：旧回答';

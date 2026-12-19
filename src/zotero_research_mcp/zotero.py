@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import os
 import re
+import stat
+import sys
 from collections.abc import Mapping
 from contextvars import ContextVar
 from pathlib import Path
 from threading import Lock
 from typing import Any
 from urllib.parse import unquote, urlparse
-from urllib.request import url2pathname
 
 import httpx
 
@@ -25,6 +26,7 @@ from .models import (
     ItemContext,
     ItemSummary,
     NoteSummary,
+    RequestValidationError,
     SearchResults,
     ZoteroStatus,
 )
@@ -170,7 +172,7 @@ class ZoteroLocalClient:
 
     def search_items(self, query: str, *, limit: int = 20) -> SearchResults:
         if not 1 <= limit <= 100:
-            raise ValueError("limit must be between 1 and 100")
+            raise RequestValidationError("limit must be between 1 and 100")
 
         response = self._read(
             "users/0/items/top",
@@ -228,33 +230,70 @@ class ZoteroLocalClient:
         )
         try:
             return self._local_pdf_path(response.text.strip())
-        except (OSError, ValueError) as exc:
+        except (OSError, RuntimeError, ValueError) as exc:
             raise AttachmentLocationError("Invalid local PDF attachment location") from exc
 
     @staticmethod
     def _local_pdf_path(location: str) -> Path:
+        # A drive letter in a native Windows path is not a URI scheme.
+        if location[:5].casefold() == "file:":
+            parsed = urlparse(location)
+            if parsed.netloc.casefold() not in ("", "localhost"):
+                raise ValueError("Network-share attachments are not allowed")
+            # Decode exactly once so a literal %20 in a file name stays intact.
+            location = unquote(parsed.path, errors="strict")
+            if os.name == "nt" and re.match(r"^/[A-Za-z]:[/\\]", location):
+                location = location[1:]
         if not location or "\x00" in location:
             raise ValueError("Zotero returned an invalid attachment location")
-        parsed = urlparse(location)
-        if parsed.scheme and parsed.scheme.lower() != "file":
-            raise ValueError("Zotero attachment location must use the file scheme")
-        if parsed.scheme.lower() == "file":
-            raw_path = unquote(parsed.path)
-            if os.name == "nt" and re.match(r"^/[A-Za-z]:/", raw_path):
-                raw_path = raw_path[1:]
-            if parsed.netloc and parsed.netloc.lower() != "localhost":
-                raw_path = f"//{parsed.netloc}{raw_path}"
-            path = Path(url2pathname(raw_path))
-        else:
-            path = Path(location)
+        path = Path(location)
+        _validate_local_pdf(path)
+        _check_windows_links(path)
+        resolved = path.resolve()
+        _validate_local_pdf(resolved)
+        return resolved
 
-        if not path.is_absolute():
-            raise ValueError("Zotero returned a non-absolute attachment path")
-        if path.suffix.casefold() != ".pdf":
-            raise ValueError("Only PDF attachments can be read by research tools")
-        if str(path).startswith(("\\\\", "//")):
-            raise ValueError("Network-share attachments are not allowed in local-only processing")
-        return path
+
+def _validate_local_pdf(path: Path) -> None:
+    if not path.is_absolute():
+        raise ValueError("Zotero returned a non-absolute attachment path")
+    if path.suffix.casefold() != ".pdf":
+        raise ValueError("Only PDF attachments can be read by research tools")
+    if sys.platform == "win32":
+        import ctypes
+
+        # Permit extended local drive paths, but not UNC or device namespaces.
+        drive = path.drive.removeprefix("\\\\?\\")
+        if not re.fullmatch(r"[a-zA-Z]:", drive):
+            raise ValueError("Only local drive paths are allowed")
+        # A drive letter can map to a share. Check the root before lstat or
+        # resolve, including each link target. Allow removable, fixed, CD and RAM.
+        if ctypes.windll.kernel32.GetDriveTypeW(drive + "\\") not in (2, 3, 5, 6):
+            raise ValueError("Only local drive paths are allowed")
+    elif str(path).startswith("//"):
+        raise ValueError("Network-share attachments are not allowed")
+
+
+def _check_windows_links(path: Path) -> None:
+    """Inspect symlinks and junctions before resolve() can open a remote target."""
+    if sys.platform != "win32":
+        return
+    for _ in range(40):
+        path = Path(os.path.normpath(path))
+        current = Path(path.anchor)
+        for index, part in enumerate(path.parts[1:], start=1):
+            current /= part
+            try:
+                tag = current.lstat().st_reparse_tag
+            except FileNotFoundError:
+                return  # The extractor reports missing files separately.
+            if tag in (stat.IO_REPARSE_TAG_SYMLINK, stat.IO_REPARSE_TAG_MOUNT_POINT):
+                path = current.parent.joinpath(current.readlink(), *path.parts[index + 1 :])
+                _validate_local_pdf(path)
+                break
+        else:
+            return
+    raise ValueError("Too many links in PDF attachment path")
 
 
 def _matches_instance(expected: ZoteroStatus, headers: httpx.Headers) -> bool:
@@ -270,7 +309,7 @@ def _matches_instance(expected: ZoteroStatus, headers: httpx.Headers) -> bool:
 
 def _parse_item_summary(raw: Mapping[str, Any]) -> ItemSummary:
     data = _item_data(raw)
-    creators = [_creator_name(creator) for creator in data.get("creators", [])]
+    creators = [_creator_name(creator) for creator in (data.get("creators") or [])]
     return ItemSummary(
         key=_item_key(raw, data),
         version=_item_version(raw, data),
@@ -343,13 +382,13 @@ def _parse_int_header(headers: httpx.Headers, name: str) -> int | None:
 
 def _validate_item_key(item_key: str) -> None:
     if not ITEM_KEY_FULLMATCH.fullmatch(item_key):
-        raise ValueError("item_key must be an 8-character Zotero key")
+        raise RequestValidationError("item_key must be an 8-character Zotero key")
 
 
 def _validate_local_api_base_url(base_url: str) -> None:
     parsed = urlparse(base_url)
     hostname = parsed.hostname
-    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+    if parsed.username is not None or parsed.query or parsed.fragment:
         raise ValueError("Zotero Local API URL cannot contain credentials, query or fragment")
     is_loopback = is_loopback_hostname(hostname)
     if parsed.scheme.casefold() != "http" or not is_loopback:

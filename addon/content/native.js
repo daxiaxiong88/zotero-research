@@ -85,6 +85,7 @@
           position, page_label: String(source.pageLabel || page), sort_index: sortIndex,
         };
         ensureAlive();
+        selections.delete(attachmentKey);
         if (selections.size >= LIMITS.maxStoredSelections) selections.delete(selections.keys().next().value);
         selections.set(attachmentKey, {
           selection: clone(selection), identity: identity(attachment),

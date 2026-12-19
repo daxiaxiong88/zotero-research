@@ -123,24 +123,20 @@
     const pua = '[\\uE000-\\uF8FF]';
     const marker = '(?:filecite|felicite|cite)';
     const reference = '(?:turn|return)\\d+file\\d+';
-    const lineReference = `(?:${pua}*(?:\\s+)?L\\d+(?:-L\\d+)?)?`;
+    const lineReference = `(?:${pua}*[ \\t]*L\\d+(?:-L\\d+)?)?`;
     // Complete protocol markers may use private-use delimiters between every
     // component. Consume only the delimiters directly attached to a marker;
     // ordinary private-use characters elsewhere are answer text and survive.
+    // Decoded markers may have no delimiter at all. Never cross a line
+    // break looking for a line number in the surrounding prose.
     text = text.replace(
-      new RegExp(`${pua}*\\b${marker}\\b${pua}*${reference}${lineReference}${pua}*`, 'gi'),
-      '',
-    );
-    // A failed/older decode can leave the same marker without private-use
-    // delimiters. Handle that representation too.
-    text = text.replace(
-      new RegExp(`\\b${marker}\\b\\s*${reference}${lineReference}`, 'gi'),
+      new RegExp(`${pua}*\\b${marker}${pua}*[ \\t]*${reference}${lineReference}(?!\\w)${pua}*`, 'gi'),
       '',
     );
     // Keep the same narrow rule for a plain-text token whose file number is
     // still incomplete (for example, `filecite turn0file`).
     text = text.replace(
-      /\b(?:filecite|felicite)\b\s*(?:turn|return)\d+file\d*(?![A-Za-z0-9])/gi,
+      /\b(?:filecite|felicite)[ \t]*(?:turn|return)\d+file\d*(?!\w)/gi,
       '',
     );
     // Streaming can expose a protocol token before its reference is complete.
@@ -299,7 +295,8 @@
       var key = draftKey(state.context);
       if (!key) return;
       drafts.delete(key);
-      var value = refs.chatInput.value || (currentSend && currentSend.clean) || '';
+      var value = refs.chatInput.value;
+      if (!value.trim() && currentSend) value = currentSend.clean;
       if (value || pendingImage) drafts.set(key, { value: value, image: pendingImage });
       // Bound memory independently for text and clipboard bytes.
       while (drafts.size > 40) drafts.delete(drafts.keys().next().value);
@@ -330,6 +327,7 @@
         messages.push({
           role: m.role,
           content: m.content || (m.provider === 'api' ? '未收到完整的 API 回答。' : '未收到完整的网页回答。'),
+          thinking: m.thinking,
           sourceContext: m.sourceContext || '',
           evidence: m.evidence || [],
           contextNotice: waiting ? '' : m.contextNotice || '',
@@ -373,10 +371,18 @@
       } catch (_) { saveFailed(); }
     }
 
+    function answerParts(message) {
+      // A separate reasoning field (even if empty) makes literal tags ordinary
+      // text. Some compatible APIs use only a leading inline thinking block.
+      return typeof message.thinking === 'string'
+        ? { think: message.thinking, answer: message.content }
+        : markdownApi.splitThinking(message.content);
+    }
+
     function distillMarkdown(index) {
       var message = state.messages[index];
       if (!message) return '';
-      return markdownApi.splitThinking(message.content).answer;
+      return answerParts(message).answer;
     }
 
     function copyDistillMarkdown(index) {
@@ -482,6 +488,7 @@
 
     function applyFontSize() {
       var size = FONT_SIZES.indexOf(state.fontSize) >= 0 ? state.fontSize : 'm';
+      state.fontSize = size;
       root.setAttribute('data-size', size);
       refs.fontDecrease.disabled = FONT_SIZES.indexOf(size) === 0;
       refs.fontIncrease.disabled = FONT_SIZES.indexOf(size) === FONT_SIZES.length - 1;
@@ -555,6 +562,8 @@
         className: 'zrp-health-status', 'data-testid': 'health-status',
       }, '本机就绪');
       header.appendChild(refs.healthStatus);
+      refs.pairBrowser = addButton(header, 'approve-pairing', '', 'approve-pairing', 'zrp-plain-button');
+      refs.pairBrowser.hidden = true;
       root.appendChild(header);
 
       var quickSection = createElement(document, 'section', { className: 'zrp-quick-section' });
@@ -708,7 +717,7 @@
       root.appendChild(chatSection);
 
       var bottomActions = createElement(document, 'div', { className: 'zrp-bottom-actions' });
-      bottomActions.appendChild(createElement(document, 'span', { className: 'zrp-hint' }, '回车发送 · Ctrl/⌘+回车换行 · 输入框可 Ctrl+V 粘贴截图 · 选文卡片页码可跳回 PDF'));
+      bottomActions.appendChild(createElement(document, 'span', { className: 'zrp-hint' }, '回车发送 · Shift 或 Ctrl/⌘+回车换行 · 输入框可 Ctrl+V 粘贴截图 · 选文卡片页码可跳回 PDF'));
       refs.menuBody.appendChild(bottomActions);
     }
 
@@ -734,9 +743,13 @@
       refs.selectionPage.setAttribute('data-attachment-key', text(selected.attachment_key));
     }
 
+    function isBusy() {
+      return state.restoring || state.imageReading || state.deepParsing || state.queueing || Boolean(state.pendingTaskId) || state.apiBusy;
+    }
+
     function renderControls() {
       var hasContext = Boolean(state.context && state.context.attachment_key);
-      var busy = state.restoring || state.imageReading || state.deepParsing || state.queueing || Boolean(state.pendingTaskId) || state.apiBusy;
+      var busy = isBusy();
       Array.prototype.forEach.call(refs.quickActions.querySelectorAll('button'), function setQuickState(button) {
         button.disabled = !hasContext || busy;
         if (button.getAttribute('data-web-only') === 'true') button.hidden = isApiMode();
@@ -758,28 +771,34 @@
     }
 
     function renderSession(keepStatus) {
+      var showConnection = !keepStatus && !isBusy();
       selectDestination();
+      refs.pairBrowser.hidden = true;
       refs.useCurrent.hidden = true;
       setText(refs.webaiOpen, '打开网页');
       if (isApiMode()) {
         var config = apiConfig();
-        if (config && config.baseUrl && config.model) {
+        if (config && config.baseUrl && config.model && (!('endpoint' in config) || config.endpoint)) {
           refs.healthStatus.classList.remove('zrp-health-bad');
           refs.healthStatus.classList.add('zrp-health-ok');
           setText(refs.healthStatus, 'API：' + text(config.model));
-          setStatus('API 直连：' + text(config.model) + '，回答直接进入侧栏。');
+          if (showConnection) setStatus('API 直连：' + text(config.model) + '，回答直接进入侧栏。');
         } else {
           refs.healthStatus.classList.remove('zrp-health-ok');
           refs.healthStatus.classList.add('zrp-health-bad');
           setText(refs.healthStatus, 'API 未配置');
-          setStatus('API 直连未配置：在插件设置中填写或从 CC Switch 导入。');
+          if (showConnection) setStatus('API 直连未配置：在插件设置中填写或从 CC Switch 导入。');
         }
         return;
       }
       var relayState = null;
       try { relayState = typeof relayAdapter.state === 'function' ? relayAdapter.state() : null; }
       catch (_) { relayState = null; }
-      var showConnection = !state.queueing && !state.pendingTaskId;
+      if (relayState?.pairingCode && relayAdapter.approvePairing) {
+        refs.pairBrowser.hidden = false;
+        refs.pairBrowser.dataset.code = relayState.pairingCode;
+        setText(refs.pairBrowser, '网页配对码相同时点击确认 · ' + relayState.pairingCode);
+      }
       if (relayState && relayState.connected) {
         var ai = text(relayState.ai, '网页 AI');
         var issue = mismatch();
@@ -798,7 +817,7 @@
         if (liveRoute && sessionMeta.aiUrl && liveRoute.url !== sessionMeta.aiUrl) {
           setText(refs.webaiOpen, '返回上次');
         }
-        if (showConnection && !keepStatus) setStatus('已连接 ' + ai + '，提问将发送到当前网页对话。');
+        if (showConnection) setStatus('已连接 ' + ai + '，提问将发送到当前网页对话。');
         refs.healthStatus.classList.remove('zrp-health-bad');
         refs.healthStatus.classList.add('zrp-health-ok');
         setText(refs.healthStatus, ai + ' 已连接' + (binding() ? (liveRoute?.fresh ? ' · 新对话' : ' · 当前网页对话') : ''));
@@ -810,17 +829,16 @@
       }
     }
 
-    function messageSignature(message) {
-      return [
-        message.role,
-        message.pending ? 1 : 0,
-        message.error ? 1 : 0,
-        message.notice || '',
-        message.contextNotice || '',
-        message.incomplete ? 1 : 0,
-        message.distill ? 1 : 0,
-        Array.isArray(message.evidence) ? message.evidence.length : 0,
-      ].join('|');
+    function messageSignature(message, label) {
+      // Only page numbers affect links. Avoid serializing long evidence,
+      // answers or reasoning on every tick of a different message.
+      return JSON.stringify([
+        message.role, message.startThread, message.distillRequest, message.distill,
+        message.pending, message.error, message.notice, message.contextNotice, message.incomplete,
+        label,
+        message.taskId, Boolean(canKeepPartial(message)), message.attachmentKey, message.selectionPage,
+        (message.evidence || []).map(function page(span) { return span?.page; }),
+      ]);
     }
 
     function pruneMessageCache() {
@@ -860,7 +878,7 @@
       if (!pages.size) return;
       function visit(node) {
         if (node.nodeType === 1) {
-          if (node.matches('a,button,code,pre,math,.katex,.zrp-md-math')) return;
+          if (node.matches('a,button,code,pre,math,.katex,.zrp-math,.zrp-math-raw')) return;
           Array.from(node.childNodes).forEach(visit);
           return;
         }
@@ -903,9 +921,11 @@
       pruneMessageCache();
       state.messages.forEach(function addMessage(message, index) {
         var role = message.role === 'assistant' ? 'assistant' : 'user';
-        var signature = messageSignature(message);
+        var label = role === 'assistant' ? (PROVIDERS[message.provider]?.label || providerLabel())
+          : message.startThread ? '新对话 · 我' : '我';
+        var signature = messageSignature(message, label);
         var cached = messageDomCache.get(message);
-        if (cached && cached.signature === signature && cached.content === message.content) {
+        if (cached && cached.signature === signature && cached.content === message.content && cached.thinking === message.thinking) {
           // Unchanged message: re-attach the cached node. Markdown/KaTeX
           // parsing is far too expensive to repeat on every progress tick.
           cached.node.setAttribute('data-testid', 'webai-chat-message-' + String(index));
@@ -917,14 +937,12 @@
           'data-testid': 'webai-chat-message-' + String(index),
         });
         if (message.startThread) article.setAttribute('data-start-thread', 'true');
-        article.appendChild(createElement(document, 'div', { className: 'zrp-message-role' },
-          role === 'assistant' ? (PROVIDERS[message.provider]?.label || providerLabel()) : message.startThread ? '新对话 · 我' : '我'));
-        // A web relay snapshot can arrive well before the browser confirms
-        // completion. Format the received text on the panel's progress tick.
-        if (role === 'assistant' && (!message.pending || (message.taskId && message.content))) {
-          var parts = markdownApi.splitThinking(message.content);
+        article.appendChild(createElement(document, 'div', { className: 'zrp-message-role' }, label));
+        var parts = role === 'assistant' ? answerParts(message) : null;
+        if (parts) {
           if (parts.think) {
             var thinkDetails = createElement(document, 'details', { className: 'zrp-think' });
+            if (cached?.node.querySelector('.zrp-think')?.open) thinkDetails.open = true;
             thinkDetails.appendChild(createElement(document, 'summary', {}, '思考过程'));
             var thinkBody = createElement(document, 'pre', { className: 'zrp-think-body' }, parts.think);
             thinkDetails.appendChild(thinkBody);
@@ -959,10 +977,11 @@
             var btn = addButton(distillRow, name + '-' + index, label, name, 'zrp-plain-button');
             btn.setAttribute('data-message-index', String(index));
           }
-          if (!message.error && !message.incomplete) {
+          var hasBody = parts.answer.trim() && !isAnswerPlaceholder(parts.answer);
+          if (hasBody && !message.error && !message.incomplete) {
             operation(message.distill ? 'distill-copy' : 'answer-copy', '复制 Markdown');
             operation(message.distill ? 'distill-note' : 'answer-note', '写入子笔记');
-          } else if (!isAnswerPlaceholder(message.content)) {
+          } else if (hasBody) {
             operation('answer-copy', '复制片段');
           }
           if (state.messages[index - 1]?.role === 'user') {
@@ -971,7 +990,7 @@
           article.appendChild(distillRow);
         }
         refs.chatMessages.appendChild(article);
-        messageDomCache.set(message, { node: article, signature: signature, content: message.content });
+        messageDomCache.set(message, { node: article, signature: signature, content: message.content, thinking: message.thinking });
       });
       if (timeline) {
         root.setAttribute('data-timeline', String(state.messages.some(function hasUser(message) { return message.role === 'user'; })));
@@ -982,7 +1001,7 @@
           } : null;
         }).filter(Boolean));
       }
-      if (state.pendingTaskId) {
+      if (state.pendingTaskId && !state.imageReading) {
         var pending = findAssistantMessage(state.pendingTaskId);
         var progressStatus = pending && pending.content ? '正在接收网页回答…' : '正在处理网页请求，等待回答…';
         setStatus(canKeepPartial(pending) ? '已收到 Gemini 回答，正在等待网页确认完成。' : pending?.notice || progressStatus);
@@ -1027,8 +1046,9 @@
           if (message.startThread) pairs = [];
           user = message.pending || message.error || (distillOnly && message.distillRequest) ? null : message;
         } else {
-          if (user && !message.pending && !message.error && !message.incomplete && text(message.content).trim()
-            && !(distillOnly && message.distill)) {
+          var answer = user && !message.pending && !message.error && !message.incomplete
+            && !(distillOnly && message.distill) && answerParts(message).answer;
+          if (answer && answer.trim()) {
             // Old saved sessions predate sourceContext; their evidence cards
             // still preserve the actual original text provided on that turn.
             var legacySources = (message.evidence || []).map(function span(s) {
@@ -1038,7 +1058,7 @@
               || (legacySources ? '材料范围：历史证据摘录（原始任务范围未记录）\n' + legacySources : '');
             pairs.push([
               { role: 'user', content: text(user.content), sourceContext: sources },
-              { role: 'assistant', content: markdownApi.splitThinking(message.content).answer },
+              { role: 'assistant', content: answer },
             ]);
           }
           user = null;
@@ -1142,25 +1162,43 @@
       else completionTimer = view.setTimeout(function recheck() { checkRelayCompletion(id); }, 2000);
     }
 
+    // Both transports can deliver several chunks between repaints.
+    function scheduleProgress() {
+      if (renderThrottleTimer !== null) return;
+      var generation = contextGeneration;
+      renderThrottleTimer = view.setTimeout(function renderProgress() {
+        if (destroyed || generation !== contextGeneration) return;
+        renderThrottleTimer = null;
+        renderMessages();
+      }, 150);
+    }
+
+    function cancelProgress() {
+      if (renderThrottleTimer !== null) view.clearTimeout(renderThrottleTimer);
+      renderThrottleTimer = null;
+    }
+
     function onRelayEvent(event, closing) {
       if (destroyed || !isObject(event)) return;
-      if (event.type === 'session') {
+      if (event.type === 'session' || event.type === 'pairing') {
         renderSession();
         return;
       }
       if (event.type !== 'progress' && event.type !== 'answer') return;
       var message = findAssistantMessage(event.id);
       if (!message) return;
+      var active = state.pendingTaskId === event.id;
+      var latest = state.messages.at(-1) === message && !sessionMeta.freshThread;
       var answerUrl = savedUrl(message.provider, event.meta?.answerUrl);
       if (answerUrl && answerUrl !== sessionMeta.webUrls[message.provider]
-        && (state.pendingTaskId === event.id || state.messages.at(-1) === message && !sessionMeta.freshThread)) {
+        && (active || latest)) {
         sessionMeta.webUrls[message.provider] = answerUrl;
         sessionMeta.launch = '';
         selectDestination();
-        if (!closing) renderSession();
+        if (!closing) renderSession(true);
       }
       if (event.type === 'progress') {
-        if (state.pendingTaskId !== event.id) return;
+        if (!active) return;
         var progress = stripWebAIInternalCitations(event.text);
         if (progress.trim()) message.content = progress;
         message.pending = true;
@@ -1169,56 +1207,48 @@
         if (pendingQuestion && event.notice && (pendingQuestion.hadPdf || pendingQuestion.hadImage)) {
           pendingQuestion.contextNotice = event.notice;
         }
-        // Network chunks can arrive many times per second; one rebuild per
-        // 150ms keeps streaming visible without a render storm.
-        if (renderThrottleTimer === null) {
-          renderThrottleTimer = view.setTimeout(function renderProgress() {
-            renderThrottleTimer = null;
-            renderMessages();
-          }, 150);
-        }
+        scheduleProgress();
         return;
       } else {
-        if (renderThrottleTimer !== null && typeof view.clearTimeout === 'function') {
-          view.clearTimeout(renderThrottleTimer);
-          renderThrottleTimer = null;
-        }
+        if (active) cancelProgress();
         var finalText = stripWebAIInternalCitations(event.text);
-        message.content = finalText.trim() ? finalText : message.content
-          || (event.error ? '未收到完整的网页回答。' : '网页 AI 返回了空回答。');
+        if (finalText.trim()) message.content = finalText;
+        var hasAnswer = !isAnswerPlaceholder(message.content) && answerParts(message).answer.trim();
+        if (!message.content) message.content = event.error ? '未收到完整的网页回答。' : '网页 AI 返回了空回答。';
         message.pending = false;
-        message.error = text(event.error, '') || (!finalText.trim() ? '网页没有返回正文，可编辑重试。' : '');
+        message.error = text(event.error, '') || (!hasAnswer ? '网页没有返回正文，可编辑重试。' : '');
         message.incomplete = Boolean(message.error || event.keptPartial);
         if (event.keptPartial) {
           message.distill = false;
           message.taskId = null;
           message.contextNotice = [message.contextNotice, '已手动结束等待，保留的回答可能不完整。'].filter(Boolean).join(' ');
         }
-        if (!message.incomplete && event.text) {
-          var question = state.messages[state.messages.indexOf(message) - 1];
-          if (question?.role === 'user' && (message.webPdfRequested || question.hadImage)) {
+        var question = state.messages[state.messages.indexOf(message) - 1];
+        if (question?.role === 'user' && (message.webPdfRequested || question.hadImage)) {
+          if (!message.incomplete) {
             question.contextNotice = message.webPdfRequested
               ? '已随本轮发送 PDF' + (question.hadImage ? ' 和截图' : '') : '已随本轮发送截图';
+          } else if (!event.keptPartial && !/已随(?:本轮|问题)发送/.test(question.contextNotice)) {
+            question.contextNotice = '';
           }
-        } else {
-          var previous = state.messages[state.messages.indexOf(message) - 1];
-          if (previous?.role === 'user' && !/已随问题发送/.test(previous.contextNotice)) previous.contextNotice = '';
         }
-        if (state.pendingTaskId === event.id) {
+        if (active) {
           state.pendingTaskId = null;
           stopCompletionCheck();
         }
         if (closing) return; // The caller will save or clear this session.
-        var status = message.error ? '网页联动失败，可编辑重试。' : '回答已接收。';
-        setStatus(event.keptPartial ? '已保留当前回答，可以继续提问。' : status);
-        renderControls();
+        if (!isBusy() && (active || (latest && message.provider === state.provider))) {
+          var status = message.error ? '网页联动失败，可编辑重试。' : '回答已接收。';
+          setStatus(event.keptPartial ? '已保留当前回答，可以继续提问。' : status);
+        }
         persistSession();
       }
       renderMessages();
     }
 
     function onRelaySession(event) {
-      if (!event?.connected || event.url !== sessionMeta.adopted?.url) sessionMeta.adopted = null;
+      if (sessionMeta.adopted && (!event?.connected ||
+        routeApi?.conversationRoute(state.provider, event.url)?.url !== sessionMeta.adopted.url)) sessionMeta.adopted = null;
       if (event?.connected && !mismatch() && /会话不匹配|请更新篡改猴中继脚本|发送期间网页已切换/.test(refs.error.textContent)) setError('');
       // A connection is global across all panes. Never assign its address
       // here. Only progress/answer events for this task may bind a paper.
@@ -1232,7 +1262,7 @@
     }
 
     function sendMessage(message, options) {
-      if (destroyed || state.restoring || state.imageReading || state.deepParsing || state.queueing || state.pendingTaskId || state.apiBusy) return;
+      if (destroyed || isBusy()) return;
       if (!state.context || !state.context.attachment_key) {
         setError('请先在 Zotero 中打开一篇 PDF 文献。');
         return;
@@ -1274,6 +1304,7 @@
         refs.chatInput.focus();
       }
       function accepted() {
+        state.queueing = false;
         currentSend = null;
         sessionMeta.adopted = null;
         sessionMeta.freshThread = false;
@@ -1380,9 +1411,7 @@
           var prompt = buildPrompt(clean, prepared, context, task);
           if (prompt.length > HISTORY_CHAR_LIMIT - 1000) throw new Error('本轮输入过长，请拆分问题或材料后再发送。');
           if (isApiMode()) {
-            sendViaAPI(prompt, context, assistant, outgoing, generation, image, hasPdf);
-            accepted();
-            return;
+            return sendViaAPI(prompt, context, assistant, outgoing, generation, image, hasPdf, accepted);
           }
           if (distill) {
             var reading = boundedHistory(readingPairs(outgoing, true), prompt, 250, true);
@@ -1427,14 +1456,19 @@
           }
           assistant.taskId = taskId;
           state.pendingTaskId = taskId;
-          state.queueing = false;
           accepted();
           checkRelayCompletion(taskId);
           renderMessages();
         })
         .catch(function queueError(error) {
           if (destroyed || generation !== contextGeneration) return;
+          if (!state.queueing) {
+            // Never roll back an accepted turn if the subsequent UI update fails.
+            setError(text(error?.message, '更新对话显示失败。'));
+            return;
+          }
           state.queueing = false;
+          assistant.pending = false;
           var at = state.messages.indexOf(outgoing);
           if (hasNextDraft()) {
             keepUnsentQuestion(assistant, text(error?.message, '消息发送失败。'));
@@ -1442,15 +1476,16 @@
           state.pendingTaskId = null;
           // Give the question back so a failed send never costs the typing.
           currentSend = null;
-          if (!options && !refs.chatInput.value) refs.chatInput.value = clean;
+          if (!options && !refs.chatInput.value.trim()) refs.chatInput.value = clean;
           renderMessages();
-          if (webPdf) setStatus('本次 PDF 消息发送失败。');
+          if (hasPdf) setStatus('本次 PDF 消息发送失败。');
           setError(text(error && error.message, '消息发送失败。'));
         });
     }
 
     function hasNextDraft() {
-      return currentSend && refs.chatInput.value && refs.chatInput.value !== currentSend.clean;
+      var draft = refs.chatInput.value.trim();
+      return currentSend && draft && draft !== currentSend.clean;
     }
 
     function keepUnsentQuestion(assistant, reason) {
@@ -1461,7 +1496,7 @@
       persistSession();
     }
 
-    function sendViaAPI(prompt, context, assistant, outgoing, generation, image, hasPdf) {
+    async function sendViaAPI(prompt, context, assistant, outgoing, generation, image, hasPdf, accepted) {
       var config = apiConfig();
       if (!adapter || typeof adapter.callModelAPI !== 'function') {
         throw new Error('当前插件版本不支持 API 直连。');
@@ -1469,91 +1504,101 @@
       if (!config || !config.baseUrl || !config.model) {
         throw new Error('API 未配置：请在插件设置中填写，或从 CC Switch 导入。');
       }
+      if ('endpoint' in config && !config.endpoint) throw new Error('API Base URL 无效，请检查插件设置。');
       // Preserve whole exchanges, with sources but without repeated task guides
       // or hidden thinking. Distillation uses this same history exactly once.
       var prior = boundedHistory(readingPairs(outgoing, assistant.distill), prompt,
         assistant.distill ? 250 : HISTORY_PAIR_LIMIT, false);
       if (assistant.distill && !prior.keptPairs) throw new Error('单轮对话过长，无法在预算内保留完整问答，请分段沉淀。');
-      var history = prior.messages;
       assistant.contextNotice = prior.changed ? prior.notice : '';
-      state.queueing = false;
-      state.apiBusy = true;
-      renderMessages();
-      var thinking = '';
-      var answer = '';
-      var lastRender = 0;
-      function applyDelta(delta) {
-        if (destroyed || generation !== contextGeneration || !assistant.pending) return;
-        if (delta && delta.type === 'thinking') thinking += String(delta.text || '');
-        else answer += String((delta && delta.text) || '');
-        assistant.content = (thinking ? '<think>' + thinking + '</think>\n' : '') + answer;
-        var now = Date.now();
-        if (now - lastRender > 150) {
-          lastRender = now;
-          renderMessages();
-        }
-      }
-      var attachment = null;
+      assistant.thinking = config.protocol === 'openai' ? undefined : '';
+      var request = {
+        messages: prior.messages,
+        attachmentKey: hasPdf ? context.attachment_key : null,
+        images: image ? [image] : [],
+        onDelta: applyDelta,
+      };
       if (hasPdf) {
         if (config.protocol !== 'anthropic') {
-          state.apiBusy = false;
           throw new Error('附带全文 PDF 目前仅支持 Anthropic 兼容协议，请取消勾选或改用 Anthropic 端点。');
         }
         if (typeof adapter.getAttachmentBase64 !== 'function'
           || typeof adapter.getAttachmentMediaType !== 'function') {
-          state.apiBusy = false;
           throw new Error('当前环境无法读取 PDF 附件。');
         }
-        attachment = true; // resolved below before the request
+        assistant.notice = '正在读取当前 PDF…';
+        setStatus(assistant.notice);
+        renderMessages();
+        var [base64, mediaType] = await Promise.all([
+          adapter.getAttachmentBase64(context.attachment_key),
+          adapter.getAttachmentMediaType(context.attachment_key),
+        ]);
+        if (destroyed || generation !== contextGeneration) return;
+        var current = apiConfig();
+        if (!current || current.baseUrl !== config.baseUrl || current.protocol !== config.protocol ||
+          current.model !== config.model || current.apiKey !== config.apiKey || current.endpoint !== config.endpoint) {
+          throw new Error('读取附件期间 API 配置已更改，请核对后重新发送。');
+        }
+        if (typeof base64 !== 'string' || !base64.trim() || mediaType !== 'application/pdf') {
+          throw new Error('未能读取完整的 PDF 附件，请重试。');
+        }
+        request.attachment = { base64, mediaType };
       }
-      var request = {
-        messages: history,
-        attachmentKey: attachment ? context.attachment_key : null,
-        images: image ? [image] : [],
-        onDelta: applyDelta,
-      };
+
+      // A returned request or a synchronous delta commits this turn. A
+      // rejected request may already have reached the model, so only a
+      // preparation failure can put the question back in the composer.
+      function started() {
+        if (destroyed || generation !== contextGeneration || !state.queueing) return;
+        state.apiBusy = true;
+        assistant.notice = '';
+        accepted();
+        setStatus('API 正在生成回答…');
+        renderMessages();
+      }
+      function applyDelta(delta) {
+        if (destroyed || generation !== contextGeneration || !assistant.pending || !delta?.text) return;
+        started();
+        var first = !assistant.content && !assistant.thinking;
+        if (delta.type === 'thinking') assistant.thinking = (assistant.thinking || '') + delta.text;
+        else assistant.content += delta.text;
+        if (first) renderMessages();
+        else scheduleProgress();
+      }
       apiAbort = typeof AbortController === 'function' ? new AbortController() : null;
       if (apiAbort) request.signal = apiAbort.signal;
-      Promise.resolve()
-        .then(function loadAttachment() {
-          if (destroyed || generation !== contextGeneration) return null;
-          if (!attachment) return null;
-          return Promise.all([
-            adapter.getAttachmentBase64(context.attachment_key),
-            adapter.getAttachmentMediaType(context.attachment_key),
-          ]).then(function loaded(parts) {
-            return { base64: parts[0], mediaType: parts[1] };
-          });
-        })
-        .then(function callModel(loaded) {
-          if (destroyed || generation !== contextGeneration) return null;
-          if (loaded) request.attachment = loaded;
-          return adapter.callModelAPI(request);
-        })
-        .then(function finished(result) {
-          if (destroyed || generation !== contextGeneration) return;
+      try {
+        var response = adapter.callModelAPI(request);
+        started();
+        var result = await response;
+        if (destroyed || generation !== contextGeneration) return;
+        if (typeof result?.thinking === 'string') assistant.thinking = result.thinking;
+        if (result?.text?.trim()) assistant.content = result.text;
+        if (assistant.thinking === undefined) {
+          if (/^\s*<think>/.test(assistant.content)) {
+            var parts = markdownApi.splitThinking(assistant.content);
+            assistant.thinking = parts.think;
+            assistant.content = parts.answer;
+          } else assistant.thinking = '';
+        }
+        if (!assistant.content.trim()) throw new Error('API 返回了空回答。');
+      } catch (error) {
+        if (destroyed || generation !== contextGeneration) return;
+        if (state.queueing) {
           apiAbort = null;
-          thinking = (result && result.thinking) || thinking;
-          answer = (result && result.text) || answer;
-          if (!answer.trim()) throw new Error('API 返回了空回答。');
-          assistant.content = ((thinking ? '<think>' + thinking + '</think>\n' : '') + answer)
-            || 'API 返回了空回答。';
-          assistant.pending = false;
-          state.apiBusy = false;
-          persistSession();
-          renderMessages();
-        })
-        .catch(function apiError(error) {
-          if (destroyed || generation !== contextGeneration) return;
-          apiAbort = null;
-          assistant.pending = false;
-          assistant.error = text(error && error.message, 'API 调用失败。');
-          assistant.incomplete = true;
-          if (!assistant.content) assistant.content = '未收到完整的 API 回答。';
-          state.apiBusy = false;
-          persistSession();
-          renderMessages();
-        });
+          throw error;
+        }
+        assistant.error = text(error && error.message, 'API 调用失败。');
+        assistant.incomplete = true;
+        if (!assistant.content.trim()) assistant.content = '未收到完整的 API 回答。';
+      }
+      apiAbort = null;
+      cancelProgress();
+      assistant.pending = false;
+      state.apiBusy = false;
+      if (!state.imageReading) setStatus(assistant.error ? 'API 调用失败，可编辑重试。' : '回答已接收。');
+      persistSession();
+      renderMessages();
     }
 
     function webConversationURL() {
@@ -1644,8 +1689,7 @@
         try { apiAbort.abort(); } catch (_) { /* already settled */ }
         apiAbort = null;
       }
-      if (renderThrottleTimer !== null) view.clearTimeout(renderThrottleTimer);
-      renderThrottleTimer = null;
+      cancelProgress();
       stopCompletionCheck();
       var id = state.pendingTaskId;
       state.pendingTaskId = null;
@@ -1656,16 +1700,17 @@
     }
 
     function clearChat() {
+      var parsing = state.deepParsing;
       reconcileRelayAnswer();
       var kept = sessionMessages();
       undoSession = kept.length ? { messages: kept, meta: sessionMeta } : null;
       refs.undo.hidden = !undoSession;
       toggleMenu(false);
+      if (currentSend && !refs.chatInput.value.trim()) refs.chatInput.value = currentSend.clean;
       stopChatWork();
       followLatest = true;
       refs.attachPdf.checked = false;
       resetDeepParseUI();
-      discardPendingImage();
       state.messages = [];
       sessionMeta = emptySession();
       sessionMeta.freshThread = true;
@@ -1686,10 +1731,10 @@
       }
       setError('');
       renderMessages();
-      if (!isApiMode()) {
-        // Web pages keep their own conversation; only a fresh page truly resets it.
-        setStatus('已清空本机记录，网页旧对话仍在。发送或切换文献前可以撤销。');
-      }
+      var clearedStatus = isApiMode() ? '已清空本机记录。' : '已清空本机记录，网页旧对话仍在。';
+      if (undoSession) clearedStatus += '发送或切换文献前可以撤销。';
+      if (parsing) clearedStatus += '深度解析仍在后台进行。';
+      setStatus(clearedStatus);
       if (clearing) clearing.then(function cleared(ok) { if (ok === false) clearFailed(); }, clearFailed);
     }
 
@@ -1802,6 +1847,7 @@
       var generation = contextGeneration;
       state.deepParsing = true;
       setError('');
+      setStatus('正在深度解析当前 PDF…');
       renderControls();
 
       // Progress bar + elapsed timer: the first run can take minutes (model
@@ -1940,6 +1986,12 @@
         if (currentSelection()) sendMessage(action === 'selection-translate' ? '请翻译选中原文。' : '请解释选中原文。', { task: action });
       }
       else if (action === 'webai-chat-send') sendMessage(refs.chatInput.value);
+      else if (action === 'approve-pairing' && !target.hidden) {
+        var approved = relayAdapter.approvePairing(target.dataset.code);
+        renderSession(true);
+        if (!approved) setError('配对码已过期或无法保存。请在网页脚本菜单重新连接。');
+        else if (!isBusy()) setStatus('已确认配对，等待网页连接…');
+      }
       else if (action === 'webai-open') openWebAI();
       else if (action === 'use-current') useCurrentConversation();
       else if (action === 'webai-clear') clearChat();
@@ -2066,9 +2118,14 @@
       // IME composition (e.g. Chinese pinyin): Enter confirms the candidate,
       // it must not send the message.
       if (event.isComposing || event.keyCode === 229) return;
-      if (event.key === 'Enter' && !event.shiftKey && !(event.ctrlKey || event.metaKey)) {
-        event.preventDefault();
-        sendMessage(refs.chatInput.value);
+      if (event.key !== 'Enter' || event.shiftKey) return;
+      event.preventDefault();
+      var input = refs.chatInput;
+      if (event.ctrlKey || event.metaKey) {
+        input.setRangeText('\n', input.selectionStart, input.selectionEnd, 'end');
+        input.dispatchEvent(new view.Event('input', { bubbles: true }));
+      } else {
+        sendMessage(input.value);
       }
     }
 
@@ -2121,6 +2178,7 @@
       if (!adapter || typeof adapter.loadChatSession !== 'function') return;
       var generation = contextGeneration;
       state.restoring = true;
+      setStatus('正在恢复本机对话…');
       Promise.resolve().then(function load() { return adapter.loadChatSession(itemKey); })
         .then(function accept(data) {
           if (destroyed || generation !== contextGeneration || !state.context || state.context.item_key !== itemKey) return;
@@ -2134,10 +2192,12 @@
           sessionMeta.freshThread = !!data.freshThread;
           state.messages = data.messages.map(function unpack(m) {
             var role = m.role === 'assistant' ? 'assistant' : 'user';
+            var structured = role === 'assistant' && typeof m.thinking === 'string';
             return {
               role: role,
-              content: role === 'assistant'
+              content: role === 'assistant' && !structured
                 ? stripWebAIInternalCitations(m.content) : String(m.content || ''),
+              thinking: structured ? m.thinking : undefined,
               sourceContext: text(m.sourceContext),
               evidence: Array.isArray(m.evidence) ? m.evidence : [],
               contextNotice: text(m.contextNotice),
@@ -2170,17 +2230,17 @@
           if (destroyed || generation !== contextGeneration) return;
           state.restoring = false;
           renderControls();
-          if (!isApiMode() && relayAdapter.state?.().connected) renderSession(state.messages.length > 0);
+          renderSession(state.messages.length >= 2);
         });
     }
 
     return {
       setContext(nextContext) {
         if (destroyed) return;
-        var changed = !state.context || !nextContext
-          || state.context.item_key !== nextContext.item_key
-          || state.context.attachment_key !== nextContext.attachment_key
-          || state.context.library_id !== nextContext.library_id;
+        var changed = Boolean(state.context) !== Boolean(nextContext)
+          || state.context?.item_key !== nextContext?.item_key
+          || state.context?.attachment_key !== nextContext?.attachment_key
+          || state.context?.library_id !== nextContext?.library_id;
         if (changed) leaveContext();
         state.context = nextContext ? {
           item_key: nextContext.item_key,
@@ -2191,6 +2251,7 @@
         if (!state.context) state.selection = null;
         else if (!state.selection || state.selection.attachment_key !== state.context.attachment_key) state.selection = null;
         if (changed) {
+          setError('');
           undoSession = null;
           refs.undo.hidden = true;
           refs.browserNotice.hidden = true;
@@ -2209,7 +2270,6 @@
             restoreSession(state.context.item_key);
           }
         }
-        setError('');
         renderAll();
       },
       setSelection(nextSelection) {

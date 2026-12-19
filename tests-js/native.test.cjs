@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createHash, randomUUID } = require('node:crypto');
-const { createHighlightController } = require('../addon/content/native.js');
+const { createHighlightController, LIMITS } = require('../addon/content/native.js');
 
 function harness() {
   let clock = Date.parse('2026-09-03T10:00:00Z');
@@ -77,6 +77,19 @@ test('native reader geometry is retained and caller-supplied geometry is ignored
   assert.equal(preview.page_label, 'ii');
   assert.equal(h.writes[0].json.position.rects[0][0], 20);
   assert.equal(h.writes[0].json.position.nextPageRects.length, 1);
+});
+
+test('replacing a selection at capacity preserves other reader geometry', async () => {
+  const h = harness();
+  const keys = Array.from({ length: LIMITS.maxStoredSelections }, (_, i) => 'PDFITEM' + 'ABCDEFGHIJKLMNPQRSTUVWXYZ'[i]);
+  for (const key of [...keys, keys.at(-1)]) {
+    await h.controller.captureSelection(key, {
+      text: args().quote, position: { pageIndex: 1, rects: [[1, 2, 3, 4]] }, sortIndex: '00001|000005|00480',
+    });
+  }
+  const preview = await h.controller.prepare({ ...args(), attachment_key: keys[0] });
+  assert.equal(preview.source, 'reader');
+  assert.equal(h.lookups.length, 0);
 });
 
 test('modified preview, changed PDF, wrong library and expired preview cannot write', async () => {

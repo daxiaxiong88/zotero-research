@@ -522,6 +522,7 @@
 .zrp-message-content.zrp-md {
   font-size: 12px;
   line-height: 1.55;
+  white-space: normal;
   word-break: break-word;
 }
 
@@ -530,9 +531,9 @@
   font-weight: 600;
 }
 
-.zrp-md h2.zrp-md-h { font-size: 14px; }
-.zrp-md h3.zrp-md-h { font-size: 13px; }
-.zrp-md h4.zrp-md-h, .zrp-md h5.zrp-md-h { font-size: 12px; }
+.zrp-md h2.zrp-md-h { font-size: calc(1em + 2px); }
+.zrp-md h3.zrp-md-h { font-size: calc(1em + 1px); }
+.zrp-md h4.zrp-md-h, .zrp-md h5.zrp-md-h { font-size: 1em; }
 
 .zrp-md .zrp-md-p { margin: 4px 0; }
 
@@ -561,11 +562,18 @@
   padding: 0 3px;
   border-radius: 3px;
   font-family: Consolas, monospace;
+  white-space: pre-wrap;
   background: rgba(127, 127, 127, 0.12);
 }
 
-.zrp-md .zrp-md-table {
+.zrp-md .zrp-md-table-wrap {
   margin: 6px 0;
+  width: 100%;
+  contain: inline-size;
+  overflow-x: auto;
+}
+
+.zrp-md .zrp-md-table {
   border-collapse: collapse;
   font-size: 11px;
   width: 100%;
@@ -601,6 +609,12 @@
   white-space: pre-wrap;
   max-height: 220px;
   overflow-y: auto;
+}
+
+@media (prefers-color-scheme: dark) {
+  .zrp-md .zrp-md-quote,
+  .zrp-think > summary,
+  .zrp-think-body { color: var(--zrp-muted); }
 }
 
 /* Font size steps (header A-/A+; persisted in Zotero prefs) */
@@ -756,6 +770,7 @@
 .zrp-md,
 .zrp-md .zrp-md-p,
 .zrp-md .zrp-md-li,
+.zrp-md .zrp-md-th,
 .zrp-md .zrp-md-td,
 .zrp-md .zrp-md-quote {
   overflow-wrap: anywhere;

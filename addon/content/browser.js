@@ -1,9 +1,43 @@
-/* On-demand browser startup. Never closes processes or changes browser profiles. */
+/* URL and launch helpers shared by the add-on and its preferences pane. */
 (function (root) {
   'use strict';
   const OCCLUSION_SWITCH = '--disable-backgrounding-occluded-windows';
   const HOSTS = new Set(['gemini.google.com', 'aistudio.google.com', 'chatgpt.com',
     'chat.deepseek.com', 'www.kimi.com', 'kimi.moonshot.cn', 'claude.ai']);
+
+  // Keep connection probes and direct requests on the same protocol and route.
+  function resolveAPIEndpoint(baseUrl, protocol = 'auto') {
+    const source = String(baseUrl || '').trim();
+    if (!/^https?:\/\/[^/?#]/i.test(source) || /[\s\\]/.test(source)) return null;
+    let url;
+    try { url = new URL(source); } catch (_) { return null; }
+    if (!url.hostname || url.username || url.password) return null;
+    let path = url.pathname.replace(/\/+$/, '');
+    let selected = String(protocol).trim().toLowerCase();
+    if (selected !== 'anthropic' && selected !== 'openai') {
+      selected = /(?:^|\.)anthropic\.com$/i.test(url.hostname)
+        || /\/anthropic(?:\/|$)/i.test(path) || /\/messages$/i.test(path)
+        ? 'anthropic' : 'openai';
+    }
+    const suffix = selected === 'anthropic' ? '/messages' : '/chat/completions';
+    if (!path.toLowerCase().endsWith(suffix)) {
+      // Gateways may expose a dotted version or a compatibility route such as /v1beta/openai.
+      if (!/\/v\d+(?:\.\d+)*(?:(?:alpha|beta|rc)\d*)?(?:\/openai)?$/i.test(path)) path += '/v1';
+      path += suffix;
+    }
+    url.pathname = path;
+    return { protocol: selected, url: url.href };
+  }
+
+  function apiHeaders(protocol, apiKey) {
+    const headers = { 'Content-Type': 'application/json' };
+    if (protocol === 'anthropic') headers['anthropic-version'] = '2023-06-01';
+    if (apiKey) {
+      headers.Authorization = 'Bearer ' + apiKey;
+      if (protocol === 'anthropic') headers['x-api-key'] = apiKey;
+    }
+    return headers;
+  }
 
   function normalizeExecutablePath(value, windows) {
     let path = String(value || '').trim();
@@ -12,7 +46,7 @@
     if (!absolute || /[\x00-\x1f"]/.test(path) || (windows && !/\.exe$/i.test(path))) {
       throw new Error(windows ? '请填写浏览器 .exe 的绝对路径，不要附带启动参数。' : '请填写浏览器可执行文件的绝对路径，不要选择 .app 目录或附带启动参数。');
     }
-    return path;
+    return windows ? path.replace(/\//g, '\\') : path;
   }
 
   function createLauncher(adapter) {
@@ -77,7 +111,7 @@
     }
     return { open, destroy() { alive = false; } };
   }
-  const api = { createLauncher, normalizeExecutablePath };
+  const api = { createLauncher, normalizeExecutablePath, resolveAPIEndpoint, apiHeaders };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.ZoteroResearchBrowser = api;
 })(globalThis);

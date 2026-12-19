@@ -10,6 +10,7 @@ input PDF.
 
 from __future__ import annotations
 
+import glob
 import json
 import math
 import os
@@ -26,9 +27,10 @@ from typing import Any
 import pymupdf
 
 from .models import PdfPage
+from .pdf import PdfExtractionError
 
 
-class MinerUParserError(RuntimeError):
+class MinerUParserError(PdfExtractionError):
     """Raised when the local MinerU process or its structured output is unusable."""
 
 
@@ -55,9 +57,15 @@ class MinerUParser:
         if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
             raise ValueError("MinerU timeout_seconds must be a finite positive number")
 
+        # Bind paths before the CLI switches to its private output directory.
+        # A bare command such as "mineru" still uses the normal executable search.
+        if isinstance(executable, Path) or os.path.dirname(executable_value):
+            executable_value = str(Path(executable_value).expanduser().absolute())
         self._executable = executable_value
         self._model_path = (
-            Path(model_path).expanduser().resolve() if model_path is not None else None
+            Path(model_path).expanduser().resolve()
+            if model_path is not None and str(model_path).strip()
+            else None
         )
         self._timeout_seconds = timeout_seconds
 
@@ -243,6 +251,20 @@ def _run_cli(command: list[str], *, cwd: Path, env: dict[str, str], timeout: flo
         start_new_session=True,
     )
     try:
+        if sys.platform != "linux":
+            return process.wait(timeout=timeout)
+
+        # Keep the exited session leader waitable so its PID cannot be reused
+        # for another process group while we stop any remaining workers.
+        deadline = time.monotonic() + timeout
+        flags = os.WEXITED | os.WNOWAIT | os.WNOHANG
+        while os.waitid(os.P_PID, process.pid, flags) is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(command, timeout)
+            time.sleep(min(remaining, 0.05))
+    except ChildProcessError:
+        # Already reaped (e.g. SIGCHLD ignored). The group ID is no longer safe.
         return process.wait(timeout=timeout)
     except BaseException as exc:
         # The session leader's PID is the private group ID. Signal it before
@@ -259,6 +281,13 @@ def _run_cli(command: list[str], *, cwd: Path, env: dict[str, str], timeout: flo
             with suppress(OSError, subprocess.TimeoutExpired):
                 process.wait(timeout=5)
         raise
+
+    try:
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+    finally:
+        returncode = process.wait()
+    return returncode
 
 
 def _run_mineru(command: list[str], environment: dict[str, str], timeout_seconds: float) -> None:
@@ -288,7 +317,9 @@ def _run_mineru(command: list[str], environment: dict[str, str], timeout_seconds
 def _find_content_list(output_directory: Path, document_stem: str) -> Path:
     expected_name = f"{document_stem}_content_list.json"
     exact_matches = [
-        candidate for candidate in output_directory.rglob(expected_name) if candidate.is_file()
+        candidate
+        for candidate in output_directory.rglob(glob.escape(expected_name))
+        if candidate.is_file()
     ]
     if len(exact_matches) == 1:
         return exact_matches[0]

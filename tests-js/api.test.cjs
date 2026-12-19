@@ -128,6 +128,7 @@ function runtime({ protocol = 'openai', baseUrl, model = 'test-model', apiKey = 
   const sandbox = {
     Zotero,
     console,
+    URL,
     TextEncoder,
     TextDecoder,
     AbortController,
@@ -227,6 +228,18 @@ test('OpenAI /v1 base URLs are not duplicated and UTF-8 SSE chunks are parsed', 
   await h.stop();
 });
 
+test('inline reasoning responses preserve the distinction between absent and empty reasoning fields', async () => {
+  for (const metadata of [{}, { reasoning_content: '' }]) {
+    const delta = { ...metadata, content: '<think>inner</think>answer' };
+    const response = streamResponse(['data: ' + JSON.stringify({ choices: [{ delta }] }) + '\n\ndata: [DONE]\n\n']);
+    const h = runtime({ fetchImpl: async () => response });
+    try {
+      const result = await (await h.start()).callModelAPI({ messages: [] });
+      assert.equal(result.thinking, metadata.reasoning_content);
+    } finally { await h.stop(); }
+  }
+});
+
 test('SSE keeps a CRLF split across chunks and joins multi-line data fields', async () => {
   const response = streamResponse([
     'data: {"choices":[\r',
@@ -284,6 +297,54 @@ test('auto protocol recognizes Anthropic official and complete messages URLs', a
     assert.equal(calls[0], expected);
     await h.stop();
   }
+});
+
+test('direct API routing preserves versioned gateways and ignores protocol hints in query strings', async t => {
+  const calls = [];
+  const h = runtime({ protocol: 'auto', apiKey: '', fetchImpl: async (url, options) => {
+    calls.push({ url, headers: options.headers });
+    return streamResponse(['data: [DONE]\n\n']);
+  } });
+  const adapter = await h.start();
+  t.after(() => h.stop());
+  const host = 'https://gateway.example.test';
+  for (const [input, expected, protocol] of [
+    ['/v1beta/openai/', '/v1beta/openai/chat/completions', 'openai'],
+    ['/v2.0?api-version=1', '/v2.0/chat/completions?api-version=1', 'openai'],
+    ['/anthropic?foo=1', '/anthropic/v1/messages?foo=1', 'anthropic'],
+    ['/v2/messages/?foo=1', '/v2/messages?foo=1', 'anthropic'],
+    ['/gateway?redirect=/anthropic/v1', '/gateway/v1/chat/completions?redirect=/anthropic/v1', 'openai'],
+  ]) {
+    h.values.set('researchAssistant.apiBaseUrl', host + input);
+    assert.equal(adapter.getAPIConfig().protocol, protocol);
+    await adapter.callModelAPI({ messages: [{ role: 'user', content: 'hello' }] });
+    const { url, headers } = calls.at(-1);
+    assert.equal(url, host + expected);
+    assert.equal('Authorization' in headers, false);
+    assert.equal('x-api-key' in headers, false);
+    assert.equal('anthropic-version' in headers, protocol === 'anthropic');
+  }
+});
+
+test('an invalid stored API URL is rejected before sending any messages', async t => {
+  let sent = false;
+  const h = runtime({ baseUrl: 'file:///tmp', fetchImpl: async () => { sent = true; } });
+  const adapter = await h.start();
+  t.after(() => h.stop());
+  await assert.rejects(adapter.callModelAPI({ messages: [] }), /Base URL/);
+  assert.equal(sent, false);
+});
+
+test('keyless Anthropic requests omit both authentication headers', async t => {
+  let headers;
+  const h = runtime({ protocol: 'anthropic', apiKey: ' ', fetchImpl: async (_, options) => {
+    headers = options.headers;
+    return streamResponse(['data: {"type":"message_stop"}\n\n']);
+  } });
+  const adapter = await h.start();
+  t.after(() => h.stop());
+  await adapter.callModelAPI({ messages: [] });
+  assert.deepEqual(Object.keys(headers).sort(), ['Content-Type', 'anthropic-version']);
 });
 
 test('non-stream OpenAI JSON responses remain compatible when a gateway ignores stream:true', async () => {
@@ -380,6 +441,26 @@ test('external cancellation aborts a pending stream and cancels its reader', asy
   assert.ok(response.stats.cancelled >= 1);
   assert.equal(response.stats.released, 1);
   await h.stop();
+});
+
+test('cancellation handles late read, text and json rejections without unhandled promises', async () => {
+  for (const method of ['read', 'text', 'json']) {
+    const controller = new AbortController();
+    let rejectRead;
+    const read = () => new Promise((_, reject) => { rejectRead = reject; });
+    const response = method === 'read'
+      ? { body: { getReader: () => ({ read, cancel: async () => { throw new Error('cancel failed'); } }) } }
+      : { [method]: read };
+    const h = runtime({ fetchImpl: async () => ({ ok: true, ...response }) });
+    const adapter = await h.start();
+    const request = adapter.callModelAPI({ messages: [], signal: controller.signal });
+    await new Promise(resolve => setImmediate(resolve));
+    controller.abort();
+    await assert.rejects(request);
+    rejectRead(new Error('late failure'));
+    await new Promise(resolve => setImmediate(resolve));
+    await h.stop();
+  }
 });
 
 test('the internal timeout aborts a stalled stream and reports a timeout', async () => {

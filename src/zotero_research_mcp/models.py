@@ -13,6 +13,10 @@ ITEM_KEY_FULLMATCH = re.compile(rf"[{ITEM_KEY_ALPHABET}]{{8}}")
 ITEM_KEY_PATTERN = rf"^[{ITEM_KEY_ALPHABET}]{{8}}$"
 
 
+class RequestValidationError(ValueError):
+    """A caller-correctable error with a fixed, safe message for MCP clients."""
+
+
 class ZoteroStatus(BaseModel):
     """Observed read capabilities of the running Zotero instance."""
 

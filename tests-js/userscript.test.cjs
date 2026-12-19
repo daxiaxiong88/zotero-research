@@ -47,6 +47,142 @@ function setup(url = 'https://gemini.google.com/app', html = '<!doctype html><bo
   return dom.window.__ZRA_TEST__;
 }
 
+test('failure wins over an in-flight snapshot, cancels completion and frees the next poll', async t => {
+  const { connector: c, window } = setup();
+  t.after(() => window.close());
+  const requests = [];
+  c.isRunning = c.isConnected = c.supportsOrderedUpdates = true;
+  c.currentTaskId = 'first';
+  c.accumulatedText = 'partial';
+  c.hasLock = () => true;
+  let cancelled = 0;
+  c.cancelGeminiCompletion = () => { cancelled++; };
+  window.GM_xmlhttpRequest = req => {
+    req.payload = JSON.parse(req.data);
+    requests.push(req);
+    return { abort() { req.aborted = true; } };
+  };
+  const progress = c.performUpdate();
+  const failure = c.reportFailure('interrupted');
+  c.onNewData('spurious completion', true, 'network');
+  reply(requests[1], { ok: true });
+  await failure;
+  reply(requests[0], { ok: true });
+  await progress;
+  assert.equal(c.isSendingUpdate, false);
+  assert.equal(c.currentTaskId, null);
+  assert.equal(requests[0].aborted, true);
+  assert.equal(cancelled, 1);
+  const updates = requests.map(req => req.payload).filter(p => p.action === 'update');
+  assert.equal(updates.length, 2);
+  assert.equal(updates[1].updateSequence, 2);
+  assert.equal(updates[1].failed, 'interrupted');
+  assert.equal(updates[1].text, 'partial');
+  void c.startPolling();
+  assert.equal(requests.at(-1).payload.action, 'poll');
+});
+
+test('empty polls and repeated offers yield to a cancellable delay', async t => {
+  const { connector: c, window } = setup();
+  t.after(() => window.close());
+  c.startConnection = () => {};
+  c.isRunning = c.isConnected = true;
+  c.hasLock = () => true;
+  for (const result of [{}, { offer: 'same' }]) {
+    let count = 0;
+    window.GM_xmlhttpRequest = req => {
+      count++;
+      queueMicrotask(() => reply(req, count < 4 ? result : { task: { id: 'overrun' } }));
+      return { abort() {} };
+    };
+    c.executeTask = task => { c.currentTaskId = task.id; };
+    await c.startPolling();
+    await settleBrowser();
+    assert.equal(count, result.offer ? 2 : 1);
+    assert.ok(c.pollDelayTimer);
+    c.killPoll();
+    assert.equal(c.pollDelayTimer, null);
+  }
+});
+
+test('a permanent relay rejection ends the task without retrying the same invalid snapshot', async t => {
+  for (const error of ['INVALID_SEQUENCE', 'TEXT_TOO_LONG']) {
+    const { connector: c, window } = setup();
+    t.after(() => window.close());
+    c.isRunning = c.isConnected = c.supportsOrderedUpdates = true;
+    c.currentTaskId = 'rejected';
+    c.accumulatedText = 'received text';
+    const payloads = [];
+    window.GM_xmlhttpRequest = req => {
+      payloads.push(JSON.parse(req.data));
+      queueMicrotask(() => reply(req, payloads.length === 1 ? { error } : { ok: true }));
+      return { abort() {} };
+    };
+    await c.performUpdate();
+    await settleBrowser();
+    assert.equal(c.currentTaskId, null);
+    assert.ok(payloads.at(-1).failed);
+    assert.ok(payloads.length <= 2);
+    assert.ok(!c.cancelUpdateRetry);
+  }
+});
+
+test('an expired heartbeat reconnects and a recoverable empty one resamples the page', async t => {
+  const { connector: c, window } = setup();
+  t.after(() => window.close());
+  c.startConnection = () => {};
+  c.isRunning = c.isConnected = c.supportsHeartbeat = true;
+  c.currentTaskId = 'frozen';
+  let connections = 0, samples = 0;
+  c.handshake = () => { connections++; };
+  c.sampleGeminiAnswer = () => { samples++; };
+  const results = [{ ok: true, complete: true, recoverable: true }, { error: 'SESSION_EXPIRED' }];
+  window.GM_xmlhttpRequest = req => {
+    queueMicrotask(() => reply(req, results.shift()));
+    return { abort() {} };
+  };
+  await c.sendHeartbeat();
+  await c.sendHeartbeat();
+  assert.equal(samples, 1);
+  assert.equal(connections, 1);
+});
+
+test('ChatGPT DOM prefix cannot regress a network answer and a later network delta can catch up', t => {
+  const { connector: c, window } = setup('https://chatgpt.com/');
+  t.after(() => window.close());
+  c.isRunning = c.isSendingUpdate = true;
+  c.currentTaskId = 'race';
+  c.onNewData('first sentence. second sentence.', false, 'network');
+  c.onNewData('first sentence.', false, 'chatgpt-dom');
+  assert.equal(c.accumulatedText, 'first sentence. second sentence.');
+  c.onNewData('first sentence. second sentence. third', false, 'chatgpt-dom');
+  c.onNewData('first sentence. second sentence. third sentence.', false, 'network');
+  assert.equal(c.accumulatedText, 'first sentence. second sentence. third sentence.');
+  c.onNewData('correct', false, 'network');
+  c.onNewData('correct plus tentative content', false, 'chatgpt-dom');
+  c.onNewData('cor', true, 'network');
+  assert.equal(c.accumulatedText, 'cor', 'an authoritative final replace must win');
+});
+
+test('an unacknowledged failure is never sent as success or retried as a second question', async t => {
+  const { connector: c, window } = setup();
+  t.after(() => window.close());
+  c.isRunning = true;
+  c.currentTaskId = 'failed-file';
+  const updates = [];
+  window.GM_xmlhttpRequest = request => {
+    updates.push(JSON.parse(request.data));
+    queueMicrotask(() => reply(request, {}));
+    return { abort() {} };
+  };
+  await c.reportFailure('upload interrupted');
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].failed, 'upload interrupted');
+  assert.equal(c.currentTaskId, null);
+  assert.equal(c.isSendingUpdate, false);
+  assert.ok(!c.cancelUpdateRetry);
+});
+
 test('siteConfig routes each supported host', () => {
   const cases = [
     ['https://gemini.google.com/app', 'Gemini'],
@@ -112,6 +248,21 @@ test('ChatGPT compact root snapshots and inherited append paths preserve every f
   assert.equal(parsed.text, '第一段\n公式：\\[x=1\\]\n最后的结论。');
   assert.equal(parsed.done, true);
   api.window.close();
+});
+
+test('ChatGPT DOM export preserves list starts, backticks and unique nested table content', t => {
+  const { connector: c, window } = setup('https://chatgpt.com/');
+  t.after(() => window.close());
+  c.currentTaskId = 'export';
+  c.isRunning = c.isSendingUpdate = true;
+  c.captureChatGPTTurn();
+  window.document.body.innerHTML = '<div data-message-author-role="user">question</div>'
+    + '<div data-message-author-role="assistant"><ol start="4"><li>one</li><li>two</li></ol>'
+    + '<p><code>a`b</code></p><table><tr><td>x</td><td>outer<table><tr><td>inner</td></tr></table></td></tr></table></div>';
+  c.sampleChatGPTAnswer();
+  assert.match(c.accumulatedText, /4\. one\n5\. two/);
+  assert.ok(c.accumulatedText.includes('``a`b``'));
+  assert.equal(c.accumulatedText.split('inner').length, 2);
 });
 
 test('ChatGPT final DOM is bound to the new turn and preserves math without duplicated glyphs', async (t) => {
@@ -1222,6 +1373,36 @@ for (const [site, url, user, assistant] of [
   });
 }
 
+test('manual recovery ignores edits to an old question and code header copy buttons', t => {
+  const { connector: c, window } = setup('https://chat.deepseek.com/',
+    '<main><div data-um-id="a">old</div><div class="ds-markdown">old reply</div></main>');
+  t.after(() => window.close());
+  const main = window.document.querySelector('main');
+  const turn = { baseline: c.captureBaseline(c.config.input.message) };
+  main.firstElementChild.append(' edited');
+  assert.equal(c.manualAnswer(turn), null);
+  main.insertAdjacentHTML('beforeend', '<div data-um-id="b">new</div>'
+    + '<div class="ds-markdown"><header><button>Copy</button></header><pre>partial</pre></div>');
+  assert.equal(c.manualAnswer(turn).isDone, false);
+  main.insertAdjacentHTML('beforeend', '<button aria-label="Copy response"></button>');
+  assert.equal(c.manualAnswer(turn).isDone, true);
+});
+
+test('AI Studio manual completion stays with its model turn', t => {
+  const { connector: c, window } = setup('https://aistudio.google.com/prompts/new_chat', '<main></main>');
+  t.after(() => window.close());
+  const turn = { baseline: c.captureBaseline(c.config.input.message) };
+  const main = window.document.querySelector('main');
+  main.innerHTML = '<ms-chat-turn data-role="user">question</ms-chat-turn>'
+    + '<ms-chat-turn data-role="model">partial<header><button>复制</button></header><pre>code</pre></ms-chat-turn>'
+    + '<section><button aria-label="Copy response"></button></section>';
+  assert.equal(c.manualAnswer(turn).isDone, false);
+  main.querySelector('header').remove();
+  assert.equal(c.manualAnswer(turn).isDone, false);
+  main.querySelector('[data-role="model"]').insertAdjacentHTML('beforeend', '<button aria-label="复制回答"></button>');
+  assert.equal(c.manualAnswer(turn).isDone, true);
+});
+
 test('an old stop button outside the composer cannot acknowledge the new DeepSeek prompt', async t => {
   const { connector: c, window } = setup('https://chat.deepseek.com/', '<main><button aria-label="Stop generating">Stop</button></main>'
     + '<form><textarea>question</textarea><button type="button" id="submit">Send</button></form>');
@@ -1412,6 +1593,71 @@ test('Gemini terminal frame completes authoritative DOM without copy controls or
   assert.equal(c.accumulatedText, '完整正文，含最终结论。');
 });
 
+test('a pairing challenge is shown until local approval without exposing device credentials', async t => {
+  const store = require('../addon/content/relay.js').createRelayStore({ pairing: {
+    read: () => trusted, write: value => { trusted = value; }, hash: value => value, code: () => 'A3C7B841',
+  } });
+  let trusted = '';
+  const h = browserHarness({ respond(req) {
+    if (req.payload.action === 'connect') reply(req, store.connect(req.payload));
+  } });
+  t.after(() => { store.destroy(); h.dom.window.close(); });
+  await settleBrowser();
+  const c = h.dom.window.__ZRA_TEST__.connector;
+  assert.equal(c.isConnected, false);
+  assert.equal(h.requests.length, 1);
+  const token = h.requests[0].payload.pairingToken;
+  assert.match(token, /^[a-f0-9]{64}$/);
+  assert.notEqual(token, h.requests[0].payload.sessionSecret);
+  assert.match(h.dom.window.document.querySelector('#zra-relay-status').textContent, /A3C7B841/);
+  assert.equal(store.approvePairing('A3C7B841'), true);
+  await c.handshake();
+  assert.equal(c.isConnected, true);
+  assert.equal(h.requests[1].payload.pairingToken, token);
+  assert.equal(h.requests.at(-1).payload.action, 'poll');
+  assert.equal(h.requests.at(-1).payload.pairingToken, undefined);
+  assert.equal(JSON.stringify(c.diagnosticReport()).includes(token), false);
+  assert.equal(h.dom.window.document.body.textContent.includes(token), false);
+});
+
+test('an expired lock cannot claim work, and a cancelled navigation keeps the page connected', async t => {
+  const h = browserHarness({ respond(req) {
+    if (req.payload.action === 'connect') reply(req, { status: 'connected' });
+  } });
+  t.after(() => h.dom.window.close());
+  await settleBrowser();
+  const c = h.dom.window.__ZRA_TEST__.connector;
+  h.dom.window.dispatchEvent(new h.dom.window.Event('beforeunload'));
+  assert.ok(c.isConnected);
+  h.values.set('zra_relay_lock', JSON.stringify({ ...c.getLock(), expiresAt: Date.now() - 1 }));
+  assert.equal(c.hasLock(), false);
+  assert.equal(c.acquireLock(), true);
+  h.dom.window.dispatchEvent(new h.dom.window.Event('pagehide'));
+  assert.equal(c.isConnected, false);
+});
+
+test('diagnostics evict earlier runtimes first when the combined snapshot is too large', () => {
+  const { connector: c, window } = setup();
+  const key = 'zra-diagnostic-trace-v1';
+  window.sessionStorage.setItem(key, JSON.stringify([{ runtime: { id: 'older' }, padding: 'x'.repeat(47400) }]));
+  c.lastTask = { id: 'current', timeline: [], padding: 'y'.repeat(2000) };
+  c.recordDiagnostic('current-task');
+  assert.equal(JSON.parse(window.sessionStorage.getItem(key))[0].lastTask.id, 'current');
+  assert.equal(c.traceStorageAvailable, true);
+});
+
+test('a thinking-only stream keeps the manual DOM fallback available', () => {
+  const { connector: c } = setup('https://chat.deepseek.com/');
+  c.currentTaskId = 'deepseek';
+  c.isRunning = c.isSendingUpdate = true;
+  c.domWatchInterval = 999;
+  c.manualDomTick = () => {};
+  c.onNewData('<think>still reasoning</think>', false, 'network');
+  assert.equal(c.domWatchInterval, 999);
+  c.onNewData('final answer', true, 'dom');
+  assert.equal(c.accumulatedText, 'final answer');
+});
+
 test('automatic browser handshake passes the Zotero 10 request gate', async (t) => {
   const h = browserHarness({ respond(req) {
     // Zotero's RequestHandler cancels browser requests without this protocol header.
@@ -1576,6 +1822,7 @@ test('diagnostic task-poll evidence is not overwritten by subsequent empty polls
   c.executeTask = () => {};
   reply(h.requests.at(-1), { task: { id: 'received-without-execution', messages: [] } });
   await settleBrowser();
+  void c.startPolling();
   reply(h.requests.at(-1), {});
   await settleBrowser();
   const trace = c.diagnosticReport().recentRuntimes[0];
@@ -1838,6 +2085,77 @@ test('投递图片后通过附件 aria 标签确认，无需特定类名', async
   dom.window.close();
 });
 
+test('image picker rejects incompatible, disabled, busy and unrelated inputs', t => {
+  const { connector: c, window } = setup('https://chatgpt.com/', '<div id="composer"><aside><input type="file" accept="image/*"></aside>'
+    + '<form id="draft"><textarea id="prompt-textarea"></textarea><input type="file" accept=".pdf">'
+    + '<input type="file" disabled accept="image/png"><fieldset disabled><input type="file"></fieldset>'
+    + '<input type="file" aria-disabled="true"><input type="file" id="busy"></form>'
+    + '</div><input type="file" hidden form="draft" accept=".png" id="owned">');
+  t.after(() => window.close());
+  const doc = window.document;
+  Object.defineProperty(doc.querySelector('#busy'), 'files', { value: [{}] });
+  assert.equal(c.pickFileInput(), doc.querySelector('#owned'));
+  doc.querySelector('#owned').accept = 'image/jpeg';
+  assert.equal(c.pickFileInput(), null);
+});
+
+test('cancelled image registration is not an acceptance or a retry', async t => {
+  const { connector: c, window } = setup('https://chatgpt.com/', '<form><textarea id="prompt-textarea"></textarea></form>');
+  t.after(() => window.close());
+  c.currentTaskId = 'image'; c.isRunning = true;
+  c.waitForValue = async check => { c.isRunning = false; return check(); };
+  assert.equal(await c.waitRegistered(c.attachmentSnapshot(), 50), false);
+  c.isRunning = true;
+  await assert.rejects(c.deliverImages([{ data: 'aQ==', mediaType: 'image/png' }]), /取消/);
+  assert.equal(c.lastUpload.attempts.length, 1);
+  assert.equal(c.lastUpload.attempts[0].accepted, false);
+});
+
+test('image dispatch propagates a conversation switch before trying any other channel', async t => {
+  const { connector: c, window } = setup('https://chatgpt.com/c/first', '<form><textarea id="prompt-textarea"></textarea></form>');
+  t.after(() => window.close());
+  c.currentTaskId = 'image'; c.isRunning = true; c.taskRoute = c.liveRoute();
+  const editor = window.document.querySelector('textarea');
+  editor.onfocus = () => window.history.pushState({}, '', '/c/second');
+  const events = [];
+  for (const type of ['paste', 'dragenter', 'drop']) editor.addEventListener(type, () => events.push(type));
+  await assert.rejects(c.deliverImages([{ data: 'aQ==', mediaType: 'image/png' }]), /切换对话/);
+  assert.deepEqual(events, []);
+});
+
+test('mixed upload follows the same local screenshot to a CDN, never a replacement thumbnail', async t => {
+  const { connector: c, window } = setup('https://chatgpt.com/', '<form><textarea id="prompt-textarea"></textarea></form>');
+  t.after(() => window.close());
+  const editor = window.document.querySelector('textarea');
+  const img = window.document.createElement('img');
+  editor.addEventListener('paste', () => { img.src = 'blob:screenshot'; editor.after(img); });
+  c.waitAttachmentsReady = async () => {};
+  const receipt = await c.deliverImages([{ data: 'aQ==', mediaType: 'image/png' }], true);
+  img.src = 'https://cdn.example/screenshot.png';
+  assert.equal(receipt(), 'ready');
+  const replacement = img.cloneNode();
+  replacement.src = 'https://cdn.example/pdf.png';
+  img.replaceWith(replacement);
+  assert.match(receipt(), /截图附件已消失/);
+});
+
+test('image readiness checks visible upload status, not paper excerpts or hidden progress', async t => {
+  const { connector: c, window } = setup('https://chatgpt.com/', '<form><textarea id="prompt-textarea"></textarea></form>');
+  t.after(() => window.close());
+  const before = c.attachmentSnapshot();
+  window.document.querySelector('form').insertAdjacentHTML('beforeend', '<div class="attachment">'
+    + '<span>Signal processing and scanning</span><span>论文提到了上传失败的原因</span>'
+    + '<progress hidden></progress><div style="display:none"><span role="progressbar"></span></div></div>');
+  let now = 1000;
+  window.Date.now = () => now;
+  c.waitForValue = async check => { const first = check(); now += 1000; return first || check(); };
+  await c.waitAttachmentsReady(before, c.currentTaskId);
+  window.document.querySelector('progress').hidden = false;
+  await assert.rejects(c.waitAttachmentsReady(before, c.currentTaskId), /仍未完成/);
+  window.document.querySelector('progress').outerHTML = '<span role="alert">Image upload failed. Try again.</span>';
+  await assert.rejects(c.waitAttachmentsReady(before, c.currentTaskId), /上传失败/);
+});
+
 test('图片确认忽略 body 和 composer 的 class 动画变动', async () => {
   const api = setup(
     'https://gemini.google.com/app',
@@ -1846,12 +2164,10 @@ test('图片确认忽略 body 和 composer 的 class 动画变动', async () => 
   const connector = api.connector;
   const body = api.window.document.body;
   const composer = api.window.document.getElementById('composer');
-  const signal = connector.startMutationWatch();
+  const before = connector.attachmentSnapshot();
   body.classList.add('page-animation');
   composer.classList.add('upload-animation');
-  await new Promise((resolve) => api.window.setTimeout(resolve, 0));
-  assert.equal(signal(), false, 'class-only animation is not an upload acknowledgement');
-  signal.stop();
+  assert.equal(connector.registeredSince(before), false, 'class-only animation is not an upload acknowledgement');
   api.window.close();
 });
 
@@ -1865,17 +2181,14 @@ test('body-scoped 图片确认忽略无关段落和图片 src 变化，只接受
   const body = api.window.document.body;
   const unrelated = api.window.document.getElementById('unrelated');
   const other = api.window.document.getElementById('other');
-  const signal = connector.startMutationWatch();
+  const before = connector.attachmentSnapshot();
   unrelated.appendChild(api.window.document.createElement('p'));
   other.setAttribute('src', 'blob:changed');
-  await new Promise((resolve) => api.window.setTimeout(resolve, 0));
-  assert.equal(signal(), false, 'unrelated body mutations are not upload confirmation');
+  assert.equal(connector.registeredSince(before), false, 'unrelated body mutations are not upload confirmation');
   const attachment = api.window.document.createElement('div');
   attachment.className = 'attachment-preview';
   body.appendChild(attachment);
-  await new Promise((resolve) => api.window.setTimeout(resolve, 0));
-  assert.equal(signal(), true, 'attachment-like body node confirms upload');
-  signal.stop();
+  assert.equal(connector.registeredSince(before), true, 'attachment-like body node confirms upload');
   api.window.close();
 });
 
@@ -1885,15 +2198,10 @@ test('attachment snapshot stays inside the composer instead of accepting unrelat
   t.after(() => api.window.close());
   const connector = api.connector;
   const before = connector.attachmentSnapshot();
-  const signal = connector.startMutationWatch();
-  t.after(() => signal.stop());
   const unrelated = api.window.document.createElement('img');
   unrelated.src = 'blob:unrelated-history-preview';
   api.window.document.querySelector('aside').appendChild(unrelated);
-  await new Promise(resolve => api.window.setTimeout(resolve, 0));
-  assert.equal(signal(), false);
-  assert.equal(connector.registeredSince(before), false,
-    'the snapshot fallback must not bypass the scoped mutation observer');
+  assert.equal(connector.registeredSince(before), false);
   const attachment = api.window.document.createElement('img');
   attachment.src = 'blob:new-composer-attachment';
   api.window.document.querySelector('form').appendChild(attachment);
@@ -2017,6 +2325,29 @@ for (const effect of ['outside-stop-before', 'outside-stop-after', 'input-cleare
   });
 }
 
+test('Gemini ignores edited and remounted history before a genuine new turn', t => {
+  const { connector: c, window } = setup(undefined, '<main><user-query data-turn-id="old">history</user-query>'
+    + '<model-response><message-content>stale</message-content></model-response></main>');
+  t.after(() => window.close());
+  c.isRunning = true; c.isSendingUpdate = true; c.currentTaskId = 'pending'; c.lastTask = {};
+  c.captureGeminiTurn();
+  c.manualBaseline = c.captureBaseline(c.config.input.message);
+  const main = window.document.querySelector('main');
+  main.firstElementChild.append(' updated');
+  c.sampleGeminiAnswer();
+  assert.ok(c.manualBaseline);
+  main.innerHTML = main.innerHTML;
+  c.sampleGeminiAnswer();
+  assert.equal(c.accumulatedText, '');
+  c.manualBaseline = null;
+  c.sampleGeminiAnswer();
+  assert.equal(c.accumulatedText, '');
+  main.insertAdjacentHTML('beforeend', '<user-query data-turn-id="new">question</user-query>'
+    + '<model-response><message-content>current</message-content></model-response>');
+  c.sampleGeminiAnswer();
+  assert.equal(c.accumulatedText, 'current');
+});
+
 test('Gemini send baseline counts each nested user turn once', (t) => {
   const api = setup('https://gemini.google.com/app', '<body><main><user-query><user-query-content>旧问题</user-query-content></user-query></main></body>');
   t.after(() => api.window.close());
@@ -2101,6 +2432,23 @@ for (const tree of ['light', 'shadow']) {
     assert.equal(c.lastTask.send.acknowledgement, 'new-user-turn');
   });
 }
+
+test('a send button repurposed for stopping dictation cannot be clicked or acknowledge a send', async t => {
+  const { connector: c, window } = setup(undefined, '<form><rich-textarea><div class="textarea">question</div></rich-textarea>'
+    + '<button type="button" class="send-button">Send</button></form>');
+  t.after(() => window.close());
+  c.currentTaskId = 'mic'; c.isRunning = true;
+  window.Element.prototype.getBoundingClientRect = () => ({ width: 80, height: 30 });
+  const button = window.document.querySelector('button');
+  let clicks = 0;
+  button.onmouseup = () => button.setAttribute('aria-label', 'Stop recording');
+  button.onclick = () => clicks++;
+  c.waitForValue = async check => check();
+  c.notifySidebar = async () => {};
+  await assert.rejects(c.handleSend(c.config.input.send, c.config.input.message), /发送按钮已切换/);
+  assert.equal(c.composerStreaming(), false);
+  assert.equal(clicks, 0);
+});
 
 test('Gemini does not click a native send button that turns into Stop on mouseup', async t => {
   const api = setup(undefined, '<form><rich-textarea><div class="textarea">问题</div></rich-textarea>'
@@ -2294,6 +2642,47 @@ test('Gemini commits text through the editor paste transaction before sending', 
   assert.equal(pastes, 1, 'Gemini must receive one editor transaction instead of only a textContent mutation');
   assert.equal(input.classList.contains('ql-blank'), false);
   assert.equal(api.window.document.querySelector('button').disabled, false);
+});
+
+test('Gemini fallback verifies the entire prompt and never repeats an unhandled paste', async t => {
+  const { connector: c, window } = setup(undefined, '<rich-textarea><div class="textarea" contenteditable="true"></div></rich-textarea>');
+  t.after(() => window.close());
+  const editor = window.document.querySelector('.textarea');
+  editor.getBoundingClientRect = () => ({ width: 100 });
+  window.DataTransfer = class { setData() {} };
+  let pastes = 0;
+  editor.addEventListener('paste', () => pastes++);
+  window.document.execCommand = () => { editor.textContent = 'partial'; return true; };
+  c.waitForValue = async check => check();
+  assert.equal(await c.fillInput(c.config.input.text, 'whole prompt'), false);
+  editor.textContent = '';
+  window.document.execCommand = () => false;
+  assert.equal(await c.refillByReplace(c.config.input.text, 'whole prompt'), true);
+  assert.equal(pastes, 1);
+  assert.equal(editor.textContent, 'whole prompt');
+});
+
+test('Kimi selects the editor contents for one plain text paste', async t => {
+  const { connector: c, window } = setup('https://www.kimi.com/', '<div contenteditable="true">previous</div>');
+  t.after(() => window.close());
+  const editor = window.document.querySelector('div');
+  editor.getBoundingClientRect = () => ({ width: 100 });
+  window.DataTransfer = class { setData() {} };
+  const selected = [];
+  editor.addEventListener('paste', () => { selected.push(String(window.getSelection())); editor.textContent = 'updated'; });
+  assert.equal(await c.fillInput(c.config.input.text, 'updated'), true);
+  assert.deepEqual(selected, ['previous']);
+});
+
+test('Claude fills literal paragraphs when the page forbids setting innerHTML', async t => {
+  const { connector: c, window } = setup('https://claude.ai/new', '<div contenteditable="true"></div>');
+  t.after(() => window.close());
+  const editor = window.document.querySelector('div');
+  editor.getBoundingClientRect = () => ({ width: 100 });
+  Object.defineProperty(editor, 'innerHTML', { set() { throw new Error('TrustedHTML required'); } });
+  assert.equal(await c.fillInput(c.config.input.text, 'a < b\n\n<img>'), true);
+  assert.deepEqual([...editor.children].map(p => p.textContent), ['a < b', '', '<img>']);
+  assert.equal(editor.querySelector('img'), null);
 });
 
 test('Gemini DOM text in a blank Quill model is not accepted as filled input', (t) => {
@@ -2834,6 +3223,42 @@ test('hidden Gemini delivers later snapshots and final text before the first pro
   assert.equal(requests.length, 4);
 });
 
+test('generation controls exclude speech, read-aloud and sharing even when the editor is absent', t => {
+  const { connector: c, window } = setup(undefined, '<button></button>');
+  t.after(() => window.close());
+  const button = window.document.querySelector('button');
+  for (const label of ['Stop recording', 'Stop sharing', '停止朗读', '终止录音', '停止共享']) {
+    button.setAttribute('aria-label', label);
+    button.innerHTML = '<mat-icon>stop</mat-icon>';
+    assert.equal(c.hasStreamingControl(), false, label);
+  }
+  button.textContent = '';
+  for (const label of ['Stop generating', 'Stop response', 'Cancel generation', '停止回答', '终止生成']) {
+    button.setAttribute('aria-label', label);
+    assert.equal(c.hasStreamingControl(), true, label);
+  }
+  button.setAttribute('aria-label', 'Stop');
+  assert.equal(c.hasStreamingControl(), false);
+  button.className = 'send-button';
+  assert.equal(c.hasStreamingControl(), true);
+});
+
+test('Gemini sees a decorative stop glyph through a labelled shadow host, respecting CSS visibility', t => {
+  const { connector: c, window } = setup(undefined, '<gem-icon-button class="send-button"></gem-icon-button>');
+  t.after(() => window.close());
+  const host = window.document.querySelector('gem-icon-button');
+  const root = host.attachShadow({ mode: 'open' });
+  root.innerHTML = '<button aria-label="Action"><mat-icon aria-hidden="true" fonticon="stop"></mat-icon></button>';
+  assert.equal(c.isStreamingStopControl(host), true);
+  assert.equal(c.hasStreamingControl(), true);
+  // jsdom caches computed styles across in-place shadow-tree edits.
+  root.querySelector('button').innerHTML = '<mat-icon style="display:none" aria-hidden="true" fonticon="stop"></mat-icon>';
+  assert.equal(c.hasStreamingControl(), false);
+  root.querySelector('button').innerHTML = '<mat-icon aria-hidden="true" fonticon="stop"></mat-icon>';
+  root.querySelector('button').setAttribute('aria-hidden', 'true');
+  assert.equal(c.hasStreamingControl(), false);
+});
+
 test('Gemini identifies visible stop glyphs and ignores hidden descendants', (t) => {
   const api = setup('https://gemini.google.com/app', '<body><button><span><mat-icon>stop</mat-icon></span></button></body>');
   t.after(() => api.window.close());
@@ -2914,6 +3339,20 @@ test('Gemini without Worker wakes via Zotero even when visible/occluded and fini
   assert.equal(updates.some(u => u.isDone && u.text === '网络最终正文。'), true);
 });
 
+test('a pending DOM tick stops sampling once the task is done', t => {
+  const { connector: c, window } = setup('https://chat.deepseek.com/');
+  t.after(() => window.close());
+  let tick, reads = 0;
+  window.setInterval = fn => { tick = fn; return 1; };
+  c.isRunning = true; c.currentTaskId = 'terminal';
+  c.manualAnswer = () => { reads++; return null; };
+  c.startDomWatcher(c.captureBaseline(c.config.input.message));
+  c.doneSignal = true;
+  tick();
+  assert.equal(reads, 1);
+  assert.equal(c.domWatchInterval, null);
+});
+
 test('DOM watcher trailing deadline captures final characters arriving within 150ms throttle window', async (t) => {
   const api = setup('https://gemini.google.com/app', '<body><main></main></body>');
   t.after(() => api.window.close());
@@ -2966,8 +3405,8 @@ test('blocked timer worker policy leaves the page default policy alone', (t) => 
 
 const paper = { type: 'file', name: '研究 (1).pdf', mediaType: 'application/pdf', data: 'JVBERi0xLjQ=' };
 
-function pdfFixture(t) {
-  const api = setup('https://chat.deepseek.com/', '<main><article></article></main><form>'
+function pdfFixture(t, url = 'https://chat.deepseek.com/') {
+  const api = setup(url, '<main><article></article></main><form>'
     + '<input type="file" accept=".pdf"><textarea></textarea><section id="cards"></section>'
     + '<button class="_52c986b" type="button">发送</button></form>');
   const { document } = api.window;
@@ -3097,6 +3536,75 @@ test('a second PDF in the task uses the same channel when a picker becomes avail
   assert.equal(h.log.sends, 1);
   assert.deepEqual(h.log.errors, []);
   assert.equal(h.connector.lastTask.pdfUpload.result, 'confirmed');
+});
+
+test('a retained picker keeps the first PDF while the next PDF is delivered once', async t => {
+  const h = pdfFixture(t);
+  const files = [];
+  h.fileInput.addEventListener('change', () => { files.push(h.fileInput.files[0]); h.card(); });
+  h.editor.addEventListener('drop', event => {
+    files.push(event.dataTransfer.files[0]);
+    h.card(files.at(-1).name);
+  });
+  await h.connector.executeTask({ id: 'picker-retained', messages: [paper, paper] });
+  assert.deepEqual(h.log.errors, []);
+  assert.equal(h.fileInput.files[0], files[0]);
+  assert.equal(new Set(files.map(f => f.name)).size, 2);
+  assert.equal(h.log.deliveries, 2);
+  assert.equal(h.log.sends, 1);
+});
+
+for (const removeOne of [false, true]) {
+  test('two same-name PDFs require two separate cards at Send, removeOne=' + removeOne, async t => {
+    const h = pdfFixture(t, 'https://chatgpt.com/');
+    h.editor.id = 'prompt-textarea';
+    const button = h.document.querySelector('button');
+    button.id = 'composer-submit-button';
+    h.fileInput.addEventListener('change', () => { h.card(); h.fileInput.files = []; });
+    if (removeOne) button.addEventListener('mouseup', () => h.cards.firstChild.remove());
+    button.addEventListener('click', () => button.setAttribute('aria-label', 'Stop generating'));
+    await h.connector.executeTask({ id: 'same-name', messages: [paper, { ...paper, data: 'JVBERi0xLjU=' }] });
+    assert.equal(h.log.deliveries, 2);
+    assert.equal(h.log.sends, removeOne ? 0 : 1);
+    if (removeOne) assert.match(h.log.errors[0], /PDF 文件卡/);
+    else assert.deepEqual(h.log.errors, []);
+  });
+}
+
+test('PDF matching counts the populated cards inside a persistent container, excluding placeholders', t => {
+  const h = pdfFixture(t, 'https://chatgpt.com/');
+  h.cards.className = 'attachment-card-container file-preview-list';
+  const placeholder = h.card('');
+  const cards = () => [...h.connector.pdfCards(h.editor.form, h.editor, paper.name)];
+  assert.equal(h.connector.pdfCards(h.editor.form, h.editor).length, 0);
+  placeholder.textContent = paper.name;
+  const second = h.card();
+  assert.deepEqual(cards(), [placeholder, second]);
+});
+
+test('PDF upload tolerates a transient editor gap only inside the original composer', async t => {
+  const h = pdfFixture(t);
+  h.fileInput.addEventListener('change', () => {
+    h.editor.remove();
+    h.card();
+    h.document.defaultView.setTimeout(() => h.cards.before(h.editor.cloneNode()), 10);
+  });
+  await h.connector.executeTask({ id: 'remount', messages: [paper] });
+  assert.deepEqual(h.log.errors, []);
+  assert.equal(h.log.deliveries, 1);
+  assert.equal(h.log.sends, 1);
+});
+
+test('a different PDF composer cannot inherit a pending upload', async t => {
+  const h = pdfFixture(t);
+  h.fileInput.addEventListener('change', () => {
+    h.card();
+    h.editor.form.replaceWith(h.editor.form.cloneNode(true));
+  });
+  await h.execute();
+  assert.match(h.log.errors[0], /编辑区已切换/);
+  assert.equal(h.log.deliveries, 1);
+  assert.equal(h.log.sends, 0);
 });
 
 test('PDF reports a delayed card error without trying a second channel', async t => {
@@ -3285,6 +3793,44 @@ function geminiPaperTile(t) {
   return { ...api, document, scope, editor, name, addCard };
 }
 
+test('two Gemini preview components retain independent receipts for the same task', async t => {
+  const h = geminiPaperTile(t);
+  const c = h.connector;
+  c.currentTaskId = 'pdf'; c.isRunning = true; c.notifySidebar = async () => {};
+  let now = 1000;
+  h.window.Date.now = () => now;
+  c.waitForValue = async check => { const first = check(); now += 1000; return first || check(); };
+  h.editor.addEventListener('paste', event => {
+    const tile = h.document.createElement('uploader-file-preview');
+    tile.textContent = event.clipboardData.files[0].name;
+    h.document.querySelector('.tray').append(tile);
+  });
+  const uploaded = [], receipts = [];
+  for (const name of ['z12ab34.pdf', 'z56cd78.pdf']) {
+    const file = new h.window.File(['%PDF'], name, { type: 'application/pdf' });
+    receipts.push(await c.deliverPdf(file, 'pdf', uploaded));
+    uploaded.push(file);
+  }
+  assert.deepEqual(receipts.map(check => check()), ['ready', 'ready']);
+  const extra = h.document.createElement('uploader-file-preview');
+  h.document.querySelector('.tray').append(extra);
+  assert.notEqual(receipts[0](), 'ready', 'an unexpected preview must still block Send');
+  extra.remove();
+  h.document.querySelector('uploader-file-preview').remove();
+  assert.notEqual(receipts[0](), 'ready');
+});
+
+test('PDF actions can prefix a filename without hiding conflicting labels', t => {
+  const h = geminiPaperTile(t);
+  const tile = h.addCard();
+  for (const prefix of ['预览文件：', '下载 ', 'Preview file: ', 'Download ']) {
+    tile.setAttribute('aria-label', prefix + h.name);
+    assert.deepEqual([...h.connector.pdfCards(h.scope, h.editor, h.name)], [tile], prefix);
+  }
+  tile.title = 'Preview other.pdf';
+  assert.deepEqual([...h.connector.pdfCards(h.scope, h.editor, h.name)], []);
+});
+
 test('Gemini ties the filename to the draft PDF tile, including a linked tooltip outside the composer', t => {
   const h = geminiPaperTile(t);
   const tile = h.addCard();
@@ -3323,4 +3869,399 @@ test('an unmatched PDF in the Gemini draft ends the first transport without a se
   const file = new h.window.File(['%PDF'], h.name, { type: 'application/pdf' });
   await assert.rejects(h.connector.deliverPdf(file, 'pdf', []), /草稿已出现 PDF/);
   assert.deepEqual(events, ['paste']);
+});
+
+function networkFixture(t, url, fetch) {
+  const api = setup(url, undefined, w => {
+    w.unsafeWindow = { fetch, XMLHttpRequest: class extends w.EventTarget { open() {} } };
+  });
+  t.after(() => api.window.close());
+  const c = api.connector;
+  c.isRunning = c.isSendingUpdate = true;
+  c.currentTaskId = 'wire';
+  c.lastTask = { id: 'wire', networkCaptures: 0 };
+  return api;
+}
+
+const sseFrames = (...frames) => frames.map(f => 'data: ' + JSON.stringify(f) + '\n\n').join('');
+const wireStream = (...chunks) => new ReadableStream({ start(controller) {
+  for (const chunk of chunks) controller.enqueue(typeof chunk === 'string' ? new TextEncoder().encode(chunk) : chunk);
+  controller.close();
+} });
+
+test('wire: citation cleanup distinguishes prose and adjacent multi-file references', t => {
+  const api = networkFixture(t, 'https://gemini.google.com/');
+  const prose = '[cited in Smith] [citation needed] [cite this](url)';
+  assert.equal(api.parseGemini(geminiWire(prose + '[cite: 1, 3]')).text, prose);
+  assert.equal(api.stripChatGPTInternalCitations('x\ue200cite\ue202turn0file0\ue202turn0file1\ue202L1-L2\ue201y'), 'xy');
+});
+
+test('wire: ChatGPT applies addressed arrays as values, appends parts and promotes a late message id', t => {
+  const { parseChatGPT } = networkFixture(t, 'https://chatgpt.com/');
+  const p = '/message/content/parts';
+  const first = { p: p + '/0', v: 'old' };
+  assert.equal(parseChatGPT(sseFrames(first, { p, o: 'replace', v: [{ type: 'image' }] })).text, '');
+  assert.equal(parseChatGPT(sseFrames(first, { path: p, op: 'append', value: 'tail' })).text, 'old\ntail');
+  assert.equal(parseChatGPT(sseFrames(first, { p: '/message/id', o: 'replace', v: 'real' },
+    { p: p + '/0', o: 'append', v: '!' })).text, 'old!');
+});
+
+test('wire: ChatGPT deltas are literal, patch lists have local paths and snapshots reset inheritance', t => {
+  const { parseChatGPT } = networkFixture(t, 'https://chatgpt.com/');
+  const p = '/message/content/parts/0';
+  const first = { p, v: '200' };
+  assert.equal(parseChatGPT(sseFrames(first, { v: '0' }, { v: 'ab' }, { v: 'bc' })).text, '2000abbc');
+  const nested = { o: 'patch', v: [{ p: '/message/status', o: 'replace', v: 'in_progress' }] };
+  assert.equal(parseChatGPT(sseFrames(first, nested, { v: '!' })).text, '200!');
+  const message = { content: { content_type: 'text', parts: ['new'] } };
+  assert.equal(parseChatGPT(sseFrames(first, { message }, { v: 'stale' })).text, 'new');
+  const ended = { message: { ...message, id: 'old', end_turn: true } };
+  assert.equal(parseChatGPT(sseFrames(ended, { message: { ...message, id: 'next' } })).done, false);
+  const deep = '{"o":"patch","v":['.repeat(10000) + '{}' + ']}'.repeat(10000);
+  assert.equal(parseChatGPT('data: ' + deep + '\n\n' + sseFrames(first)).text, '200');
+});
+
+test('wire: Claude reads multiline SSE, event names, thinking, errors and stop events', t => {
+  const { parseClaude } = networkFixture(t, 'https://claude.ai/');
+  const raw = 'event: content_block_delta\r\ndata: {"delta":\r\ndata: {"type":"thinking_delta","thinking":"why"}}\r\n\r\n'
+    + 'event: content_block_delta\ndata: {"delta":{"text":"yes"}}\n\nevent: message_stop\ndata: {}\n\n';
+  assert.equal(parseClaude(raw).text, '<think>why</think>\nyes');
+  assert.equal(parseClaude(raw).done, true);
+  assert.equal(parseClaude(raw + 'event: error\ndata: {}\n\n').done, false);
+  assert.equal(parseClaude(sseFrames({ type: 'completion', completion: 'ok' }) + 'data: [DONE]\n\n').done, true);
+});
+
+test('wire: DeepSeek keeps the content path across metadata and recognizes terminal records', t => {
+  const { parseDeepSeek } = networkFixture(t, 'https://chat.deepseek.com/');
+  const raw = sseFrames({ p: 'response/content', o: 'APPEND', v: 'a' },
+    { p: 'response/status', o: 'SET', v: 'WIP' }, { v: 'b' },
+    { p: 'response/accumulated_token_usage', o: 'SET', v: 30 }, { v: 'c' });
+  assert.equal(parseDeepSeek(raw).text, 'abc');
+  for (const end of ['data: [DONE]\n\n', 'event: SSE_REPLY_END\ndata: {}\n\n', sseFrames({ finished: true })]) {
+    assert.equal(parseDeepSeek(raw + end).done, true);
+  }
+  assert.equal(parseDeepSeek(raw + sseFrames({ metadata: { done: true } })).done, false);
+});
+
+test('wire: nested DeepSeek failure outranks a later DONE and keeps the prefix', async t => {
+  const { connector: c } = networkFixture(t, 'https://chat.deepseek.com/');
+  await c.proxy.readStream(wireStream(sseFrames({ p: 'response/content', v: 'prefix' }, {
+    p: 'response', o: 'BATCH', v: [{ p: 'status', o: 'SET', v: 'ABORTED' }],
+  }) + 'data: [DONE]\n\n'), 'wire');
+  assert.equal(c.accumulatedText, 'prefix');
+  assert.match(c.transferError, /中断/);
+});
+
+test('wire: AI Studio bounds partial array parsing and rejects malformed content shapes', t => {
+  const api = networkFixture(t, 'https://aistudio.google.com/');
+  const parse = api.window.JSON.parse;
+  let calls = 0;
+  api.window.JSON.parse = (...args) => { calls++; return parse(...args); };
+  const item = text => [[[[[[null, text]]]]]];
+  const good = JSON.stringify([[item('answer')]]);
+  const partial = good.slice(0, -5);
+  assert.equal(api.parseAIStudio(partial).text, 'answer');
+  assert.ok(calls <= 3, 'JSON.parse calls: ' + calls);
+  assert.equal(api.parseAIStudio('[{}]').text, '');
+  assert.equal(api.parseAIStudio(JSON.stringify([[item({ hidden: true })]])).text, '');
+  assert.equal(api.parseAIStudio(good + '\n\ndata: [DONE]\n\n').done, true);
+});
+
+function kimiFrame(data, flags = 0, size) {
+  const json = JSON.stringify(data);
+  const payload = Buffer.from(json + ' '.repeat((size ?? Buffer.byteLength(json)) - Buffer.byteLength(json)));
+  const header = Buffer.alloc(5);
+  header[0] = flags;
+  header.writeUInt32BE(payload.length, 1);
+  return Buffer.concat([header, payload]);
+}
+
+test('wire: Kimi partial outer objects cannot expose nested protocol records', t => {
+  const { parseKimi } = networkFixture(t, 'https://www.kimi.com/');
+  assert.equal(parseKimi('{"block":{"text":{"content":"unfinished"}},"meta":{"done":true}').done, false);
+  assert.equal(parseKimi('{"block":{"text":{"content":"unfinished"}}').text, '');
+});
+
+test('wire: Kimi splits binary envelopes by byte count and appends real deltas verbatim', async t => {
+  const { connector: c } = networkFixture(t, 'https://www.kimi.com/');
+  const bytes = Buffer.concat(['地🌍', '200', '0', 'a', 'a', 'ab', 'bc'].map(content =>
+    kimiFrame({ mask: 'block.text', block: { text: { content } } }, 0, 123)).concat(kimiFrame({}, 2)));
+  await c.proxy.readStream(wireStream(...Array.from(bytes, byte => Uint8Array.of(byte))), 'wire');
+  assert.equal(c.accumulatedText, '地🌍2000aaabbc');
+  assert.equal(c.doneSignal, true);
+  assert.ok(!c.transferError);
+});
+
+test('wire: Kimi cannot deliver a truncated binary frame even if its JSON looks complete', async t => {
+  const { connector: c } = networkFixture(t, 'https://www.kimi.com/');
+  await c.proxy.readStream(wireStream(kimiFrame({ block: { text: { content: 'prefix' } } }),
+    kimiFrame({ done: true }, 0, 123).subarray(0, -1)), 'wire');
+  assert.equal(c.accumulatedText, 'prefix');
+  assert.match(c.transferError, /中断/);
+});
+
+test('wire: cross-realm GET and concurrent auxiliary requests leave the answer stream intact', async t => {
+  const path = 'https://chat.deepseek.com/api/v0/chat/completion';
+  let controller;
+  const main = new ReadableStream({ start(stream) { controller = stream; } });
+  const responses = [
+    { ok: true, clone: () => ({ body: main }) },
+    new Response(null, { status: 204 }), new Response('{"done":true}'),
+    new Response('event: error\ndata: {}\n\n'), new Response(null, { status: 503 }),
+    new Error('failed auxiliary request'),
+  ];
+  const { connector: c, window } = networkFixture(t, 'https://chat.deepseek.com/', async () => {
+    const response = responses.shift();
+    if (response instanceof Error) throw response;
+    return response;
+  });
+  const fetch = window.unsafeWindow.fetch;
+  const mainPromise = fetch(new URL(path));
+  const prefix = sseFrames({ p: 'response/content', v: 'prefix' });
+  controller.enqueue(new TextEncoder().encode(prefix));
+  await mainPromise;
+  await settleBrowser();
+  assert.equal(c.accumulatedText, 'prefix');
+  const epoch = c.captureEpoch;
+  for (const method of ['OPTIONS', 'GET', 'POST', 'GET']) await fetch(path, { method });
+  await assert.rejects(fetch(path, { method: 'POST' }), /auxiliary/);
+  await settleBrowser();
+  assert.equal(c.captureEpoch, epoch);
+  assert.equal(c.doneSignal, false);
+  assert.equal(c.lastTask.networkChars, prefix.length);
+  controller.enqueue(new TextEncoder().encode(sseFrames({ v: '-tail' }) + 'data: [DONE]\n\n'));
+  controller.close();
+  await settleBrowser();
+  assert.equal(c.accumulatedText, 'prefix-tail');
+  assert.equal(c.doneSignal, true);
+  assert.ok(!c.transferError);
+  assert.equal(c.proxy.activeRequests.size + c.proxy.activeStreams.size, 0);
+});
+
+test('wire: an empty matching request cannot invalidate idle completion or finish another request', async t => {
+  const { connector: c, window } = networkFixture(t, 'https://chat.deepseek.com/', async () => new Response('data: [DONE]\n\n'));
+  const timers = [];
+  window.setTimeout = (fn, ms) => { if (ms === 3500) timers.push(fn); return 1; };
+  await c.proxy.readStream(wireStream(sseFrames({ p: 'response/content', v: 'clean EOF' })), 'wire');
+  await window.unsafeWindow.fetch('/completion');
+  await settleBrowser();
+  assert.equal(c.doneSignal, false);
+  for (const fn of timers) fn();
+  await Promise.resolve();
+  assert.equal(c.doneSignal, true);
+  assert.ok(!c.transferError);
+});
+
+test('wire: a primary HTTP failure before the first frame still interrupts', async t => {
+  const { connector: c, window } = networkFixture(t, 'https://chat.deepseek.com/', async () => new Response(null, { status: 503 }));
+  await window.unsafeWindow.fetch('/completion', { method: 'POST' });
+  await settleBrowser();
+  assert.match(c.transferError, /中断/);
+  assert.equal(c.proxy.activeRequests.size, 0);
+});
+
+test('wire: XHR reuse detaches prior listeners, status zero keeps prior bytes and non-text access is safe', t => {
+  const { connector: c, window } = networkFixture(t, 'https://claude.ai/');
+  const url = '/chat_conversations/current/completion';
+  const xhr = new window.unsafeWindow.XMLHttpRequest();
+  const emit = name => xhr.dispatchEvent(new window.Event(name));
+  xhr.open('POST', url);
+  emit('loadstart');
+  xhr.open('GET', '/other');
+  assert.equal(c.proxy.activeRequests.size, 0);
+  xhr.open('POST', url);
+  emit('loadstart');
+  xhr.responseType = 'blob';
+  let accesses = 0;
+  Object.defineProperty(xhr, 'responseText', { configurable: true, get() { accesses++; throw new Error('non-text'); } });
+  xhr.readyState = 4;
+  emit('loadend');
+  assert.equal(accesses, 0);
+  assert.equal(c.proxy.activeRequests.size, 0);
+  delete xhr.responseText;
+  xhr.open('GET', url);
+  emit('loadstart');
+  xhr.status = 200; xhr.responseType = 'text'; xhr.readyState = 3;
+  xhr.responseText = sseFrames({ type: 'completion', completion: 'captured' });
+  emit('progress');
+  const chars = xhr.responseText.length;
+  xhr.status = 0; xhr.readyState = 4; xhr.responseText = '';
+  emit('readystatechange');
+  emit('loadend');
+  assert.equal(c.lastTask.networkChars, chars);
+  assert.match(c.transferError, /中断/);
+  assert.equal(c.proxy.activeRequests.size, 0);
+});
+
+test('wire: concurrent Gemini XHR metadata and a failed probe cannot displace the answer', t => {
+  const { connector: c, window } = networkFixture(t, 'https://gemini.google.com/');
+  const open = method => {
+    const xhr = new window.unsafeWindow.XMLHttpRequest();
+    xhr.open(method, '/StreamGenerate');
+    xhr.dispatchEvent(new window.Event('loadstart'));
+    xhr.status = 200; xhr.readyState = 3;
+    return xhr;
+  };
+  const main = open('POST');
+  main.responseText = geminiWire('first');
+  main.dispatchEvent(new window.Event('progress'));
+  const epoch = c.captureEpoch;
+  for (const method of ['GET', 'POST', 'HEAD']) {
+    const aux = open(method);
+    aux.responseText = '[["e",10]]';
+    aux.readyState = 4;
+    if (method === 'POST') aux.dispatchEvent(new window.Event('error'));
+    aux.dispatchEvent(new window.Event('loadend'));
+  }
+  assert.equal(c.captureEpoch, epoch);
+  assert.equal(c.geminiNetworkText, 'first');
+  assert.equal(c.geminiTransportDone, false);
+  main.readyState = 4; main.responseText += '\n' + geminiWire('first and last', true);
+  main.dispatchEvent(new window.Event('loadend'));
+  assert.equal(c.accumulatedText, 'first and last');
+  assert.equal(c.geminiTransportDone, true);
+  assert.equal(c.proxy.activeRequests.size, 0);
+});
+
+test('wire: a malformed UTF-8 byte does not lose later complete frames', async t => {
+  const { connector: c } = networkFixture(t, 'https://claude.ai/');
+  await c.proxy.readStream(wireStream('data: {"type":"completion","completion":"a', Uint8Array.of(255),
+    'b"}\n\n', sseFrames({ type: 'message_stop' })), 'wire');
+  assert.equal(c.accumulatedText, 'a\ufffdb');
+  assert.equal(c.doneSignal, true);
+  assert.ok(!c.transferError);
+});
+
+for (const cause of ['superseded', 'task reset']) {
+  test('wire: idle cloned reader is cancelled on ' + cause, async t => {
+    const { connector: c } = networkFixture(t, 'https://chat.deepseek.com/');
+    let cancelled = 0;
+    const reading = c.proxy.readStream(new ReadableStream({ cancel() { cancelled++; } }), 'wire');
+    if (cause === 'task reset') c.resetTaskState('cancelled');
+    else c.proxy.beginRequest('wire')();
+    await settleBrowser();
+    assert.equal(cancelled, 1);
+    await reading;
+    assert.equal(c.proxy.activeStreams.size, 0);
+    assert.ok(!c.transferError);
+  });
+}
+
+test('wire: a UTF-8 code point cut off at EOF still interrupts a real answer', async t => {
+  const { connector: c } = networkFixture(t, 'https://claude.ai/');
+  await c.proxy.readStream(wireStream(sseFrames({ type: 'completion', completion: 'visible' }),
+    Uint8Array.of(0xf0, 0x9f)), 'wire');
+  assert.equal(c.accumulatedText, 'visible');
+  assert.match(c.transferError, /中断/);
+});
+
+test('wire: reopening an unfinished XHR for an unrelated URL cannot finalize its prefix', t => {
+  const { connector: c, window } = networkFixture(t, 'https://claude.ai/');
+  const xhr = new window.unsafeWindow.XMLHttpRequest();
+  xhr.open('POST', '/chat_conversations/id/completion');
+  xhr.dispatchEvent(new window.Event('loadstart'));
+  xhr.readyState = 3;
+  xhr.responseText = sseFrames({ type: 'completion', completion: 'partial' });
+  xhr.dispatchEvent(new window.Event('progress'));
+  xhr.open('GET', '/other');
+  assert.equal(c.proxy.activeRequests.size, 0);
+  assert.equal(c.accumulatedText, 'partial');
+  assert.match(c.transferError, /中断/);
+});
+
+test('wire: an implicit root DeepSeek batch cannot hide a failure behind a delta path', async t => {
+  const { connector: c } = networkFixture(t, 'https://chat.deepseek.com/');
+  await c.proxy.readStream(wireStream(sseFrames({ p: 'response/content', v: 'prefix' },
+    { o: 'BATCH', v: [{ p: 'status', v: 'FAILED' }] })), 'wire');
+  assert.match(c.transferError, /中断/);
+});
+
+test('wire: a failed auxiliary frame with no answer cannot displace established text', async t => {
+  const { connector: c, window } = networkFixture(t, 'https://claude.ai/', async () =>
+    new Response(sseFrames({ type: 'content_block_delta', delta: { thinking: 'probe' } }, { type: 'error' })));
+  await c.proxy.readStream(wireStream(sseFrames({ type: 'completion', completion: 'answer' })), 'wire');
+  await window.unsafeWindow.fetch('/chat_conversations/id/completion', { method: 'POST' });
+  await settleBrowser();
+  assert.equal(c.accumulatedText, 'answer');
+  assert.ok(!c.transferError);
+});
+
+test('wire: Kimi binary XHR reads array buffers and honors the Connect error trailer', t => {
+  const { connector: c, window } = networkFixture(t, 'https://www.kimi.com/');
+  const xhr = new window.unsafeWindow.XMLHttpRequest();
+  xhr.open('POST', '/ChatService/Chat');
+  xhr.dispatchEvent(new window.Event('loadstart'));
+  xhr.readyState = 4;
+  xhr.responseType = 'arraybuffer';
+  xhr.response = new Uint8Array(Buffer.concat([
+    kimiFrame({ block: { text: { content: 'answer' } } }, 0, 123),
+    kimiFrame({ error: { code: 'unavailable' } }, 2),
+  ])).buffer;
+  xhr.dispatchEvent(new window.Event('loadend'));
+  assert.equal(c.accumulatedText, 'answer');
+  assert.match(c.transferError, /中断/);
+  assert.equal(c.proxy.activeRequests.size, 0);
+});
+
+test('wire: DeepSeek split terminal event preserves an error after the event name', async t => {
+  const { connector: c } = networkFixture(t, 'https://chat.deepseek.com/');
+  const prefix = sseFrames({ p: 'response/content', v: 'prefix' });
+  await c.proxy.readStream(wireStream(prefix + 'event: SSE_REPLY_END\n', 'data: {"error":1}\n\n'), 'wire');
+  assert.equal(c.accumulatedText, 'prefix');
+  assert.match(c.transferError, /中断/);
+  assert.equal(c.doneSignal, true);
+});
+
+test('wire: DeepSeek split terminal event includes the final delta before completing', async t => {
+  const { connector: c, parseDeepSeek } = networkFixture(t, 'https://chat.deepseek.com/');
+  const head = sseFrames({ p: 'response/content', v: 'prefix' }) + 'event: SSE_REPLY_END\r\n';
+  const tail = 'data: {"v":"-tail"}\r\n';
+  await c.proxy.readStream(wireStream(head, tail, '\r\n'), 'wire');
+  assert.equal(c.accumulatedText, 'prefix-tail');
+  assert.equal(c.doneSignal, true);
+  assert.ok(!c.transferError);
+  assert.equal(parseDeepSeek(head + tail).done, false);
+});
+
+test('wire: pending GET returning 204 cannot hide a concurrent POST failure', async t => {
+  let finishGet;
+  const pending = new Promise(resolve => { finishGet = resolve; });
+  const { connector: c, window } = networkFixture(t, 'https://chat.deepseek.com/', async (_, init) =>
+    init?.method === 'POST' ? new Response(null, { status: 503 }) : pending);
+  const fetch = window.unsafeWindow.fetch;
+  const get = fetch('/completion');
+  await fetch('/completion', { method: 'POST' });
+  await settleBrowser();
+  finishGet(new Response(null, { status: 204 }));
+  await get;
+  await settleBrowser();
+  assert.equal(c.proxy.activeRequests.size, 0);
+  assert.match(c.transferError, /中断/);
+  assert.equal(c.doneSignal, true);
+});
+
+test('wire: DeepSeek split terminal event cut off at EOF cannot complete the prefix', async t => {
+  const { connector: c } = networkFixture(t, 'https://chat.deepseek.com/');
+  const prefix = sseFrames({ p: 'response/content', v: 'prefix' });
+  await c.proxy.readStream(wireStream(prefix, 'event: SSE_REPLY_END\n'), 'wire');
+  assert.equal(c.accumulatedText, 'prefix');
+  assert.match(c.transferError, /中断/);
+});
+
+test('wire: pending GET with a real answer survives a concurrent POST failure', async t => {
+  let finishGet;
+  const pending = new Promise(resolve => { finishGet = resolve; });
+  const { connector: c, window } = networkFixture(t, 'https://chat.deepseek.com/', async (_, init) =>
+    init?.method === 'POST' ? new Response(null, { status: 503 }) : pending);
+  const fetch = window.unsafeWindow.fetch;
+  const get = fetch('/completion');
+  await fetch('/completion', { method: 'POST' });
+  await settleBrowser();
+  assert.equal(c.doneSignal, false);
+  finishGet(new Response(sseFrames({ p: 'response/content', v: 'answer' })));
+  await get;
+  await settleBrowser();
+  assert.equal(c.accumulatedText, 'answer');
+  assert.equal(c.proxy.activeRequests.size, 0);
+  assert.ok(!c.transferError);
 });

@@ -96,6 +96,26 @@ const CONTEXT = {
   library_id: 7,
 };
 
+test('only a local click with the displayed code can approve browser pairing', async t => {
+  const h = makeRelayHarness();
+  let code = '', approved = '';
+  h.relay.state = () => ({ connected: false, pairingCode: code });
+  h.relay.approvePairing = value => { approved = value; code = ''; return true; };
+  const { dom, panel, root } = setup(makeAdapter(h));
+  t.after(() => { panel.destroy(); dom.window.close(); });
+  panel.setContext(CONTEXT);
+  const button = root.querySelector('[data-zrp-action="approve-pairing"]');
+  assert.equal(button.hidden, true);
+  code = '1234ABCD';
+  h.relay.emit({ type: 'pairing' });
+  assert.equal(button.hidden, false);
+  assert.match(button.textContent, /1234ABCD/);
+  assert.equal(approved, '');
+  button.click();
+  assert.equal(approved, '1234ABCD');
+  assert.equal(button.hidden, true);
+});
+
 test('更新提示独立于聊天：打开检查、提示可关闭，手动失败不冒充最新版', async t => {
   const h = makeRelayHarness();
   const marked = [];
@@ -550,6 +570,30 @@ test('switching paper offers a one-click opt-in to the current conversation with
   assert.equal(adapter.openedUrls, undefined);
 });
 
+test('用当前对话后重复上报同一路径的参数、片段或尾斜杠不会撤销授权，换对话仍需确认', async t => {
+  const h = makeRelayHarness();
+  const url = geminiHome + '/shared';
+  const live = { connected: true, ai: 'Gemini', url, connectionId: 1 };
+  h.relay.state = () => live;
+  h.relay.checkConversation = ({ conversation }) => conversation.useCurrent ? '' : '会话不匹配';
+  const { el, input, send } = uxHarness(t, {}, h);
+  const visit = next => {
+    live.url = next;
+    h.relay.emit({ type: 'session', ...live });
+  };
+  el('use-current').click();
+  visit(url + '/?lang=zh#zra-connect=1');
+  assert.equal(el('use-current').hidden, true);
+  visit(geminiHome + '/different');
+  visit(url);
+  assert.equal(el('use-current').hidden, false);
+  el('use-current').click();
+  visit(url + '#zra-connect=1');
+  input.value = '继续'; send.click(); await settle();
+  assert.equal(h.relay.calls[0].request.meta.conversation.observedUrl, url);
+  assert.equal(h.relay.calls[0].request.meta.conversation.useCurrent, true);
+});
+
 test('a page change during PDF loading keeps the draft and withholds the attachment', async t => {
   const relay = require('../addon/content/relay.js').createRelayStore();
   const sessionSecret = 'race-while-loading';
@@ -627,6 +671,177 @@ function sessionAdapter() {
     clearChatSession: async key => { archives.delete(key); },
   };
 }
+
+function apiHarness(t, options) {
+  return uxHarness(t, {
+    ...sessionAdapter(), getProvider: () => 'api',
+    getAPIConfig: () => ({ protocol: 'anthropic', baseUrl: 'https://example.test', model: 'm' }),
+    getAttachmentBase64: () => 'cGRm', getAttachmentMediaType: () => 'application/pdf',
+    ...options,
+  });
+}
+
+function pasteScreenshot({ dom, input }) {
+  const paste = new dom.window.Event('paste', { bubbles: true, cancelable: true });
+  const file = new dom.window.File(['shot'], 'shot.png', { type: 'image/png' });
+  paste.clipboardData = { items: [{ kind: 'file', getAsFile: () => file }] };
+  input.dispatchEvent(paste);
+}
+
+test('API 地址无效时尚未交给模型，保留问题、截图与 PDF 勾选', async t => {
+  let requests = 0;
+  const view = apiHarness(t, {
+    getAPIConfig: () => ({ protocol: 'anthropic', baseUrl: 'bad-url', model: 'm', endpoint: undefined }),
+    callModelAPI: async () => { requests++; throw new Error('API Base URL 无效'); },
+  });
+  const { input, send, root, el } = view;
+  await settle();
+  pasteScreenshot(view); await settle();
+  input.value = '提问';
+  el('attach-pdf').checked = true;
+  send.click(); await settle();
+  assert.match(el('error').textContent, /Base URL/);
+  assert.equal(requests, 0);
+  assert.equal(input.value, '提问');
+  assert.equal(el('attach-pdf').checked, true);
+  assert.equal(root.querySelector('.zrp-image-chip').hidden, false);
+});
+
+test('兼容 API 只在 content 里放思考时，存档与追问分离正文，显式空思考保留字面标签', async t => {
+  const requests = [];
+  const { input, send, el, adapter, panel } = apiHarness(t, {
+    getAPIConfig: () => ({ protocol: 'openai', baseUrl: 'https://example.test', model: 'm' }),
+    callModelAPI: async request => {
+      requests.push(request);
+      if (requests.length > 1) return { thinking: '', text: '<think>literal</think>' };
+      request.onDelta({ type: 'text', text: '<think>internal' });
+      request.onDelta({ type: 'text', text: '</think>body' });
+      return { text: '<think>internal</think>body' };
+    },
+  });
+  await settle();
+  input.value = '问'; send.click(); await settle();
+  const answer = adapter.archives.get(CONTEXT.item_key).messages[1];
+  assert.equal(answer.content, 'body');
+  assert.equal(answer.thinking, 'internal');
+  panel.setContext(null); panel.setContext(CONTEXT); await settle();
+  assert.equal(el('webai-chat-message-1').querySelector('.zrp-think-body').textContent, 'internal');
+  input.value = '继续'; send.click(); await settle();
+  assert.equal(requests[1].messages[1].content, 'body');
+  const literal = adapter.archives.get(CONTEXT.item_key).messages[3];
+  assert.equal(literal.content, '<think>literal</think>');
+  assert.equal(literal.thinking, '');
+});
+
+test('API 读取 PDF 失败不写入中断记录，保留截图、勾选、原问题和删除撤销', async t => {
+  let fail;
+  const view = apiHarness(t, {
+    getAttachmentBase64: () => new Promise((_, reject) => { fail = reject; }),
+    callModelAPI: async () => ({ text: '之前的回答' }),
+  });
+  const { input, send, el, root, adapter } = view;
+  await settle();
+  input.value = '之前的问题'; send.click(); await settle();
+  el('webai-clear').click();
+  pasteScreenshot(view); await settle();
+  el('attach-pdf').checked = true;
+  input.value = '带 PDF 的问题'; send.click(); await settle();
+  assert.equal(adapter.archives.size, 0);
+  assert.equal(el('attach-pdf').checked, true);
+  assert.equal(root.querySelector('.zrp-image-chip').hidden, false);
+  input.value = '  \n ';
+  fail(new Error('读取失败')); await settle();
+  assert.match(el('error').textContent, /读取失败/);
+  assert.equal(adapter.archives.size, 0);
+  assert.equal(input.value, '带 PDF 的问题');
+  assert.equal(el('attach-pdf').checked, true);
+  assert.equal(root.querySelector('.zrp-image-chip').hidden, false);
+  assert.equal(send.disabled, false);
+  assert.equal(el('undo-clear').hidden, false);
+  el('undo-clear').click();
+  assert.match(el('webai-chat-message-1').textContent, /之前的回答/);
+});
+
+test('API 拒绝空 PDF 或无效类型，不发送；准备失败不覆盖下一问', async t => {
+  let requests = 0;
+  const { adapter, input, send, el, panel } = apiHarness(t, {
+    callModelAPI: async () => { requests++; return { text: '不应发送' }; },
+  });
+  await settle();
+  el('attach-pdf').checked = true;
+  input.value = '附件问题';
+  for (const [data, type] of [['   ', 'application/pdf'], ['cGRm', ''], ['cGRm', 'text/plain']]) {
+    adapter.getAttachmentBase64 = async () => data;
+    adapter.getAttachmentMediaType = async () => type;
+    send.click(); await settle();
+    assert.equal(requests, 0);
+    assert.match(el('error').textContent, /PDF/);
+    assert.equal(input.value, '附件问题');
+    assert.equal(el('attach-pdf').checked, true);
+    assert.ok(el('webai-chat-empty'));
+  }
+  send.click(); input.value = '下一问'; await settle();
+  panel.setContext(null); panel.setContext(CONTEXT); await settle();
+  assert.equal(input.value, '下一问');
+  assert.match(el('webai-chat-message-1').textContent, /本轮未发送/);
+  input.value = '';
+  el('edit-question-1').click();
+  assert.equal(input.value, '附件问题');
+});
+
+test('API 调用同步抛错可重试，已经收到正文时只保留片段，不放回输入框', async t => {
+  let started = false;
+  const { input, send, el, adapter } = apiHarness(t, {
+    callModelAPI({ onDelta }) {
+      if (started) onDelta({ type: 'text', text: '一段正文' });
+      throw new Error('调用失败');
+    },
+  });
+  await settle();
+  input.value = '问题'; send.click(); await settle();
+  assert.equal(input.value, '问题');
+  assert.equal(adapter.archives.size, 0);
+  started = true;
+  send.click(); await settle();
+  assert.equal(input.value, '');
+  assert.equal(el('answer-copy-1').textContent, '复制片段');
+  assert.match(el('webai-chat-message-1').textContent, /一段正文.*调用失败/);
+});
+
+test('API 请求发出后异步失败不恢复已发送的附件或问题，不覆盖下一问和新截图', async t => {
+  const calls = [];
+  const view = apiHarness(t, {
+    callModelAPI: req => new Promise((_, reject) => calls.push({ ...req, reject })),
+  });
+  const { input, send, el, root, panel, adapter } = view;
+  await settle();
+  pasteScreenshot(view); await settle();
+  el('attach-pdf').checked = true;
+  input.value = '已提交'; send.click(); await settle();
+  assert.equal(el('attach-pdf').checked, false);
+  assert.equal(root.querySelector('.zrp-image-chip').hidden, true);
+  calls[0].reject(new Error('网络超时')); await settle();
+  assert.equal(input.value, '');
+  assert.equal(el('edit-question-1').textContent, '编辑重试');
+  input.value = '另一问'; send.click(); await settle();
+  assert.equal(calls[1].messages.length, 1);
+  assert.equal(calls[1].images.length, 0);
+  assert.equal(calls[1].attachment, undefined);
+  calls[1].onDelta({ type: 'thinking', text: '推理</think>仍是推理' });
+  calls[1].onDelta({ type: 'text', text: '中断片段' });
+  input.value = '新草稿'; pasteScreenshot(view); await settle();
+  el('attach-pdf').checked = true;
+  calls[1].reject(new Error('断流')); await settle();
+  assert.equal(input.value, '新草稿');
+  assert.equal(el('attach-pdf').checked, true);
+  assert.equal(root.querySelector('.zrp-image-chip').hidden, false);
+  assert.equal(adapter.archives.get(CONTEXT.item_key).messages[3].content, '中断片段');
+  panel.setContext(null); panel.setContext(CONTEXT); await settle();
+  assert.equal(input.value, '新草稿');
+  assert.equal(el('webai-chat-message-3').querySelector('.zrp-think-body').textContent, '推理</think>仍是推理');
+  assert.equal(el('answer-copy-3').textContent, '复制片段');
+  assert.equal(calls.length, 2);
+});
 
 test('网页首问切走再切回，保留最后一个未渲染的片段和下一问草稿，不带入沉淀或 API', async t => {
   const store = sessionAdapter();
@@ -1027,6 +1242,70 @@ test('API 直连模式走 callModelAPI 并流式渲染', async () => {
   panel.destroy();
 });
 
+test('API 流式与重开后按字段区分思考和正文，复制、笔记和知识沉淀只使用正文', async t => {
+  const thinking = '先举例 </think> 仍在推理';
+  const text = '正文中的 `<think>` 以及 **后文**';
+  const calls = [], copies = [], notes = [];
+  const { input, send, el, adapter, panel } = apiHarness(t, {
+    callModelAPI: req => new Promise(resolve => calls.push({ ...req, resolve })),
+    copyText: value => copies.push(value), createChildNote: (_, __, value) => notes.push(value),
+  });
+  await settle();
+  input.value = '问'; send.click(); await settle();
+  calls[0].onDelta({ type: 'thinking', text: thinking });
+  const message = () => el('webai-chat-message-1');
+  assert.equal(message().querySelector('.zrp-think-body')?.textContent, thinking);
+  assert.equal(message().querySelector('.zrp-message-content').textContent, '');
+  message().querySelector('.zrp-think').open = true;
+  calls[0].onDelta({ type: 'text', text });
+  await new Promise(resolve => setTimeout(resolve, 180));
+  assert.equal(message().querySelector('.zrp-think').open, true);
+  assert.equal(message().querySelector('.zrp-md strong')?.textContent, '后文');
+  calls[0].resolve({ thinking, text }); await settle();
+  const saved = adapter.archives.get(CONTEXT.item_key).messages[1];
+  assert.equal(saved.thinking, thinking);
+  assert.equal(saved.content, text);
+  for (const reopen of [false, true]) {
+    if (reopen) { panel.setContext(null); panel.setContext(CONTEXT); await settle(); }
+    assert.equal(message().querySelector('.zrp-think-body').textContent, thinking);
+    assert.equal(message().querySelector('.zrp-md strong').textContent, '后文');
+    el('answer-copy-1').click(); el('answer-note-1').click(); await settle();
+    assert.equal(copies.at(-1), text);
+    assert.equal(notes.at(-1), text);
+  }
+  el('quick-distill').click(); await settle();
+  assert.equal(calls[1].messages[1].content, text);
+  assert.doesNotMatch(JSON.stringify(calls[1].messages), /仍在推理/);
+  const literal = '沉淀中提到 <think> 这个标签';
+  calls[1].resolve({ text: literal, thinking: '' }); await settle();
+  assert.equal(adapter.archives.get(CONTEXT.item_key).messages[3].thinking, '');
+  panel.setContext(null); panel.setContext(CONTEXT); await settle();
+  el('distill-copy-3').click(); await settle();
+  assert.equal(copies.at(-1), literal);
+});
+
+test('旧 API 记录和网页记录按标签分离，纯思考问答不占用追问历史', async t => {
+  let request;
+  const { input, send, el } = apiHarness(t, {
+    loadChatSession: async () => ({ messages: [
+      { role: 'user', content: '空回答的问题' },
+      { role: 'assistant', provider: 'gemini', content: '<think>仅思考</think>  ' },
+      { role: 'user', content: '旧 API 问题' },
+      { role: 'assistant', provider: 'api', content: '<think>原推理</think>原正文' },
+    ] }),
+    callModelAPI: async req => { request = req; return { thinking: '无正文的推理', text: '' }; },
+  });
+  await settle();
+  input.value = '新问题'; send.click(); await settle();
+  assert.equal(request.messages.length, 3);
+  assert.equal(request.messages[1].content, '原正文');
+  assert.equal(el('answer-copy-1'), null);
+  assert.equal(el('answer-note-1'), null);
+  assert.equal(el('webai-chat-message-5').querySelector('.zrp-think-body')?.textContent, '无正文的推理');
+  assert.equal(el('answer-copy-5'), null);
+  assert.equal(input.value, '');
+});
+
 test('API 未配置时给出明确错误', async () => {
   const harness = makeRelayHarness();
   const adapter = makeAdapter(harness, {
@@ -1044,6 +1323,31 @@ test('API 未配置时给出明确错误', async () => {
   await settle();
   assert.match(root.querySelector('[data-testid="error"]').textContent, /API 未配置/);
   panel.destroy();
+});
+
+test('无效字号从中号起调', t => {
+  const { root, el } = uxHarness(t, { getFontSize: () => 'bad' });
+  assert.equal(root.getAttribute('data-size'), 'm');
+  el('font-increase').click();
+  assert.equal(root.getAttribute('data-size'), 'l');
+});
+
+test('Ctrl/⌘+Enter 在光标处换行，输入法确认不触发', async t => {
+  const { dom, input, relay } = uxHarness(t);
+  const enter = options => input.dispatchEvent(new dom.window.KeyboardEvent('keydown', {
+    key: 'Enter', bubbles: true, cancelable: true, ...options,
+  }));
+  input.value = '甲乙丙';
+  input.setSelectionRange(1, 2);
+  assert.equal(enter({ ctrlKey: true, isComposing: true }), true);
+  assert.equal(enter({ ctrlKey: true }), false);
+  assert.equal(input.value, '甲\n丙');
+  assert.equal(enter({ metaKey: true }), false);
+  assert.equal(input.value, '甲\n\n丙');
+  assert.equal(input.selectionStart, 3);
+  assert.equal(enter({ shiftKey: true }), true);
+  await settle();
+  assert.equal(relay.calls.length, 0);
 });
 
 test('A−/A+ 调节字号并持久化到适配器', async () => {
@@ -1087,6 +1391,46 @@ function setupWebPDF(t, overrides) {
     },
   };
 }
+
+test('网页成功终包为空时保留进度正文和附件信息，手动结束仍保留上传提示', async t => {
+  const { harness, byId, checkbox, send } = setupWebPDF(t, { getWebPDFAttachment: () => WEB_PDF });
+  for (const keptPartial of [false, true]) {
+    checkbox.checked = true;
+    send('问题'); await settle();
+    const emit = event => harness.relay.emit({ id: 'task-1', ...event });
+    emit({ type: 'progress', notice: '网页已确认 PDF 上传就绪' });
+    emit({ type: 'progress', text: '进度中的正文' });
+    emit({ type: 'answer', text: '  ', keptPartial });
+    const index = keptPartial ? 3 : 1;
+    assert.match(byId('webai-chat-message-' + index).textContent, /进度中的正文/);
+    assert.match(byId('webai-chat-message-' + (index - 1)).textContent, keptPartial ? /PDF 上传就绪/ : /已随本轮发送 PDF/);
+    assert.equal(Boolean(byId('answer-note-' + index)), !keptPartial);
+  }
+});
+
+test('迟到的网页补回只修订对应气泡，不改变新任务的状态；错误全文变动也刷新', async t => {
+  const { relay, input, send, el, dom, panel } = uxHarness(t, {
+    getAPIConfig: () => ({ model: 'm', baseUrl: 'https://example.test' }),
+    callModelAPI: () => new Promise(() => {}),
+  });
+  input.value = '网页问题'; send.click(); await settle();
+  const finish = error => relay.emit({ type: 'answer', id: 'task-1', text: '相同正文', error });
+  finish('超时');
+  finish('断线');
+  assert.match(el('webai-chat-message-1').textContent, /断线/);
+  el('webai-provider').value = 'api';
+  el('webai-provider').dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  input.value = 'API 问题'; send.click(); await settle();
+  const status = el('webai-chat-status').textContent;
+  finish('');
+  assert.ok(el('answer-note-1'));
+  assert.equal(el('webai-chat-status').textContent, status);
+  assert.equal(send.disabled, true);
+  panel.setSelection({ attachment_key: 'ATT-1', page: 5, text: '选文' });
+  el('selection-clear').click();
+  relay.emit({ type: 'session', connected: true });
+  assert.match(el('webai-chat-status').textContent, /已清除选文/);
+});
 
 test('网页 PDF 只在发送时读取，与选文和截图同轮发送，上传就绪由网页报告', async t => {
   const keys = [];
@@ -1626,6 +1970,19 @@ test('ChatGPT 内部引用标记在实时回答和旧会话恢复时都不会显
   assert.match(view.root.textContent, /新回答正文/);
   assert.doesNotMatch(view.root.textContent, /filecite|turn0file0|L86-L107/);
   view.panel.destroy();
+});
+
+test('清除无分隔符的网页引用并保留下一行行号，正文页码链接不侵入公式', async t => {
+  const { input, send, relay, panel, el } = uxHarness(t);
+  panel.setSelection({ attachment_key: 'ATT-1', page: 5, text: '原文' });
+  input.value = '出处'; send.click(); await settle();
+  relay.emit({ type: 'answer', id: 'task-1',
+    text: 'citeturn0file0\nL1 文本 filecite turn2file7\nL2 第5页\n\n$$第5页$$\n\n$$\\unknown{第5页}$$' });
+  const body = el('webai-chat-message-1').querySelector('.zrp-md');
+  assert.doesNotMatch(body.textContent, /turn\dfile/);
+  assert.match(body.textContent, /L1.*L2/s);
+  assert.equal(body.querySelectorAll('.zrp-page-link').length, 1);
+  assert.equal(body.querySelector('.zrp-math-block .zrp-page-link'), null);
 });
 
 test('引用清理不误删正文 PUA，半截标记在进度回传和恢复时同样清除', async (t) => {
@@ -2229,6 +2586,41 @@ test('存档保存或清空失败时明确提示，不误报已经写盘或已�
   panel.destroy();
 });
 
+test('清空 API 对话保留下一问和截图；恢复会话、读图期间的状态不受连接事件影响', async t => {
+  const view = apiHarness(t, {
+    loadChatSession: async () => ({ messages: [{ role: 'user', content: '旧问题' }, { role: 'assistant', content: '旧回答' }] }),
+  });
+  const { el, dom, input, root, relay } = view;
+  const status = el('webai-chat-status');
+  relay.emit({ type: 'session', connected: true });
+  assert.match(status.textContent, /恢复/);
+  await settle();
+  let reader;
+  dom.window.FileReader = class { readAsDataURL() { reader = this; } };
+  input.value = '用新截图提问';
+  pasteScreenshot(view);
+  relay.emit({ type: 'session', connected: true });
+  assert.match(status.textContent, /正在读取截图/);
+  reader.result = 'data:image/png;base64,YQ=='; reader.onload();
+  el('webai-clear').click();
+  assert.equal(input.value, '用新截图提问');
+  assert.equal(root.querySelector('.zrp-image-chip').hidden, false);
+  assert.match(status.textContent, /已清空/);
+  assert.doesNotMatch(status.textContent, /网页/);
+});
+
+test('同一文献刷新保留错误，深度解析期间网页连接变动不覆盖进度状态', async t => {
+  const { panel, el, relay } = uxHarness(t, { deepParseWithMineru: () => new Promise(() => {}) });
+  el('quick-partial-summary').click();
+  panel.setContext({ ...CONTEXT, title: '新标题' });
+  assert.match(el('error').textContent, /选中/);
+  el('quick-deep-parse').click();
+  relay.connected = true;
+  relay.emit({ type: 'session', connected: true });
+  assert.match(el('webai-chat-status').textContent, /解析/);
+  assert.equal(el('deep-progress').hidden, false);
+});
+
 test('深度解析：busy 状态锁定输入，完成后状态显示统计', async () => {
   const harness = makeRelayHarness();
   const adapter = makeAdapter(harness, {
@@ -2329,6 +2721,7 @@ test('解析时清空聊天可继续使用；离开后未启动的解析不再�
   root.querySelector('[data-testid="webai-clear"]').click();
   assert.equal(root.querySelector('[data-testid="webai-chat-input"]').disabled, false);
   assert.equal(root.querySelector('[data-testid="deep-progress"]').hidden, true);
+  assert.match(root.querySelector('[data-testid="webai-chat-status"]').textContent, /后台/);
   finish({});
   await settle();
   root.querySelector('[data-testid="quick-deep-parse"]').click();
@@ -2383,10 +2776,12 @@ test('剪贴板图片不会跨文献串入；只接受最新一次粘贴且切�
   assert.equal(root.querySelector('.zrp-image-chip').hidden, true);
 });
 
-test('API 附件尚在读取时切换文献不会发出旧请求', async (t) => {
+test('API 附件尚在读取时切换文献不会发出旧请求，切回仍可编辑原问题', async (t) => {
   let finishAttachment;
   let requests = 0;
+  const store = sessionAdapter();
   const { dom, root, panel } = setupWithMarkdown(makeAdapter(makeRelayHarness(), {
+    ...store,
     getAPIConfig: () => ({ protocol: 'anthropic', baseUrl: 'https://example.invalid', model: 'test' }),
     getAttachmentBase64: () => new Promise(resolve => { finishAttachment = resolve; }),
     getAttachmentMediaType: async () => 'application/pdf',
@@ -2394,6 +2789,7 @@ test('API 附件尚在读取时切换文献不会发出旧请求', async (t) => 
   }));
   t.after(() => panel.destroy());
   panel.setContext(CONTEXT);
+  await settle();
   const provider = root.querySelector('[data-testid="webai-provider"]');
   provider.value = 'api'; provider.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
   root.querySelector('[data-testid="attach-pdf"]').checked = true;
@@ -2406,6 +2802,9 @@ test('API 附件尚在读取时切换文献不会发出旧请求', async (t) => 
   await settle();
   assert.equal(requests, 0);
   assert.equal(root.querySelector('[data-testid="webai-chat-input"]').disabled, false);
+  assert.equal(store.archives.size, 0);
+  panel.setContext(CONTEXT); await settle();
+  assert.equal(root.querySelector('[data-testid="webai-chat-input"]').value, 'Question');
 });
 
 for (const action of ['switch', 'clear', 'destroy']) {

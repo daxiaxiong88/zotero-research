@@ -9,8 +9,8 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .model import ModelClient, ModelResponseError
-from .models import EvidenceSpan, ItemSummary, PdfExtraction
-from .retrieval import EvidenceRetriever
+from .models import EvidenceSpan, ItemSummary, PdfExtraction, RequestValidationError
+from .retrieval import EvidenceRetriever, normalize_for_search
 
 AnalysisTask = Literal['reading', 'question', 'review', 'explain', 'translate']
 _GUIDANCE: dict[AnalysisTask, str] = {
@@ -97,13 +97,15 @@ class PaperAnalysisBuilder:
         selection_page: int | None = None,
     ) -> PaperAnalysis:
         if task not in _GUIDANCE:
-            raise ValueError('Unsupported analysis task')
+            raise RequestValidationError('Unsupported analysis task')
         if len(question) > 8000 or len(selected_text) > 12_000:
-            raise ValueError('Question or selected text is too long')
+            raise RequestValidationError('Question or selected text is too long')
+        question = question.replace('\x00', '')
+        selected_text = selected_text.replace('\x00', '')
         if task == 'question' and not question.strip():
-            raise ValueError('请输入需要回答的问题。')
+            raise RequestValidationError('请输入需要回答的问题。')
         if task == 'translate' and not selected_text.strip():
-            raise ValueError('请先在 PDF 中选中要翻译的原文。')
+            raise RequestValidationError('请先在 PDF 中选中要翻译的原文。')
         evidence, warnings = self._collect_evidence(
             extraction=extraction,
             task=task,
@@ -161,10 +163,13 @@ class PaperAnalysisBuilder:
         evidence_by_id: dict[str, EvidenceSpan] = {}
         if selected_text.strip():
             if selection_page is None:
-                raise ValueError('Selected text requires a physical PDF page number')
+                raise RequestValidationError('Selected text requires a physical PDF page number')
             pages = [page for page in extraction.pages if page.number == selection_page]
-            if not pages or _normalized(selected_text) not in _normalized(pages[0].text):
-                raise ValueError('选文与指定 PDF 页的提取文本不匹配，请重新选择或启用重解析。')
+            selection = _normalized(selected_text)
+            if not selection or not pages or selection not in _normalized(pages[0].text):
+                raise RequestValidationError(
+                    '选文与指定 PDF 页的提取文本不匹配，请重新选择或启用重解析。'
+                )
             selected = EvidenceSpan(
                 evidence_id=f'{extraction.attachment_key}:p{selection_page}:selection',
                 page=selection_page,
@@ -174,11 +179,15 @@ class PaperAnalysisBuilder:
                 source=pdf_source(extraction.attachment_key, selection_page),
             )
             evidence_by_id[selected.evidence_id] = selected
-        queries = [*([question] if question.strip() else []), *_OVERVIEW_QUERIES]
-        if task == 'translate' and evidence_by_id:
-            queries = []
-        for query in queries:
-            result = self._retriever.retrieve(extraction, query, top_k=3)
+        queries: list[tuple[str, bool]] = []
+        if task != 'translate':
+            if question.strip():
+                queries.append((question, False))
+            queries.extend((query, True) for query in _OVERVIEW_QUERIES)
+        for query, whole_keywords in queries:
+            result = self._retriever.retrieve(
+                extraction, query, top_k=3, whole_keywords=whole_keywords
+            )
             for span in result.evidence:
                 evidence_by_id.setdefault(span.evidence_id, span)
             for warning in result.warnings:
@@ -254,4 +263,4 @@ def pdf_source(attachment_key: str, page: int) -> str:
 
 
 def _normalized(value: str) -> str:
-    return re.sub(r'\s+', '', value.replace('\u00ad', '')).casefold()
+    return re.sub(r'\s+', '', normalize_for_search(value.replace('\u00ad', '')))

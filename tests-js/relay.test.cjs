@@ -18,6 +18,82 @@ function makeStore(options = {}) {
 
 const SECRET = 'session-secret-0123456789';
 
+test('unclaimed, expired and switched clients never change the answer, even without a sequence', async () => {
+  const { store } = makeStore();
+  connect(store);
+  const id = store.enqueueTask({ messages: [{ text: 'q' }], meta: {} });
+  assert.equal(store.update({ sessionSecret: SECRET, id, text: 'early' }).error, 'UNKNOWN_TASK');
+  await store.poll({ sessionSecret: SECRET }, 0);
+  assert.equal(store.connect({ sessionSecret: 'x'.repeat(1000) }).error, 'INVALID_SESSION');
+  assert.equal(store.update({ sessionSecret: SECRET, id, text: 'actual' }).ok, true);
+  connect(store, 'second-session');
+  assert.equal(store.update({ sessionSecret: 'second-session', id, text: 'foreign' }).error, 'UNKNOWN_TASK');
+  store.destroy();
+  assert.equal(store.connect({ sessionSecret: SECRET }).error, 'SESSION_EXPIRED');
+  assert.throws(() => store.enqueueTask({ messages: [{ text: 'queued' }] }), /关闭/);
+});
+
+test('destroy retires outstanding wake timers and resolves their waiters', async () => {
+  const timers = new Set();
+  const { store } = makeStore({
+    setTimeout: fn => { timers.add(fn); return fn; }, clearTimeout: fn => timers.delete(fn),
+  });
+  connect(store);
+  const id = store.enqueueTask({ messages: [{ text: 'q' }] });
+  await store.poll({ sessionSecret: SECRET }, 0);
+  const waiting = store.domWake({ sessionSecret: SECRET, id });
+  store.destroy();
+  assert.equal(timers.size, 0);
+  assert.equal((await waiting).error, 'SESSION_EXPIRED');
+});
+
+test('a local pairing must be confirmed once, cannot be approved by connect, and expires', async () => {
+  let trusted = '', serial = 10000000;
+  const pairing = {
+    hash: token => 'digest-' + token, code: () => String(serial++),
+    read: () => trusted, write: value => { trusted = value; },
+  };
+  const { store, tick } = makeStore({ pairing });
+  const payload = { sessionSecret: SECRET, ai: 'Gemini', pairingToken: 'b'.repeat(64) };
+  assert.ok(store.connect({ sessionSecret: SECRET }).error);
+  const attempt = store.connect(payload);
+  assert.equal(attempt.error, 'PAIRING_REQUIRED');
+  assert.equal(store.state().connected, false);
+  assert.equal(store.approvePairing('00000000'), false);
+  assert.equal(store.connect({ ...payload, code: attempt.code }).error, 'PAIRING_REQUIRED');
+  assert.equal((await store.poll(payload, 0)).error, 'SESSION_EXPIRED');
+  tick(121000);
+  assert.equal(store.approvePairing(attempt.code), false);
+  const second = store.connect(payload);
+  assert.notEqual(second.code, attempt.code);
+  assert.equal(store.approvePairing(second.code), true);
+  assert.equal(store.state().connected, false);
+  assert.equal(store.connect(payload).status, 'connected');
+  assert.equal(store.connect({ ...payload, pairingToken: 'c'.repeat(64), sessionSecret: 'untrusted' }).error, 'PAIRING_REQUIRED');
+  assert.deepEqual(await store.poll(payload, 0), {});
+  assert.doesNotMatch(JSON.stringify(store.state()), /bbbbbb|digest|secret/);
+  store.destroy();
+  const next = makeStore({ pairing }).store;
+  assert.equal(next.connect(payload).status, 'connected');
+  next.forgetPairings();
+  assert.equal((await next.poll(payload, 0)).error, 'SESSION_EXPIRED');
+  assert.equal(next.connect(payload).error, 'PAIRING_REQUIRED');
+  next.destroy();
+});
+
+test('route spelling changes cannot discard ownership or trigger a false switch', async () => {
+  const { store } = makeStore();
+  const url = 'https://gemini.google.com/app/test';
+  const auth = { sessionSecret: SECRET, ai: 'Gemini', capabilities: ['paper-session-v1'], url };
+  store.connect({ ...auth, url: url + '/?private=1#launch' });
+  assert.equal(store.state().url, url);
+  const meta = { provider: 'Gemini', conversation: { owner: 'paper', url } };
+  const id = store.enqueueTask({ meta, messages: [{ text: 'q' }] });
+  assert.equal((await store.poll({ ...auth, claimId: id }, 0)).task.route, url);
+  await store.poll({ ...auth, url: url + '/#foo' }, 0);
+  assert.ok(store.checkConversation({ provider: 'Gemini', conversation: { owner: 'different', url } }));
+});
+
 test('only known conversation and blank routes can be used, without query/hash data', () => {
   for (const [provider, home, thread] of [
     ['gemini', 'gemini.google.com/app', 'gemini.google.com/app/thread'],
@@ -313,10 +389,11 @@ test('late progress and duplicate final snapshots never overwrite a newer revisi
   store.destroy();
 });
 
-test('rejects foreign secret, unknown task, oversized text', () => {
+test('rejects foreign secret, unknown task, oversized text', async () => {
   const { store } = makeStore();
   connect(store);
   const id = store.enqueueTask({ messages: [{ text: 'q' }], meta: {} });
+  await store.poll({ sessionSecret: SECRET }, 0);
   assert.deepEqual(store.update({ sessionSecret: 'wrong-secret-123456', id, text: 'x' }), { error: 'SESSION_EXPIRED' });
   assert.deepEqual(store.update({ sessionSecret: SECRET, id: 'nope', text: 'x' }), { error: 'UNKNOWN_TASK' });
   assert.deepEqual(
@@ -571,7 +648,7 @@ for (const stop of ['cancel', 'new-task', 'new-session', 'disconnect', 'expired'
     if (stop === 'disconnect') { store.disconnect({ sessionSecret: secret }); connect(store, secret); }
     if (stop === 'expired') advance(20 * 60000);
     const result = store.update({ sessionSecret: secret, id, text: 'must not revive', isDone: true });
-    assert.equal(result.error, 'TASK_CLOSED');
+    assert.equal(result.error, ['new-session', 'unclaimed'].includes(stop) ? 'UNKNOWN_TASK' : 'TASK_CLOSED');
     assert.equal(store._tasks.get(id).text, '');
     assert.notEqual(store.update({ sessionSecret: secret, id, heartbeat: true }).recoverable, true);
     store.destroy();

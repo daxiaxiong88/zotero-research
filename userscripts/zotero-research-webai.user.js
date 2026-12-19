@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Zotero 网页 AI 中继
 // @namespace    zotero-research
-// @version      1.1.14
+// @version      1.2.0
 // @updateURL    https://github.com/daxiaxiong88/zotero-research/releases/latest/download/zotero-research-webai.meta.js
 // @downloadURL  https://github.com/daxiaxiong88/zotero-research/releases/latest/download/zotero-research-webai.user.js
 // @supportURL   https://github.com/daxiaxiong88/zotero-research/issues
@@ -239,6 +239,7 @@
       if (!dot) { return; }
       const index = entries.findIndex(entry => entry.id === dot.getAttribute('data-entry-id'));
       if (index < 0) { return; }
+      if (event.key === 'Enter' || event.key === ' ') { suppressed = null; }
       if (event.key.toLowerCase() === 's') { event.preventDefault(); star(entries[index]); }
       const step = event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : 0;
       if (step) { event.preventDefault(); nodes.get(entries[Math.max(0, Math.min(entries.length - 1, index + step))].id)?.focus(); }
@@ -259,7 +260,8 @@
         }, 550);
       }
     });
-    for (const name of ['pointerup', 'pointercancel', 'pointerleave']) { listen(markers, name, cancelPress); }
+    listen(markers, 'pointerup', cancelPress);
+    listen(markers, 'pointercancel', () => { cancelPress(); suppressed = null; });
     listen(track, 'scroll', () => { cancelPress(); hidePreview(); }, { passive: true });
     listen(doc, 'scroll', schedulePosition, { capture: true, passive: true });
     listen(view, 'resize', () => { hidePreview(); schedulePosition(); });
@@ -295,6 +297,7 @@
           if (!dot) {
             dot = create('button', { type: 'button', 'data-entry-id': entry.id });
             dot.appendChild(create('span', { class: 'tick', 'aria-hidden': 'true' }));
+            dot.addEventListener('pointerleave', cancelPress);
             for (const event of ['mouseenter', 'focus']) {
               dot.addEventListener(event, () => {
                 const current = entries.find(value => value.id === entry.id);
@@ -356,22 +359,32 @@
     }
     const items = catalog?.addons?.['zotero-research@local.invalid']?.updates;
     if (!Array.isArray(items) || !items.length) { throw new Error('Invalid addon release'); }
-    const candidates = items.filter(item => {
-      if (!validVersion(item.version)
+    let latest = null, checked = false;
+    for (const item of items) {
+      if (!validVersion(item?.version)
         || item.update_link !== REPO + '/releases/download/v' + item.version + '/zotero-research-' + item.version + '.xpi') {
-        throw new Error('Invalid addon download');
+        continue;
       }
-      return compare(item.version, options.currentVersion) > 0 && (!options.compatible || options.compatible(item));
-    }).sort((a, b) => compare(b.version, a.version));
-    return candidates.length ? {
-      version: candidates[0].version, url: candidates[0].update_link,
-      notesUrl: REPO + '/releases/tag/v' + candidates[0].version,
+      const newer = compare(item.version, options.currentVersion) > 0;
+      let compatible = true;
+      if (newer && options.compatible) {
+        try { compatible = options.compatible(item); } catch (_) { continue; }
+      }
+      checked = true;
+      if (newer && compatible && (!latest || compare(item.version, latest.version) > 0)) { latest = item; }
+    }
+    if (!checked) { throw new Error('Invalid addon download'); }
+    return latest ? {
+      version: latest.version, url: latest.update_link,
+      notesUrl: REPO + '/releases/tag/v' + latest.version,
     } : null;
   }
   function createChecker(options) {
-    let memory = {}, pending = null;
+    const retry = 3600000, daily = 86400000;
+    let memory = {}, pending = null, unsaved = false;
     const now = options.now || Date.now;
     function read() {
+      if (unsaved) { return memory; }
       try {
         const raw = options.readState();
         const value = typeof raw === 'string' ? JSON.parse(raw) : raw;
@@ -379,26 +392,33 @@
       } catch (_) { /* memory-only fallback */ }
       return memory;
     }
-    function write(value) { memory = value; try { options.writeState(value); } catch (_) { /* checking must not block reading */ } }
+    function write(value) {
+      memory = value;
+      try { unsaved = options.writeState(value) === false; }
+      catch (_) { unsaved = true; } // Ignore stale storage until a write succeeds.
+    }
     function result(force) {
       const saved = read();
-      if (saved.error) { return { status: 'unavailable' }; }
       try {
         const release = available(saved.catalog, options);
+        // A cached upgrade is still useful offline, but cannot prove we are current.
         return release ? { status: 'available', ...release, notify: force || saved.notified !== release.version }
-          : { status: 'current' };
+          : { status: saved.error ? 'unavailable' : 'current' };
       } catch (_) { return { status: 'unavailable' }; }
     }
     return {
       check(force = false) {
         if (pending) { return pending.then(() => result(force)); }
-        if (!force && Number(read().nextCheckAt) > now()) { return Promise.resolve(result(false)); }
-        write({ ...read(), nextCheckAt: now() + 3600000 });
+        const saved = read(), time = now(), remaining = Number(saved.nextCheckAt) - time;
+        if (!force && remaining > 0 && remaining <= (saved.error ? retry : daily)) {
+          return Promise.resolve(result(false));
+        }
+        write({ ...saved, nextCheckAt: time + retry });
         pending = (async () => {
           try {
             const catalog = await options.fetchCatalog(URL);
             available(catalog, options);
-            write({ ...read(), catalog, error: false, nextCheckAt: now() + 86400000 });
+            write({ ...read(), catalog, error: false, nextCheckAt: now() + daily });
           } catch (_) { write({ ...read(), error: true }); }
         })().finally(() => { pending = null; });
         return pending.then(() => result(force));
@@ -462,9 +482,36 @@
   }
 
   function ssePayloads(raw) {
-    return String(raw || '').split(/\r?\n/)
-      .filter((line) => line.startsWith('data:'))
-      .map((line) => line.slice(5).trim());
+    const frames = [];
+    let event = '';
+    let lines = [];
+    const emit = (data, pending = false) => {
+      if (!lines.length && !event) { return; }
+      const payload = lines.join('\n').trim();
+      frames.push({ event, payload, data: data ?? parseJson(payload), pending });
+      lines = [];
+      event = '';
+    };
+    const rows = String(raw || '').split(/\r\n?|\n/);
+    // The empty suffix after a single newline isn't a blank SSE separator.
+    if (rows.at(-1) === '') { rows.pop(); }
+    for (const line of rows) {
+      if (!line) { emit(); }
+      else if (line.startsWith('event:')) {
+        if (lines.length) { emit(); }
+        event = line.slice(6).trim().toLowerCase();
+      } else if (line === 'data' || line.startsWith('data:')) {
+        // Some providers omit the blank separator between standalone JSON
+        // records. Never split a pretty-printed object at one of its children.
+        if (lines.length === 1 && /[}\]]\s*$/.test(lines[0])) {
+          const data = parseJson(lines[0]);
+          if (data !== null || lines[0].trim() === '[DONE]') { emit(data); }
+        }
+        lines.push(line.slice(5).replace(/^ /, ''));
+      }
+    }
+    emit(undefined, Boolean(event));
+    return frames;
   }
 
   function withThinking(response = '', think = '') {
@@ -472,21 +519,13 @@
     return response ? `<think>${think}</think>\n${response}` : `<think>${think}`;
   }
 
-  // Providers differ on whether each frame is a delta or the full text so far.
-  // A shorter later frame can be a rewound cumulative snapshot: keep the longer
-  // text instead of appending the regression.
+  // Only for cumulative snapshots. A delta can legitimately repeat any
+  // suffix of the preceding text and must always be appended verbatim.
   function mergeStreamText(current, next) {
     const left = String(current || '');
     const right = String(next || '');
-    if (!right) { return left; }
-    if (!left || left === right) { return right || left; }
     if (right.startsWith(left)) { return right; }
     if (left.startsWith(right)) { return left; }
-    if (left.endsWith(right)) { return left; }
-    const maxOverlap = Math.min(left.length, right.length);
-    for (let length = maxOverlap; length > 0; length -= 1) {
-      if (left.endsWith(right.slice(0, length))) { return left + right.slice(length); }
-    }
     return left + right;
   }
 
@@ -508,7 +547,7 @@
     // component. Consume only the delimiters directly attached to a marker;
     // ordinary private-use characters elsewhere are answer text and survive.
     text = text.replace(
-      new RegExp(`${pua}*\\b${marker}\\b${pua}*${reference}${lineReference}${pua}*`, 'gi'),
+      new RegExp(`${pua}*\\b${marker}\\b${pua}*${reference}${lineReference}(?:${pua}+${reference}${lineReference})*${pua}*`, 'gi'),
       '',
     );
     // A failed/older decode can leave the same marker without private-use
@@ -534,6 +573,7 @@
   }
 
   function chatGPTSnapshotText(message) {
+    if (!message) { return null; }
     if ((!message?.author?.role || message.author.role === 'assistant')
       && (!message.channel || message.channel === 'final')
       && (!message.recipient || message.recipient === 'all')
@@ -554,13 +594,6 @@
       || ['end_turn', 'stop'].includes(stopReason);
   }
 
-  function chatGPTPatchValue(patch) {
-    const value = Object.prototype.hasOwnProperty.call(patch || {}, 'v') ? patch.v : patch?.value;
-    if (typeof value === 'string') { return value; }
-    if (Array.isArray(value)) { return value.filter((part) => typeof part === 'string').join('\n'); }
-    return null;
-  }
-
   // ---------------------------------------------------------------------------
   // Per-site response parsers (ported from the reference connector)
   // ---------------------------------------------------------------------------
@@ -570,23 +603,40 @@
     const messages = new Map();
     let done = false;
     let streamDone = false;
-    let lastPath = '';
-    let lastOperation = '';
+    const cursor = { path: '', operation: '' };
     const remember = () => {
       const text = chatGPTSnapshotText(state.message);
-      if (text !== null) { messages.set(state.message.id || 'legacy', text); }
+      if (text === null) { return; }
+      // The first patches may precede the id of this very same message.
+      const id = state.message.id || null;
+      if (id) { messages.delete(null); }
+      messages.set(id, text);
     };
-    const apply = (patch) => {
-      const path = patch?.p ?? patch?.path ?? lastPath;
-      const operation = String(patch?.o ?? patch?.op ?? lastOperation).toLowerCase();
-      const value = Object.hasOwn(patch || {}, 'v') ? patch.v : patch?.value;
-      if (operation === 'patch' && Array.isArray(value)) { value.forEach(apply); return; }
+    const snapshot = value => {
+      state = value;
+      done = false;
+      cursor.path = cursor.operation = '';
+      remember();
+    };
+    const apply = (patch, context = cursor, depth = 0) => {
+      if (!patch || typeof patch !== 'object' || depth > 20) { return; }
+      const explicitPath = patch.p ?? patch.path;
+      const path = explicitPath ?? context.path;
+      const operation = String(patch.o ?? patch.op ?? (path === context.path ? context.operation : '')).toLowerCase();
+      const value = Object.hasOwn(patch, 'v') ? patch.v : patch.value;
+      if (operation === 'patch' && Array.isArray(value)) {
+        const nested = { ...context };
+        for (const child of value) { apply(child, nested, depth + 1); }
+        return;
+      }
       if (typeof path !== 'string') { return; }
-      lastPath = path;
-      lastOperation = operation;
-      if (!path && value?.message) { state = value; remember(); return; }
-      const keys = path.split('/').slice(1).map(key => key.replace(/~1/g, '/').replace(/~0/g, '~'));
-      if (!keys.length || keys.some(key => ['__proto__', 'prototype', 'constructor'].includes(key))) { return; }
+      if (!path && value?.message) { snapshot(value); return; }
+      if (!path.startsWith('/')) { return; }
+      const keys = path.slice(1).split('/').map(key => key.replace(/~1/g, '/').replace(/~0/g, '~'));
+      if (keys.some(key => ['__proto__', 'prototype', 'constructor'].includes(key))) { return; }
+      if (value === undefined && (explicitPath == null || (operation !== 'remove' && operation !== 'delete'))) { return; }
+      context.path = path;
+      context.operation = operation;
       let target = state;
       for (let i = 0; i < keys.length - 1; i++) {
         if (!target[keys[i]] || typeof target[keys[i]] !== 'object') {
@@ -595,21 +645,32 @@
         target = target[keys[i]];
       }
       const key = keys.at(-1);
-      if (operation === 'remove' || operation === 'delete') { delete target[key]; }
-      else if ((operation === 'append' || operation === 'add') && typeof target[key] === 'string' && typeof value === 'string') { target[key] += value; }
-      else if (!operation && typeof target[key] === 'string' && typeof value === 'string') { target[key] = mergeStreamText(target[key], value); }
-      else if (value !== undefined) { target[key] = value; }
+      const append = operation === 'append' || operation === 'add';
+      if (Array.isArray(target) && key === '-' && append) { target.push(value); }
+      else if (Array.isArray(target) && (!/^\d+$/.test(key) || Number(key) > target.length)) { return; }
+      else if (operation === 'remove' || operation === 'delete') {
+        if (Array.isArray(target)) { target.splice(Number(key), 1); }
+        else { delete target[key]; }
+      } else if (append && Array.isArray(target[key])) {
+        if (Array.isArray(value)) { target[key] = target[key].concat(value); }
+        else { target[key].push(value); }
+      } else if ((append || !operation) && typeof target[key] === 'string' && typeof value === 'string') {
+        target[key] += value;
+      } else { target[key] = value; }
+      if (path === '/message' || path === '/message/end_turn') { done = false; }
       remember();
     };
-    for (const payload of ssePayloads(raw)) {
-      if (payload === '[DONE]') { done = true; streamDone = true; continue; }
-      const data = parseJson(payload);
-      if (!data) { continue; }
-      if (data.message) { state = { message: data.message }; remember(); }
-      else if (data.v?.message && !data.p) { state = data.v; remember(); lastPath = ''; lastOperation = ''; }
-      else if (Array.isArray(data.v) && data.v.every(value => value && typeof value === 'object')) { data.v.forEach(apply); }
-      else if (data.p || data.path || lastPath) { apply(data); }
-      if (chatGPTFrameDone(data, state.message)) { done = true; }
+    for (const { event, payload, data } of ssePayloads(raw)) {
+      if (payload === '[DONE]') { done = streamDone = true; break; }
+      if (data?.message) { snapshot({ message: data.message }); }
+      else if (data?.v?.message && !(data.p ?? data.path)) { snapshot(data.v); }
+      else if (data?.p == null && data?.path == null && !data?.o && !data?.op
+        && Array.isArray(data?.v) && data.v.every(child => child && typeof child === 'object')) {
+        for (const patch of data.v) { apply(patch); }
+      } else { apply(data); }
+      if (chatGPTFrameDone(data, state.message) || /^(?:done|complete|completed|response\.completed)$/.test(event)) {
+        done = true;
+      }
     }
     return { text: stripChatGPTInternalCitations(Array.from(messages.values()).filter(Boolean).join('\n\n')), done, streamDone };
   }
@@ -701,21 +762,41 @@
   }
 
   function geminiBody(text) {
-    return text.replace(/\[cite.+?\]/g, '').trim();
+    return text.replace(/\[cite(?:_start|:\s*\d+(?:\s*[,–-]\s*\d+)*)\]/gi, '').trim();
   }
 
   function parseDeepSeek(raw) {
+    const frames = ssePayloads(raw);
+    // SSE_REPLY_END can carry a final delta or an error in the next chunk.
+    const pending = frames.at(-1)?.pending;
+    if (pending) { frames.pop(); }
+    const status = sseStatus(frames);
+    if (pending) { status.incomplete = true; }
     const fragments = [];
     let content = '';
     let lastPath = '';
     let lastOperation = 'APPEND';
+    let batchPath = '';
+    let finished = false;
+    const updateStatus = (value, parent = true) => {
+      if (/^(?:FAILED|ERROR|ABORTED|CANCELED|CANCELLED)$/i.test(value)) { status.failed = true; }
+      if (parent) { finished = value === 'FINISHED'; }
+    };
+    const selectContent = (path, operation = 'APPEND') => {
+      lastPath = path;
+      lastOperation = operation;
+    };
     const copyFragment = block => ({
       type: typeof block?.type === 'string' ? block.type : '',
       content: typeof block?.content === 'string' ? block.content : '',
     });
     const setFragments = (blocks, replace) => {
       if (replace) { fragments.length = 0; }
-      for (const block of blocks) { fragments.push(copyFragment(block)); }
+      for (const block of blocks) {
+        if (block?.status) { updateStatus(block.status, false); }
+        fragments.push(copyFragment(block));
+      }
+      selectContent(fragments.length ? 'response/fragments/-1/content' : 'response/content');
     };
     const resolvePath = (path, base = '') => {
       const clean = path.replace(/^\//, '');
@@ -736,8 +817,13 @@
         return;
       }
       if (path === 'response' && value && typeof value === 'object' && !Array.isArray(value)) {
+        if (value.status) { updateStatus(value.status); }
+        if (typeof value.content === 'string') { content = value.content; selectContent('response/content'); }
         if (Array.isArray(value.fragments)) { setFragments(value.fragments, true); }
-        if (typeof value.content === 'string') { content = value.content; }
+        return;
+      }
+      if (/^response\/(?:fragments\/-?\d+\/)?status$/.test(path)) {
+        updateStatus(value, path === 'response/status');
         return;
       }
       if (path === 'response/fragments' && Array.isArray(value)) {
@@ -745,6 +831,7 @@
         return;
       }
       if (path === 'response/content' && typeof value === 'string') {
+        selectContent(path, operation);
         content = operation === 'APPEND' ? content + value : value;
         return;
       }
@@ -754,42 +841,44 @@
       const index = offset < 0 ? fragments.length + offset : offset;
       if (index < 0 || index > fragments.length) { return; }
       if (!match[2] && value && typeof value === 'object' && !Array.isArray(value)) {
+        if (value.status) { updateStatus(value.status, false); }
         fragments[index] = copyFragment(value);
+        selectContent(path + '/content');
         return;
       }
       const block = fragments[index];
       if (!block || typeof value !== 'string') { return; }
       if (match[2] === 'type') { block.type = value; }
       else if (match[2] === 'content') {
+        selectContent(path, operation);
         // APPEND is a delta, not a cumulative prefix: repeated words and
         // whitespace are real answer text and must survive unchanged.
         block.content = operation === 'APPEND' ? block.content + value : value;
       }
     };
-    for (const payload of ssePayloads(raw)) {
-      const data = parseJson(payload);
+    for (const { data } of frames) {
       if (!data) { continue; }
       const hasPath = typeof data.p === 'string';
       const snapshot = data.v?.response && typeof data.v.response === 'object';
       const legacyBlocks = !hasPath && Array.isArray(data.v)
         && data.v.length > 0 && data.v.every(block => block && typeof block.type === 'string');
+      // A pathless list inherits its parent batch. A scalar inherits the last
+      // content destination, even across intervening usage and status events.
+      const batch = !hasPath && !legacyBlocks && Array.isArray(data.v)
+        && (batchPath || (String(data.o).toUpperCase() === 'BATCH' && 'response'));
+      if (finished && !hasPath && !snapshot && !batch && !legacyBlocks) { continue; }
       const path = snapshot ? '' : hasPath ? resolvePath(data.p)
-        : legacyBlocks ? 'response/fragments' : lastPath;
-      const operation = String(data.o || (hasPath ? 'APPEND' : lastOperation)).toUpperCase();
-      if (hasPath) { lastPath = path; }
-      if (hasPath || data.o) { lastOperation = operation; }
+        : legacyBlocks ? 'response/fragments' : batch || lastPath;
+      const operation = String(data.o || (batch ? 'BATCH' : hasPath || legacyBlocks ? 'APPEND' : lastOperation)).toUpperCase();
+      if (operation === 'BATCH') { batchPath = path || 'response'; }
+      else if (snapshot || legacyBlocks) { batchPath = ''; }
       apply(data.v, path, operation);
-      if (snapshot || legacyBlocks || (path === 'response/fragments' && Array.isArray(data.v))) {
-        // Empty typed fragments still select the destination of following
-        // pathless deltas. Metadata without a path must not clear that state.
-        lastPath = fragments.length ? 'response/fragments/-1/content' : 'response/content';
-        lastOperation = 'APPEND';
-      }
     }
     const answers = fragments.filter(block => block.type === 'RESPONSE');
     const response = answers.length ? answers.map(block => block.content).join('') : content;
     const think = fragments.filter(block => block.type === 'THINK').map(block => block.content).join('');
-    return { text: withThinking(response, think), done: false };
+    return { ...status, text: withThinking(response, think),
+      done: (status.done || finished) && !status.failed && !status.incomplete };
   }
 
   function extractFramedJsonObjects(raw) {
@@ -814,82 +903,150 @@
         if (character === '{') { depth += 1; }
         else if (character === '}' && --depth === 0) { end = cursor + 1; break; }
       }
-      if (end < 0) { index = start + 1; continue; }
+      if (end < 0) { return { objects, incomplete: true }; }
       const parsed = parseJson(source.slice(start, end));
-      if (parsed) { objects.push(parsed); index = end; }
-      else { index = start + 1; }
+      if (parsed) { objects.push(parsed); }
+      index = end;
     }
-    return objects;
+    return { objects, incomplete: false };
+  }
+
+  function applyKimiBlock(state, data) {
+    if (data.error) { state.failed = true; }
+    if (Object.hasOwn(data, 'done') && data.done !== false && data.done !== null) { state.done = true; }
+    const block = data.block || {};
+    const thinking = block.think || data.mask === 'block.think';
+    const content = (thinking ? block.think : block.text)?.content;
+    if (typeof content !== 'string' || !content) { return; }
+    const field = thinking ? 'think' : 'response';
+    const previous = state[field] || '';
+    // Only unmasked legacy blocks can represent a growing snapshot.
+    if (/^(?:set|replace)$/i.test(data.op)) { state[field] = content; }
+    else if (!data.mask && !data.op && content.length > previous.length) {
+      state[field] = mergeStreamText(previous, content);
+    } else { state[field] = previous + content; }
+  }
+
+  // Connect envelopes are a flags byte and a big-endian byte length. Decode
+  // only the payload, never the header, and don't allocate the declared size.
+  class KimiFrames {
+    constructor() {
+      this.header = new Uint8Array(5);
+      this.used = 0;
+      this.length = 0;
+      this.count = 0;
+      this.decoder = new TextDecoder();
+      this.body = '';
+    }
+
+    get incomplete() { return this.used !== 0; }
+
+    push(bytes) {
+      this.length += bytes.length;
+      for (let i = 0; i < bytes.length;) {
+        if (this.used < 5) {
+          this.header[this.used++] = bytes[i++];
+          if (this.used < 5) { continue; }
+          this.remaining = new DataView(this.header.buffer).getUint32(1);
+        }
+        const size = Math.min(this.remaining, bytes.length - i);
+        this.remaining -= size;
+        this.body += this.decoder.decode(bytes.subarray(i, i + size), { stream: this.remaining > 0 });
+        i += size;
+        if (this.remaining) { continue; }
+        const flags = this.header[0];
+        const data = parseJson(this.body);
+        // A compressed/unknown envelope cannot be trusted as answer text.
+        if ((flags !== 0 && flags !== 2) || !data || data.error) { this.failed = true; }
+        else if (flags === 2) { this.done = true; }
+        else { applyKimiBlock(this, data); }
+        this.count++;
+        this.used = 0;
+        this.body = '';
+      }
+      return this;
+    }
   }
 
   function parseKimi(raw) {
-    let response = '';
-    let think = '';
-    let streamDone = false;
-    for (const data of extractFramedJsonObjects(raw)) {
-      if (Object.prototype.hasOwnProperty.call(data, 'done')
-        && data.done !== false && data.done !== null) { streamDone = true; }
-      const block = data.block || {};
-      const kind = block.think || data.mask === 'block.think' ? 'think'
-        : block.text || data.mask === 'block.text' ? 'text' : '';
-      const content = kind === 'think'
-        ? (typeof block.think?.content === 'string' ? block.think.content : '')
-        : (typeof block.text?.content === 'string' ? block.text.content : '');
-      if (!content) { continue; }
-      if (kind === 'think') { think = mergeStreamText(think, content); }
-      else { response = mergeStreamText(response, content); }
-    }
-    return { text: withThinking(response, think), done: streamDone };
+    const frames = raw instanceof KimiFrames ? raw
+      : ArrayBuffer.isView(raw) ? new KimiFrames().push(raw) : extractFramedJsonObjects(raw);
+    for (const data of frames.objects || []) { applyKimiBlock(frames, data); }
+    return { text: withThinking(frames.response, frames.think),
+      done: Boolean(frames.done && !frames.failed && !frames.incomplete),
+      failed: Boolean(frames.failed), incomplete: frames.incomplete };
   }
 
   function parseClaude(raw) {
     let response = '';
-    for (const payload of ssePayloads(raw)) {
-      const data = parseJson(payload);
-      if (data?.type === 'completion') { response += data.completion || ''; }
-      else if (data?.type === 'content_block_delta') { response += data.delta?.text || ''; }
+    let think = '';
+    const frames = ssePayloads(raw);
+    const status = sseStatus(frames);
+    for (const { event, data } of frames) {
+      const type = data?.type || event;
+      if (type === 'message_stop') { status.done = true; }
+      else if (type === 'completion' && typeof data?.completion === 'string') { response += data.completion; }
+      else if (type === 'content_block_delta') {
+        if (typeof data?.delta?.thinking === 'string') { think += data.delta.thinking; }
+        else if (typeof data?.delta?.text === 'string') { response += data.delta.text; }
+      }
     }
-    return { text: response, done: false };
+    return { ...status, text: withThinking(response, think), done: status.done && !status.failed && !status.incomplete };
   }
 
   function parseAIStudio(raw) {
-    let data;
-    let candidate = raw;
-    for (let attempt = 0; !data && attempt <= 100; attempt += 1) {
-      data = parseJson(candidate);
-      candidate += ']';
+    // Close only the open arrays in a partial snapshot. Do this once, and
+    // keep the real EOF state separate from the preview shown in progress.
+    const source = String(raw || '').trim();
+    let depth = 0;
+    let quoted = false;
+    let end = 0;
+    for (let i = 0; i < source.length; i++) {
+      const ch = source[i];
+      if (quoted && ch === '\\') { i++; }
+      else if (ch === '"') { quoted = !quoted; }
+      else if (!quoted && ch === '[') { depth++; }
+      else if (!quoted && ch === ']' && --depth === 0) { end = i + 1; break; }
     }
+    const data = !quoted && depth >= 0 && parseJson(end ? source.slice(0, end) : source + ']'.repeat(depth));
+    const items = Array.isArray(data?.[0]) ? data[0] : [];
     let think = '';
     let response = '';
-    for (const item of data?.[0] || []) {
-      const text = item?.[0]?.[0]?.[0]?.[0]?.[0]?.[1];
-      if (!text) { continue; }
-      if (item?.[0]?.[0]?.[0]?.[0]?.[0]?.[12]) { think += text; }
+    for (const item of items) {
+      const part = item?.[0]?.[0]?.[0]?.[0]?.[0];
+      const text = part?.[1];
+      if (!Array.isArray(part) || typeof text !== 'string') { continue; }
+      if (part[12]) { think += text; }
       else { response += text; }
     }
-    return { text: withThinking(response, think), done: false };
+    const tail = end ? source.slice(end).trim() : '';
+    const status = sseStatus(ssePayloads(tail));
+    status.incomplete ||= !end || !data || Boolean(tail && !/^(?:data:|event:|:)/.test(tail));
+    return { ...status, text: withThinking(response, think), done: status.done && !status.failed && !status.incomplete };
   }
 
   function genericNetworkDone(source) {
-    return /(?:^|\n)\s*(?:data\s*:\s*\[DONE\]|event\s*:\s*(?:done|complete|completed|SSE_REPLY_END))\s*(?:$|\n)/im.test(source)
-      || /"(?:done|complete|completed|finished|finished_successfully)"\s*:\s*true/i.test(source);
+    const frames = Array.isArray(source) ? source : ssePayloads(source);
+    return frames.some(({ event, payload, data }) => payload === '[DONE]'
+      || /^(?:done|complete|completed|sse_reply_end)$/.test(event)
+      || ['done', 'complete', 'completed', 'finished', 'finished_successfully'].some(key => data?.[key] === true));
+  }
+
+  function sseStatus(frames) {
+    return {
+      done: genericNetworkDone(frames),
+      failed: frames.some(({ event, data }) => /^(?:error|abort|failed)$/.test(event)
+        || data?.type === 'error' || Boolean(data?.error)),
+      incomplete: frames.some(({ payload, data }) => payload !== '[DONE]' && !data && /^(?:\{|\[)/.test(payload)),
+    };
   }
 
   // Some providers close a valid response without a terminal event. Keep the
   // idle fallback for that case, but never for a visibly unfinished frame.
-  function incompleteResponse(site, raw, text) {
-    if (!text || site === 'ChatGPT' || site === 'Gemini') { return false; }
-    if (text.startsWith('<think>') && !text.includes('</think>')) { return true; }
-    if (site === 'AIStudio') { return !parseJson(raw); }
-    if (site !== 'Claude' && site !== 'DeepSeek') { return false; }
-    if (/^event:\s*(?:error|abort|failed)\s*$/im.test(raw)) { return true; }
-    return ssePayloads(raw).some(payload => {
-      if (!payload || payload === '[DONE]') { return false; }
-      const data = parseJson(payload);
-      return (!data && (payload.startsWith('{') || payload.startsWith('[')))
-        || data?.type === 'error' || Boolean(data?.error)
-        || (data?.p === 'response/status' && /^(?:FAILED|ERROR|ABORTED|CANCELED|CANCELLED)$/i.test(data.v));
-    });
+  function incompleteResponse(site, parsed) {
+    if (!parsed?.text || site === 'ChatGPT' || site === 'Gemini') { return false; }
+    return parsed.incomplete || parsed.failed
+      || (parsed.text.startsWith('<think>') && !parsed.text.includes('</think>'));
   }
 
   // Read the rendered answer as Markdown, retaining the original math source
@@ -916,24 +1073,34 @@
         const code = node.querySelector('code') || node;
         const language = /language-([\w+-]+)/.exec(code.className || '')?.[1] || '';
         const text = code.textContent || '';
-        const fence = '`'.repeat(Math.max(3, ...((text.match(/`+/g) || []).map(value => value.length + 1))));
+        let width = 3;
+        for (const match of text.matchAll(/`+/g)) { width = Math.max(width, match[0].length + 1); }
+        const fence = '`'.repeat(width);
         return '\n' + fence + language + '\n' + text + '\n' + fence + '\n';
       }
-      if (tag === 'code') { return '`' + content() + '`'; }
+      if (tag === 'code') {
+        const literal = node.textContent || '';
+        let width = 1;
+        for (const match of literal.matchAll(/`+/g)) { width = Math.max(width, match[0].length + 1); }
+        const marker = '`'.repeat(width);
+        const space = /^`|`$/.test(literal) ? ' ' : '';
+        return marker + space + literal + space + marker;
+      }
       if (/^h[1-6]$/.test(tag)) { return '\n' + '#'.repeat(Number(tag[1])) + ' ' + content() + '\n'; }
       if (tag === 'strong' || tag === 'b') { return '**' + content() + '**'; }
       if (tag === 'em' || tag === 'i') { return '*' + content() + '*'; }
       if (tag === 'br') { return '\n'; }
       if (tag === 'hr') { return '\n---\n'; }
       if (tag === 'li') { return '\n' + (node.parentElement?.localName === 'ol'
-        ? (Array.from(node.parentElement.children).indexOf(node) + 1) + '. ' : '- ') + content().trim(); }
+        ? (Array.from(node.parentElement.children).indexOf(node) + node.parentElement.start) + '. ' : '- ') + content().trim(); }
       if (tag === 'blockquote') { return '\n' + content().trim().split('\n').map(line => '> ' + line).join('\n') + '\n'; }
       if (tag === 'a') {
         const href = node.getAttribute('href') || '';
         return /^https?:\/\//.test(href) ? '[' + content() + '](' + href + ')' : content();
       }
       if (tag === 'table') {
-        const rows = Array.from(node.querySelectorAll('tr'), row => Array.from(row.children, cell => walk(cell).trim()));
+        const rows = Array.from(node.rows || [], row => Array.from(row.cells, cell =>
+          walk(cell).trim().replace(/\n+/g, ' ').replace(/(^|[^\\])\|/g, '$1\\|')));
         if (!rows.length) { return ''; }
         return '\n' + rows.map((row, index) => '| ' + row.join(' | ') + ' |'
           + (index === 0 ? '\n| ' + row.map(() => '---').join(' | ') + ' |' : '')).join('\n') + '\n';
@@ -992,9 +1159,9 @@
   };
 
   function siteConfig() {
-    const host = location.host;
+    const host = location.hostname;
     for (const [name, config] of Object.entries(SITES)) {
-      if (config.hosts.some((entry) => host.includes(entry))) { return { name, ...config }; }
+      if (config.hosts.includes(host)) { return { name, ...config }; }
     }
     return null;
   }
@@ -1009,8 +1176,8 @@
       this.preferenceKey = 'zra-timeline-visible-' + config.name;
       this.enabled = GM_getValue(this.preferenceKey, true) !== false;
       this.key = '';
-      this.lastNodes = new Map();
-      this.oldRouteNodes = new Map();
+      this.lastNodes = new WeakMap();
+      this.oldRouteNodes = new WeakMap();
       this.host = document.createElement('div');
       this.host.setAttribute('data-zra-web-timeline', '');
       document.documentElement.appendChild(this.host);
@@ -1023,8 +1190,16 @@
         if (this.stopped || this.timer || typeof document === 'undefined' || !document || document.hidden) { return; }
         this.timer = setTimeout(() => { this.timer = null; this.refresh(); }, 200);
       };
+      const selector = this.userSelector();
       this.observer = new MutationObserver(records => {
-        if (records.some(record => !this.host.contains(record.target))) { this.schedule(); }
+        if (this.stopped || typeof location === 'undefined' || typeof document === 'undefined' || !document || document.hidden) { return; }
+        if (this.key !== this.conversationKey() || !this.host.isConnected || records.some(record => {
+          const target = record.target.nodeType === 1 ? record.target : record.target.parentElement;
+          if (!target || this.host.contains(target)) { return false; }
+          if (target.closest(selector)) { return true; }
+          return [...record.addedNodes, ...record.removedNodes].some(node =>
+            node.nodeType === 1 && (node.matches(selector) || node.querySelector(selector)));
+        })) { this.schedule(); }
       });
       this.onRoute = () => this.schedule();
       this.onVisibility = () => { if (!document.hidden) { this.schedule(); } };
@@ -1036,7 +1211,7 @@
         this.saveEnabled(!this.enabled); this.rail.setEnabled(this.enabled);
       });
       // Cross-tab bookmark updates do not touch connection locks.
-      GM_addValueChangeListener(this.starKey, () => this.schedule());
+      if (typeof GM_addValueChangeListener === 'function') { GM_addValueChangeListener(this.starKey, () => this.schedule()); }
       this.start();
     }
 
@@ -1088,7 +1263,7 @@
       catch (_) { notify('星标未能保存到本机，刷新后可能丢失。'); }
     }
 
-    collectUsers() {
+    userSelector() {
       const selectors = {
         ChatGPT: '[data-turn="user"], [data-message-author-role="user"]',
         Gemini: 'user-query, user-query-content, .user-query-bubble-with-background',
@@ -1097,7 +1272,11 @@
         Claude: SITES.Claude.input.message,
         AIStudio: 'ms-chat-turn',
       };
-      const candidates = [...document.querySelectorAll(selectors[this.config.name])].filter(node => {
+      return selectors[this.config.name];
+    }
+
+    collectUsers() {
+      const candidates = [...document.querySelectorAll(this.userSelector())].filter(node => {
         if (node.closest('form, [contenteditable="true"], [hidden], [aria-hidden="true"], nav, aside')) { return false; }
         if (this.config.name === 'AIStudio') {
           return node.matches('[data-turn-role="user" i], [data-role="user" i]')
@@ -1106,7 +1285,13 @@
         return true;
       });
       // Prefer the outer turn over nested body/bubble wrappers.
-      return candidates.filter(node => !candidates.some(parent => parent !== node && parent.contains(node)));
+      const turns = new Set(candidates);
+      return candidates.filter(node => {
+        for (let parent = node.parentElement; parent; parent = parent.parentElement) {
+          if (turns.has(parent)) { return false; }
+        }
+        return true;
+      });
     }
 
     userText(node) {
@@ -1123,19 +1308,20 @@
       if (!this.host.isConnected) { document.documentElement.appendChild(this.host); }
       const key = this.conversationKey();
       if (key !== this.key) {
-        this.oldRouteNodes = this.lastNodes; this.lastNodes = new Map();
+        this.oldRouteNodes = this.lastNodes; this.lastNodes = new WeakMap();
         this.key = key; this.rail.update([]);
       }
       const stars = new Set(this.readBookmarks().find(record => record.key === key)?.ids || []);
       const occurrences = new Map();
-      const nextNodes = new Map();
+      const nextNodes = new WeakMap();
       const entries = [];
       for (const node of this.collectUsers()) {
         const text = this.userText(node);
         const identity = node.getAttribute('data-turn-id') || node.getAttribute('data-message-id')
           || node.getAttribute('data-um-id') || node.id;
         const stamp = identity + '\n' + text;
-        if (this.oldRouteNodes.has(node) && this.oldRouteNodes.get(node) === stamp) { continue; }
+        if (this.oldRouteNodes.get(node) === stamp) { continue; }
+        this.oldRouteNodes.delete(node);
         nextNodes.set(node, stamp);
         const base = identity ? 'id:' + identity : 'text:' + this.api.fingerprint(text);
         const ordinal = occurrences.get(base) || 0; occurrences.set(base, ordinal + 1);
@@ -1158,49 +1344,136 @@
       this.activeStreams = new Map();
       this.activeRequests = new Map();
       this.requestStarts = new Map();
+      this.captures = new Set();
       this.setupFetch();
       this.setupXHR();
     }
 
-    clearIdle() {
+    cancelIdle() {
       this.idleToken = null;
       if (this.idleTimer) { clearTimeout(this.idleTimer); this.idleTimer = null; }
     }
 
+    // Connector calls this on task reset. Pending reads may never yield a
+    // chunk on which to notice the task change.
+    clearIdle() {
+      this.cancelIdle();
+      this.answerEpoch = undefined;
+      this.pendingFailure = null;
+      for (const capture of this.captures) { this.release(capture, true); }
+    }
+
+    matches(url, method) {
+      const c = this.connector;
+      const output = c.config?.output;
+      return c.isRunning && c.currentTaskId && !c.doneSignal && output?.type === 'network'
+        && /^(?:GET|POST)$/i.test(method) && !url.includes('zotero-research') && output.regex?.test(url);
+    }
+
+    current(capture) {
+      const c = this.connector;
+      return this.captures.has(capture) && c.isRunning && !c.doneSignal && c.currentTaskId === capture.taskId
+        && (capture.epoch === undefined || capture.epoch === c.captureEpoch);
+    }
+
+    // Pending headers veto DOM completion on the first request. Once there
+    // is an answer, unrelated probes must not hold its completion hostage.
+    updateActivity(taskId) {
+      let requests = 0;
+      let streams = 0;
+      for (const capture of this.captures) {
+        if (capture.taskId !== taskId || (capture.epoch === undefined && this.answerEpoch === this.connector.captureEpoch)) { continue; }
+        if (!capture.streamOnly) { requests++; }
+        if (capture.reader) { streams++; }
+      }
+      if (requests) { this.activeRequests.set(taskId, requests); }
+      else { this.activeRequests.delete(taskId); }
+      if (streams) { this.activeStreams.set(taskId, streams); }
+      else { this.activeStreams.delete(taskId); }
+    }
+
+    observe(taskId, streamOnly = false) {
+      const capture = { taskId, streamOnly };
+      this.captures.add(capture);
+      if (!streamOnly) { this.requestStarts.set(taskId, (this.requestStarts.get(taskId) || 0) + 1); }
+      this.updateActivity(taskId);
+      return capture;
+    }
+
+    release(capture, cancelled = false) {
+      if (!this.captures.delete(capture)) { return; }
+      const { taskId, reader } = capture;
+      if (reader && !capture.eof) {
+        // Never await cancellation of a tee branch: the page owns the other.
+        try { Promise.resolve(reader.cancel?.()).catch(() => {}); } catch (_) { /* already closed */ }
+      }
+      capture.detach?.();
+      this.updateActivity(taskId);
+      if (!cancelled && this.connector.currentTaskId === taskId
+        && (capture.epoch !== undefined || this.answerEpoch !== this.connector.captureEpoch)) {
+        if (this.pendingFailure === taskId && !this.activeRequests.has(taskId)) {
+          this.pendingFailure = null;
+          this.interrupt(taskId, this.connector.captureEpoch);
+          return;
+        }
+        this.scheduleIdle(taskId);
+      }
+    }
+
+    activate(capture) {
+      const c = this.connector;
+      this.cancelIdle();
+      this.pendingFailure = null;
+      capture.epoch = ++c.captureEpoch;
+      // Set iteration is in request order. A response with actual content
+      // supersedes older readers, never a newer request awaiting its headers.
+      for (const earlier of this.captures) {
+        if (earlier === capture) { break; }
+        this.release(earlier, true);
+      }
+      if (c.config.name === 'ChatGPT') {
+        c.chatGPTTransportDone = false;
+        c.chatGPTStreamDone = false;
+        c.chatGPTNetworkText = '';
+        c.cancelChatGPTCompletion?.();
+        c.cancelChatGPTCompletion = null;
+      }
+      if (c.config.name === 'Gemini') {
+        c.geminiTransportDone = false;
+        c.geminiCandidateDone = false;
+        c.geminiNetworkText = '';
+        c.cancelGeminiCompletion?.();
+        c.cancelGeminiCompletion = null;
+      }
+      this.updateActivity(capture.taskId);
+    }
+
     beginRequest(taskId) {
-      this.clearIdle();
-      if (this.connector.currentTaskId === taskId && this.connector.config.name === 'ChatGPT') {
-        this.connector.chatGPTTransportDone = false;
-        this.connector.chatGPTStreamDone = false;
-        this.connector.cancelChatGPTCompletion?.();
-        this.connector.cancelChatGPTCompletion = null;
-      }
-      if (this.connector.currentTaskId === taskId && this.connector.config.name === 'Gemini') {
-        this.connector.geminiTransportDone = false;
-        this.connector.geminiCandidateDone = false;
-        this.connector.geminiNetworkText = '';
-        this.connector.cancelGeminiCompletion?.();
-        this.connector.cancelGeminiCompletion = null;
-      }
-      this.activeRequests.set(taskId, (this.activeRequests.get(taskId) || 0) + 1);
-      this.requestStarts.set(taskId, (this.requestStarts.get(taskId) || 0) + 1);
-      const captureEpoch = ++this.connector.captureEpoch;
-      let released = false;
-      const release = () => {
-        if (released) { return; }
-        released = true;
-        const remaining = (this.activeRequests.get(taskId) || 1) - 1;
-        if (remaining) { this.activeRequests.set(taskId, remaining); }
-        else { this.activeRequests.delete(taskId); }
-        if (this.connector.currentTaskId === taskId) { this.scheduleIdle(taskId); }
-      };
-      release.captureEpoch = captureEpoch;
+      const capture = this.observe(taskId);
+      this.activate(capture);
+      const release = () => this.release(capture);
+      release.captureEpoch = capture.epoch;
       return release;
+    }
+
+    fail(capture, error) {
+      if (!this.current(capture)) { return; }
+      const { taskId, epoch } = capture;
+      const c = this.connector;
+      if (epoch === undefined && (this.answerEpoch === c.captureEpoch || c.lastDataSource === 'network')) { return; }
+      // Another request may still supply the answer. Revisit this failure
+      // when the last request closes without activating a response.
+      if (epoch === undefined && this.activeRequests.get(taskId) > 1) {
+        this.pendingFailure = taskId;
+        return;
+      }
+      if (error) { console.warn('[Zotero relay] network capture failed', error.name); }
+      this.interrupt(taskId, epoch ?? c.captureEpoch);
     }
 
     scheduleIdle(taskId) {
       if (this.connector.currentTaskId !== taskId || this.connector.doneSignal) { return; }
-      this.clearIdle();
+      this.cancelIdle();
       if (this.connector.config.name === 'Gemini') {
         this.connector.scheduleGeminiCompletion();
         this.connector.startDomWatcher();
@@ -1235,6 +1508,8 @@
       return {
         text: typeof parsed === 'string' ? parsed : String(parsed?.text || ''),
         done: hasDone ? Boolean(parsed.done) : genericNetworkDone(allText),
+        failed: Boolean(parsed?.failed),
+        incomplete: Boolean(parsed?.incomplete),
         streamDone: Boolean(parsed?.streamDone),
         candidateDone: Boolean(parsed?.candidateDone),
         waitingForResponse: Boolean(parsed?.waitingForResponse),
@@ -1242,23 +1517,33 @@
       };
     }
 
-    handleCapture(allText, taskId, captureEpoch) {
+    handleCapture(allText, taskId, captureEpoch, capture) {
       if (this.connector.currentTaskId !== taskId || !this.connector.isRunning || this.connector.doneSignal
         || (captureEpoch !== undefined && captureEpoch !== this.connector.captureEpoch)) { return; }
-      if (this.connector.lastTask) {
-        this.connector.lastTask.networkCaptures += 1;
-        this.connector.lastTask.networkChars = allText.length;
-      }
       const outputConfig = this.connector.config.output;
       if (!outputConfig?.parser) { return; }
       const parseStarted = performance.now();
       const parsed = this.parseOutput(outputConfig, allText);
+      if (capture && capture.epoch === undefined) {
+        if (!parsed.text || !parsed.hasAnswer
+          || (this.answerEpoch === this.connector.captureEpoch && incompleteResponse(this.connector.config.name, parsed))) {
+          return parsed;
+        }
+        this.activate(capture);
+      }
+      if (parsed.text && parsed.hasAnswer && this.answerEpoch !== this.connector.captureEpoch) {
+        this.answerEpoch = this.connector.captureEpoch;
+        this.updateActivity(taskId);
+      }
+      if (parsed.done && incompleteResponse(this.connector.config.name, parsed)) { parsed.done = false; }
       if (this.connector.lastTask) {
+        this.connector.lastTask.networkCaptures += 1;
+        this.connector.lastTask.networkChars = allText.length;
+        this.connector.lastTask.networkDone = parsed.done;
         const elapsed = Math.round(performance.now() - parseStarted);
         this.connector.lastTask.networkParsingTotalMs = (this.connector.lastTask.networkParsingTotalMs || 0) + elapsed;
         this.connector.lastTask.networkParsingMaxMs = Math.max(this.connector.lastTask.networkParsingMaxMs || 0, elapsed);
       }
-      if (this.connector.lastTask) { this.connector.lastTask.networkDone = parsed.done; }
       if (this.connector.config.name === 'Gemini') {
         const connector = this.connector;
         if (connector.doneSignal) { return; }
@@ -1273,7 +1558,7 @@
         }
         connector.scheduleGeminiCompletion();
         connector.startDomWatcher();
-        return;
+        return parsed;
       }
       if (this.connector.config.name === 'ChatGPT') {
         const connector = this.connector;
@@ -1292,19 +1577,17 @@
         return parsed;
       }
       if (parsed.text) {
-        this.answerEpoch = this.connector.captureEpoch;
         this.connector.onNewData(parsed.text, parsed.done, 'network');
-        if (parsed.done || parsed.waitingForResponse) { this.clearIdle(); }
+        if (parsed.done || parsed.waitingForResponse) { this.cancelIdle(); }
         else { this.scheduleIdle(taskId); }
-      } else if (parsed.done && this.connector.accumulatedText) {
-        this.connector.onNewData(this.connector.accumulatedText, true, 'network');
       }
+      return parsed;
     }
 
     interrupt(taskId, epoch) {
       const c = this.connector;
       if (!c.isRunning || c.currentTaskId !== taskId || c.doneSignal || epoch !== c.captureEpoch) { return; }
-      this.clearIdle();
+      this.cancelIdle();
       c.stopDomWatcher();
       // Use the normal ordered update path so a delayed progress ACK or a
       // temporary bridge outage cannot turn the failed snapshot into success.
@@ -1319,26 +1602,25 @@
     setupFetch() {
       const originalFetch = unsafeWindow && typeof unsafeWindow.fetch === 'function'
         ? unsafeWindow.fetch : null;
-      if (!originalFetch) { return; } // environments without fetch (tests, old engines)
+      if (!originalFetch) { return; }
       const self = this;
       const proxy = new Proxy(originalFetch, {
         apply(target, thisArg, args) {
           const fetchPromise = Reflect.apply(target, thisArg, args);
-          const input = args[0];
-          const urlStr = typeof input === 'string' ? input : (input instanceof URL ? input.href : (input?.url || ''));
-          if (urlStr.includes('zotero-research')) { return fetchPromise; }
-          const outputConfig = self.connector.config?.output;
-          if (self.connector.isRunning && self.connector.currentTaskId
-            && outputConfig?.type === 'network' && outputConfig.regex?.test(urlStr)) {
-            const taskId = self.connector.currentTaskId;
-            const release = self.beginRequest(taskId);
-            fetchPromise.then(async (response) => {
-              if (!response.ok) { self.interrupt(taskId, release.captureEpoch); return; }
-              try {
-                const cloned = response.clone();
-                if (cloned.body) { await self.readStream(cloned.body, taskId, release.captureEpoch); }
-              } catch (_) { /* Uncloneable responses can still be read from the page. */ }
-            }, () => self.interrupt(taskId, release.captureEpoch)).finally(release);
+          const [input, init] = args;
+          // URL and Request can come from the page's realm, not the sandbox.
+          const url = typeof input === 'string' ? input : input?.url || input?.href || '';
+          if (self.matches(url, init?.method || input?.method || 'GET')) {
+            const capture = self.observe(self.connector.currentTaskId);
+            fetchPromise.then(async response => {
+              if (!self.current(capture)) { return; }
+              if (!response.ok) { self.fail(capture); return; }
+              if (response.status === 204 || /^text\/html\b/i.test(response.headers?.get?.('content-type'))) { return; }
+              let clone;
+              try { clone = response.clone(); }
+              catch (_) { return; } // The page can still render an uncloneable body.
+              if (clone.body) { await self.readStream(clone.body, capture.taskId, undefined, capture); }
+            }).catch(error => self.fail(capture, error)).finally(() => self.release(capture));
           }
           return fetchPromise;
         },
@@ -1347,97 +1629,131 @@
       unsafeWindow.fetch = proxy;
     }
 
-    async readStream(stream, taskId, captureEpoch = this.connector.captureEpoch) {
-      const reader = stream.getReader();
-      this.clearIdle();
-      this.activeStreams.set(taskId, (this.activeStreams.get(taskId) || 0) + 1);
-      // Kimi prefixes JSON objects with binary frame lengths.
-      const decoder = new TextDecoder('utf-8', { fatal: this.connector.config.name !== 'Kimi' });
-      let allText = '';
+    consume(capture, body) {
+      const parsed = this.handleCapture(body, capture.taskId, capture.epoch, capture);
+      if (parsed?.text) { capture.hasText = true; }
+      capture.parsed = parsed;
+      if (parsed?.failed) { this.fail(capture); }
+    }
+
+    checkEnd(capture) {
+      // Only bytes parsed from this response can make its EOF incomplete.
+      // A partial AI Studio item can hide the preceding complete items.
+      if (capture.hasText && (capture.parsed?.incomplete
+        || incompleteResponse(this.connector.config.name, capture.parsed))) { this.fail(capture); }
+    }
+
+    async readStream(stream, taskId, captureEpoch = this.connector.captureEpoch, request) {
+      const capture = request || this.observe(taskId, true);
+      if (!request) { capture.epoch = captureEpoch; }
+      const decoder = new TextDecoder();
+      let body = '';
       try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) { break; }
-          if (this.connector.currentTaskId !== taskId || this.connector.captureEpoch !== captureEpoch) { break; }
-          allText += decoder.decode(value, { stream: true });
-          const parsed = this.handleCapture(allText, taskId, captureEpoch);
-          if (this.connector.config.name === 'ChatGPT' && parsed?.streamDone) {
-            // Cancel only this cloned reader; the page's response stays under
-            // the page's control. Do not wait for an SSE keepalive connection.
-            try { Promise.resolve(reader.cancel?.()).catch(() => {}); } catch (_) { /* already closed */ }
+        capture.reader = stream.getReader();
+        this.updateActivity(taskId);
+        while (this.current(capture)) {
+          const { done, value } = await capture.reader.read();
+          if (!this.current(capture)) { break; }
+          if (done) {
+            capture.eof = true;
+            if (body instanceof KimiFrames) {
+              if (body.incomplete) { this.fail(capture); }
+            } else {
+              // UTF-8 emits replacements for bad bytes during a read. A
+              // replacement only on flush means EOF cut a code point short.
+              if (decoder.decode() && capture.hasText) { this.fail(capture); }
+            }
+            this.checkEnd(capture);
             break;
           }
+          if (!value?.length) { continue; }
+          if (!body && this.connector.config.name === 'Kimi' && value[0] <= 3) { body = new KimiFrames(); }
+          if (body instanceof KimiFrames) {
+            const count = body.count;
+            body.push(value);
+            if (count === body.count) { continue; }
+          } else {
+            const chunk = decoder.decode(value, { stream: true });
+            if (!chunk) { continue; }
+            body += chunk;
+          }
+          this.consume(capture, body);
+          if (capture.parsed?.streamDone) { break; }
         }
-        const tail = decoder.decode();
-        if (tail) {
-          allText += tail;
-          this.handleCapture(allText, taskId, captureEpoch);
-        }
-        if (incompleteResponse(this.connector.config.name, allText, this.connector.accumulatedText)) {
-          this.interrupt(taskId, captureEpoch);
-        }
-      } catch (_) {
-        this.interrupt(taskId, captureEpoch);
+      } catch (error) {
+        this.fail(capture, error);
       } finally {
-        const remaining = (this.activeStreams.get(taskId) || 1) - 1;
-        if (remaining) { this.activeStreams.set(taskId, remaining); }
-        else { this.activeStreams.delete(taskId); }
-        try { reader.releaseLock(); } catch (_) {}
-        if (this.connector.currentTaskId === taskId && !this.connector.doneSignal
-          && this.connector.accumulatedText) { this.scheduleIdle(taskId); }
+        this.release(capture);
+        try { capture.reader?.releaseLock?.(); } catch (_) { /* already released */ }
       }
     }
 
     setupXHR() {
       // Tampermonkey may expose a different constructor inside its sandbox.
-      // Hook the page's XHR, as setupFetch already does for page fetch.
       const PageXHR = unsafeWindow?.XMLHttpRequest || XMLHttpRequest;
       const originalOpen = PageXHR.prototype.open;
+      const cleanup = new WeakMap();
       const self = this;
       PageXHR.prototype.open = function (method, url, ...rest) {
-        const urlStr = typeof url === 'string' ? url : (url instanceof URL ? url.href : String(url));
-        if (!urlStr.includes('zotero-research')) {
-          const outputConfig = self.connector.config?.output;
-          if (self.connector.isRunning && self.connector.currentTaskId
-            && outputConfig?.type === 'network' && outputConfig.regex?.test(urlStr)) {
-            const taskId = self.connector.currentTaskId;
-            let release = null;
-            let capturedLength = -1;
-            const started = () => { release = self.beginRequest(taskId); };
-            const interrupted = () => self.interrupt(taskId, release?.captureEpoch);
-            const captured = function () {
-              if (self.connector.currentTaskId !== taskId || self.connector.doneSignal) { return; }
-              if (![3, 4].includes(this.readyState)) { return; }
-              if (this.status >= 400) { interrupted(); return; }
-              try {
-                const body = this.responseText;
-                // progress and readystatechange may describe the same bytes.
-                // Parse once, including the final transport tail at loadend.
-                if (body.length === capturedLength) { return; }
-                capturedLength = body.length;
-                self.handleCapture(body, taskId, release?.captureEpoch);
-              }
-              catch (error) { console.warn('[Zotero relay] xhr parse', error); }
-            };
-            const ended = () => {
-              captured.call(this);
-              if (capturedLength > 0 && incompleteResponse(self.connector.config.name,
-                this.responseText, self.connector.accumulatedText)) { interrupted(); }
-              if (release) { release(); }
-              for (const event of ['abort', 'error', 'timeout']) { this.removeEventListener(event, interrupted); }
-              this.removeEventListener('loadstart', started);
-              this.removeEventListener('readystatechange', captured);
-              this.removeEventListener('progress', captured);
-              this.removeEventListener('loadend', ended);
-            };
-            this.addEventListener('loadstart', started, { once: true });
-            for (const event of ['abort', 'error', 'timeout']) { this.addEventListener(event, interrupted); }
-            this.addEventListener('readystatechange', captured);
-            this.addEventListener('progress', captured);
-            this.addEventListener('loadend', ended, { once: true });
+        const matches = self.matches(String(url), method);
+        cleanup.get(this)?.(matches);
+        const result = originalOpen.apply(this, [method, url, ...rest]);
+        if (!matches) { return result; }
+        const taskId = self.connector.currentTaskId;
+        let capture;
+        let capturedLength = 0;
+        const detach = () => {
+          cleanup.delete(this);
+          for (const [event, handler] of Object.entries(handlers)) { this.removeEventListener(event, handler); }
+        };
+        const release = () => {
+          if (capture) { self.release(capture); }
+          else { detach(); }
+        };
+        const started = () => {
+          if (!capture && self.connector.currentTaskId === taskId && !self.connector.doneSignal) {
+            capture = self.observe(taskId);
+            capture.detach = detach;
           }
-        }
-        return originalOpen.apply(this, [method, url, ...rest]);
+        };
+        const interrupted = () => {
+          try { if (capture) { self.fail(capture); } }
+          finally { release(); }
+        };
+        const captured = () => {
+          if (!capture || !self.current(capture) || ![3, 4].includes(this.readyState)) { return; }
+          try {
+            if (this.status === 0 || this.status >= 400) {
+              if (this.readyState === 4) { interrupted(); }
+              return;
+            }
+            let body;
+            if (!this.responseType || this.responseType === 'text') { body = this.responseText; }
+            else if (this.responseType === 'arraybuffer' && self.connector.config.name === 'Kimi'
+              && this.readyState === 4 && this.response) { body = new Uint8Array(this.response); }
+            if (!body?.length || body.length === capturedLength) { return; }
+            capturedLength = body.length;
+            self.consume(capture, body);
+          } catch (error) {
+            self.fail(capture, error);
+          }
+        };
+        const ended = () => {
+          try {
+            captured();
+            if (capture && self.current(capture)) { self.checkEnd(capture); }
+          } finally { release(); }
+        };
+        const handlers = { loadstart: started, readystatechange: captured, progress: captured,
+          abort: interrupted, error: interrupted, timeout: interrupted, loadend: ended };
+        // open() may discard the in-flight request without firing loadend.
+        cleanup.set(this, replacing => {
+          if (this.readyState === 4) { ended(); }
+          else if (!replacing && capture?.hasText) { interrupted(); }
+          else { release(); }
+        });
+        for (const [event, handler] of Object.entries(handlers)) { this.addEventListener(event, handler); }
+        return result;
       };
       PageXHR.prototype.open.toString = () => 'function open() { [native code] }';
     }
@@ -1505,11 +1821,25 @@
       || /(?:HTTP\s+404|Not Found)/i.test(String(error?.message || error || ''));
   }
 
+  function randomSecret() {
+    const bytes = crypto.getRandomValues(new Uint8Array(32));
+    return Array.from(bytes, value => value.toString(16).padStart(2, '0')).join('');
+  }
+
+  function browserToken() {
+    const key = 'zra-pairing-v1';
+    const value = GM_getValue(key, '');
+    if (typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)) { return value; }
+    const token = randomSecret();
+    GM_setValue(key, token);
+    return token;
+  }
+
   class Connector {
     constructor(config) {
       this.config = config;
       if (config.output?.type === 'network') { this.proxy = new NetworkProxy(this); }
-      this.sessionSecret = Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
+      this.sessionSecret = randomSecret();
       this.isConnected = false;
       this.isRunning = false;
       this.currentTaskId = null;
@@ -1517,6 +1847,7 @@
       this.lastDataSource = null;
       this.doneSignal = false;
       this.captureEpoch = 0;
+      this.updateRetryCount = 0;
       this.isSendingUpdate = false;
       this.hasPendingData = false;
       this.awaitingManualSend = false;
@@ -1618,8 +1949,16 @@
       this.lastTrace = entry;
       const entries = [entry, ...this.readDiagnosticHistory().filter(old => old.runtime.id !== this.runtime.id)].slice(0, 4);
       try {
-        const serialized = JSON.stringify(entries);
-        if (serialized.length > 48000) { throw new Error('diagnostic capacity'); }
+        let serialized = JSON.stringify(entries);
+        while (serialized.length > 48000 && entries.length > 1) {
+          entries.pop();
+          serialized = JSON.stringify(entries);
+        }
+        if (serialized.length > 48000) {
+          const { id, phase, endReason, capturedChars } = entry.lastTask || {};
+          serialized = JSON.stringify([{ runtime: entry.runtime, recordedAt: entry.recordedAt,
+            events: entry.events.slice(-5), lastTask: { id, phase, endReason, capturedChars }, trimmed: true }]);
+        }
         sessionStorage.setItem(DIAGNOSTIC_TRACE_KEY, serialized);
         this.traceStorageAvailable = true;
       } catch (_) { this.traceStorageAvailable = false; }
@@ -1639,13 +1978,16 @@
     }
     forceLock() {
       GM_setValue(LOCK_KEY, JSON.stringify({ isLocked: true, tabId: TAB_ID, expiresAt: Date.now() + 60000 }));
-      return true;
+      return this.hasLock();
     }
     releaseLock() {
       const lock = this.getLock();
       if (lock.tabId === TAB_ID) { GM_setValue(LOCK_KEY, JSON.stringify({ isLocked: false, tabId: null })); }
     }
-    hasLock() { const lock = this.getLock(); return lock.isLocked && lock.tabId === TAB_ID; }
+    hasLock() {
+      const lock = this.getLock();
+      return Boolean(lock.isLocked && lock.tabId === TAB_ID && lock.expiresAt > Date.now());
+    }
 
     initDom() {
       if (this.domInitialized) { return; }
@@ -1658,13 +2000,21 @@
       GM_registerMenuCommand('🔗 连接 Zotero', () => { this.startConnection(true); });
       GM_registerMenuCommand('🎊 断开 Zotero', () => { this.isRunning = false; void this.disconnect(); });
       GM_registerMenuCommand('联动诊断（复制给开发者）', () => this.showDiagnostic());
-      GM_addValueChangeListener(LOCK_KEY, (_name, _old, _next, remote) => {
-        if (remote && this.isRunning && !this.hasLock()) {
-          void this.disconnect();
-          setStatus('已切换到另一网页；从脚本菜单可重新连接');
-        }
+      if (typeof GM_addValueChangeListener === 'function') {
+        GM_addValueChangeListener(LOCK_KEY, (_name, _old, _next, remote) => {
+          if (remote && this.isRunning && !this.hasLock()) {
+            void this.disconnect();
+            setStatus('已切换到另一网页；从脚本菜单可重新连接');
+          }
+        });
+      }
+      window.addEventListener('pagehide', event => {
+        this.resumeOnShow = event.persisted && this.isRunning && this.hasLock();
+        if (this.isRunning && this.hasLock()) { void this.disconnect(); }
       });
-      window.addEventListener('beforeunload', () => { void this.disconnect(); });
+      window.addEventListener('pageshow', event => {
+        if (event.persisted && this.resumeOnShow) { this.resumeOnShow = false; this.startConnection(); }
+      });
       // SPA navigation may leave a long poll open on the previous thread.
       // Refresh only an idle poll. An offer being claimed must run to completion.
       const routeChanged = () => {
@@ -1679,11 +2029,19 @@
         }
       };
       window.navigation?.addEventListener?.('currententrychange', routeChanged);
+      if (!window.navigation?.addEventListener) {
+        // pushState/replaceState have no popstate. Avoid patching page-owned history.
+        setInterval(() => { if (this.isRunning && !document.hidden) { routeChanged(); } }, 500);
+      }
       window.addEventListener('popstate', routeChanged);
       window.addEventListener('blur', routeChanged);
       document.addEventListener('visibilitychange', routeChanged);
       this.lockTimer = setInterval(() => {
-        if (this.isRunning && this.hasLock()) { this.forceLock(); }
+        if (!this.isRunning) { return; }
+        if (this.hasLock()) { this.forceLock(); return; }
+        // After a frozen tab resumes, renew only if nobody else took its lease.
+        if (this.getLock().tabId === TAB_ID && this.forceLock()) { void this.handshake({ silent: true }); }
+        else { void this.disconnect(); }
       }, 10000);
       const params = new URLSearchParams(location.hash.slice(1));
       const connectHere = params.get('zra-connect') === '1';
@@ -1706,9 +2064,13 @@
             if (error) { reject(error); } else { resolve(value); }
           };
           // A hard deadline also covers extension requests that omit ontimeout.
-          const deadline = setTimeout(() => finish(new Error('timeout')), 9000);
+          let req;
+          const deadline = setTimeout(() => {
+            finish(new Error('timeout'));
+            try { req?.abort(); } catch (_) {}
+          }, 9000);
           try {
-            GM_xmlhttpRequest({
+            req = GM_xmlhttpRequest({
               method: 'GET', url, timeout: 8000, anonymous: true,
               onload: response => {
                 try {
@@ -1746,7 +2108,7 @@
     startConnection(force = false) {
       if (force ? this.forceLock() : this.acquireLock()) {
         if (!this.isRunning) {
-          this.sessionSecret = Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
+          this.sessionSecret = randomSecret();
         }
         this.isRunning = true;
         void this.handshake();
@@ -1772,6 +2134,7 @@
       try {
         const res = await gmRequest({
           action: 'connect',
+          pairingToken: browserToken(),
           ai: this.config.name,
           capabilities: ['pdf-upload', 'paper-session-v1'],
           ...this.pollLocation(), launch: this.launch || '',
@@ -1788,8 +2151,20 @@
           }
           return;
         }
+        if (res.error === 'PAIRING_REQUIRED' || res.error === 'PAIRING_BUSY') {
+          this.isConnected = false;
+          const code = /^[A-F0-9]{8}$/.test(res.code) ? res.code : '';
+          const message = code ? '配对码 ' + code + '，请在 Zotero 侧栏核对并点击确认'
+            : '另一浏览器正在配对，请稍后再试';
+          if (code && code !== this.pairingCode) { notify(message); }
+          this.pairingCode = code;
+          setStatus(message);
+          this.reconnectTimer = setTimeout(() => { void this.handshake({ silent: true }); }, code ? 2000 : 5000);
+          return;
+        }
         if (res.status !== 'connected') { throw new Error(res.error || 'Zotero 未确认连接'); }
         if (res.status === 'connected') {
+          this.pairingCode = '';
           this.isConnected = true;
           this.supportsHeartbeat = res.capabilities?.includes('task-heartbeat') === true;
           this.supportsDomWake = res.capabilities?.includes('dom-wake') === true;
@@ -1841,12 +2216,12 @@
       if (this.pollDelayTimer) { clearTimeout(this.pollDelayTimer); this.pollDelayTimer = null; }
     }
 
-    schedulePolling() {
+    schedulePolling(delay = 500) {
       if (this.pollDelayTimer) { clearTimeout(this.pollDelayTimer); }
       this.pollDelayTimer = setTimeout(() => {
         this.pollDelayTimer = null;
         if (!this.isSendingUpdate) { this.startPolling(); }
-      }, 500);
+      }, delay);
     }
 
     liveRoute() {
@@ -1871,6 +2246,8 @@
 
     async startPolling(claimId) {
       if (this.currentTaskId || this.isSendingUpdate || this.pollReq || !this.isConnected || !this.isRunning || !this.hasLock()) { return; }
+      if (this.pollDelayTimer) { clearTimeout(this.pollDelayTimer); this.pollDelayTimer = null; }
+      const startedAt = Date.now();
       const request = gmRequest({ action: 'poll', sessionSecret: this.sessionSecret,
         ...this.pollLocation(), ...(claimId ? { claimId } : {}) }, POLL_TIMEOUT_MS + 5000);
       request.claimId = claimId;
@@ -1888,9 +2265,12 @@
           this.handshake({ silent: true });
           return;
         }
-        if (res.offer) { return this.startPolling(res.offer); }
-        if (res.task) { this.executeTask(res.task); }
-        this.startPolling();
+        if (res.offer && !claimId) { return this.startPolling(res.offer); }
+        if (res.task) { void this.executeTask(res.task); return; }
+        // A successful long poll already paid the wait. Empty instant replies
+        // and repeated claim offers must yield before asking for more work.
+        if (claimId || Date.now() - startedAt < 500) { this.schedulePolling(); }
+        else { void this.startPolling(); }
       } catch (error) {
         if (this.pollReq !== request || !this.isRunning || !this.hasLock()) { return; }
         this.lastPoll = { at: new Date().toISOString(), error: String(error?.message || error).slice(0, 300) };
@@ -1903,7 +2283,7 @@
           this.handshake({ silent: true });
           return;
         }
-        if (this.isConnected && this.isRunning) { setTimeout(() => this.startPolling(), 1000); }
+        if (this.isConnected && this.isRunning) { this.schedulePolling(1000); }
       }
     }
 
@@ -1920,12 +2300,16 @@
       this.cancelChatGPTCompletion?.();
       this.cancelChatGPTCompletion = null;
       this.chatGPTCompletionText = '';
+      this.chatGPTCompletionDue = 0;
+      this.geminiTextChangedAt = null;
       this.cancelGeminiCompletion?.();
       this.cancelGeminiCompletion = null;
       this.cancelUpdateRetry?.();
       this.cancelUpdateRetry = null;
       this.pendingUpdateRequest?.abort();
       this.pendingUpdateRequest = null;
+      this.isSendingUpdate = false;
+      this.updateRetryCount = 0;
       this.updateSequence = 0;
       this.taskRoute = '';
       this.currentTaskId = null;
@@ -1971,17 +2355,25 @@
     }
 
     onNewData(text, isDone, source = 'unknown') {
-      if (!this.isRunning || this.transferError) { return; }
+      if (!this.isRunning || this.transferError || this.doneSignal) { return; }
       const rawText = String(text || '');
       // Network parsing and visible-DOM fallback converge here. Keep the
       // cleanup at this shared boundary as well, otherwise a manually
       // recovered ChatGPT turn bypasses parseChatGPT and leaks filecite tags.
-      const nextText = this.config.name === 'ChatGPT'
+      let nextText = this.config.name === 'ChatGPT'
         ? stripChatGPTInternalCitations(rawText) : rawText;
       const networkData = source === 'network';
       const chatGPTDom = this.config.name === 'ChatGPT' && source === 'chatgpt-dom';
       const geminiDom = this.config.name === 'Gemini' && source === 'gemini-dom';
-      if (networkData && this.lastDataSource === 'chatgpt-dom' && !isDone) { return; }
+      if (chatGPTDom && this.lastDataSource === 'network') {
+        if (isGeminiTextExtension(this.accumulatedText, nextText)) {
+          if (!isDone) { return; }
+          nextText = this.accumulatedText;
+        } else if (!isDone && nextText.length <= this.accumulatedText.length
+          && !isGeminiTextExtension(nextText, this.accumulatedText)) { return; }
+      }
+      if (networkData && !isDone && this.lastDataSource === 'chatgpt-dom'
+        && isGeminiTextExtension(this.accumulatedText, nextText)) { return; }
       if (geminiDom && this.geminiNetworkText && !isDone) {
         if (this.geminiTransportDone || this.geminiCandidateDone || !isGeminiTextExtension(nextText, this.geminiNetworkText)
           || !isGeminiTextExtension(nextText, this.accumulatedText)) { return; }
@@ -1990,8 +2382,13 @@
         && this.lastDataSource === 'gemini-dom' && isGeminiTextExtension(this.accumulatedText, nextText)) {
         return; // The page already supplied this prefix plus more of the same answer.
       }
-      if (source === 'dom' && this.lastDataSource === 'network') { return; }
-      if (networkData && this.config.output?.type === 'network' && !['ChatGPT', 'Gemini'].includes(this.config.name)) { this.stopDomWatcher(); }
+      const thinkingOnly = value => /^\s*<think>/i.test(value)
+        && !/<\/think>\s*\S/i.test(value);
+      if (source === 'dom' && this.lastDataSource === 'network' && !thinkingOnly(this.accumulatedText)) { return; }
+      if (networkData && this.config.output?.type === 'network' && !['ChatGPT', 'Gemini'].includes(this.config.name)) {
+        if (!thinkingOnly(nextText)) { this.stopDomWatcher(); }
+        else if (this.lastDataSource === 'dom' && this.accumulatedText) { return; }
+      }
       // Network parsers return the latest complete value, so even a shorter
       // replace/snapshot is authoritative. Before network data arrives,
       // retain the old length guard for unknown/DOM-compatible callers.
@@ -2002,7 +2399,7 @@
       if (chatGPTDom) { this.lastDataSource = 'chatgpt-dom'; }
       else if (geminiDom) { this.lastDataSource = 'gemini-dom'; }
       else if (networkData) { this.lastDataSource = 'network'; }
-      else if (source === 'dom' && this.lastDataSource !== 'network') { this.lastDataSource = 'dom'; }
+      else if (source === 'dom') { this.lastDataSource = 'dom'; }
       if (stableText === this.accumulatedText && nextDone === this.doneSignal) { return; }
       if (networkData && stableText && this.manualBaseline) { this.acknowledgeManualSend('network-answer'); }
       this.clearManualFallback();
@@ -2039,9 +2436,12 @@
       this.performUpdate();
     }
 
-    async performUpdate() {
+    async performUpdate(finalAttempt = false) {
       const tid = this.currentTaskId;
       if (!tid) { return; }
+      if (this.accumulatedText.length > 200000) {
+        return this.reportFailure('回答超过中继长度上限，已保留可接收的部分。请在网页查看完整回答。', true);
+      }
       this.isSendingUpdate = true;
       this.hasPendingData = false;
       const textToSend = this.accumulatedText;
@@ -2062,7 +2462,7 @@
           action: 'update', id: tid, text: textToSend || '', isDone: doneToSend,
           ...(this.transferError ? { failed: this.transferError } : {}),
           ...(this.taskRoute ? { url: this.liveRoute(), sent: Boolean(this.lastTask?.sendAcknowledged || this.lastTask?.send?.clicked) } : {}),
-          ...(this.supportsOrderedUpdates ? { updateSequence: sequence } : {}),
+          ...(this.supportsOrderedUpdates && Number.isSafeInteger(sequence) && sequence > 0 ? { updateSequence: sequence } : {}),
           sessionSecret: this.sessionSecret,
         }, 8000);
         this.pendingUpdateRequest = request;
@@ -2085,10 +2485,30 @@
           return;
         }
         if (!(doneToSend && response?.ok) && this.releaseTerminatedTask(tid, response)) { return; }
+        // Older relays can acknowledge an error with an empty JSON object.
+        // Release the failed turn without redelivering it or claiming success.
+        if (doneToSend && this.transferError && !response?.ok && !response?.error) {
+          this.resetTaskState('failed');
+          this.schedulePolling();
+          return;
+        }
+        if (response?.error === 'TEXT_TOO_LONG' || response?.error === 'INVALID_SEQUENCE') {
+          this.isSendingUpdate = false;
+          if (finalAttempt) {
+            this.resetTaskState('failed');
+            this.schedulePolling();
+            return;
+          }
+          if (response.error === 'INVALID_SEQUENCE') { this.updateSequence = 0; }
+          return this.reportFailure(response.error === 'TEXT_TOO_LONG'
+            ? '回答超过中继长度上限，已保留可接收的部分。请在网页查看完整回答。'
+            : '回答顺序校验失败，请检查网页后重试。', true);
+        }
         if (!response?.ok) { throw new Error(response?.error || 'Zotero 未确认收到回答'); }
+        this.updateRetryCount = 0;
         this.isSendingUpdate = false;
         if (doneToSend) {
-          if (this.transferError) { setStatus(this.transferError); }
+          if (this.transferError) { setStatus('本次中继失败：' + this.transferError); }
           this.resetTaskState(this.transferError ? 'failed' : 'delivered');
           this.startPolling();
         } else if (this.hasPendingData) { this.performUpdate(); }
@@ -2104,6 +2524,11 @@
         this.recordDiagnostic('update-error');
         this.isSendingUpdate = false;
         if (this.currentTaskId === tid && this.isRunning) {
+          if (finalAttempt || (this.transferError && this.updateRetryCount >= 3)) {
+            this.resetTaskState('failed');
+            this.schedulePolling();
+            return;
+          }
           this.hasPendingData = true;
           if (isEndpointMissing(error)) { this.handshake({ silent: true }); }
           else {
@@ -2111,7 +2536,7 @@
             this.cancelUpdateRetry = scheduleDeadline(() => {
               this.cancelUpdateRetry = null;
               if (this.currentTaskId === tid && this.isRunning) { this.flushData(); }
-            }, 500);
+            }, Math.min(10000, 500 * 2 ** Math.min(5, this.updateRetryCount++)));
           }
         }
       }
@@ -2146,7 +2571,7 @@
       // Never send the new message shape to an old XPI: it would interpret
       // the missing text as an empty answer. Negotiate support at connect.
       if (!id || !this.isRunning || !this.isConnected || !this.supportsHeartbeat) { return; }
-      if (this.taskStartedAt && Date.now() - this.taskStartedAt > TASK_WAIT_LIMIT_MS) {
+      if (!this.doneSignal && this.taskStartedAt && Date.now() - this.taskStartedAt > TASK_WAIT_LIMIT_MS) {
         this.stopDomWatcher();
         await this.reportFailure('网页回答等待超时（20 分钟）；已保留收到的内容，但未确认回答完整，请检查网页。');
         return;
@@ -2161,19 +2586,25 @@
           this.lastTask.lastHeartbeatComplete = response.complete === true;
         }
         this.recordDiagnostic('heartbeat-response');
+        if (response.error === 'SESSION_EXPIRED') {
+          this.isConnected = false;
+          void this.handshake({ silent: true });
+          return;
+        }
         if (this.releaseTerminatedTask(id, response)) { return; }
         if (response.complete && response.recoverable) {
           // A suspended page can resume after the sidebar timeout. Re-deliver
           // captured text only; never re-upload or re-send the model prompt.
-          if (this.accumulatedText) { this.hasPendingData = true; this.flushData(); }
-        } else if (this.domWatchInterval || this.cancelGeminiCompletion || this.cancelChatGPTCompletion) {
+          if (this.accumulatedText) { this.hasPendingData = true; }
+        }
+        if ((response.complete && response.recoverable) || this.domWatchInterval || this.cancelGeminiCompletion || this.cancelChatGPTCompletion) {
           this.startDomWake();
           if (this.config.name === 'Gemini') {
             this.checkGeminiCompletion();
             this.sampleGeminiAnswer();
           } else if (this.config.name === 'ChatGPT') {
             this.sampleChatGPTAnswer();
-          }
+          } else { this.manualDomTick?.(); }
           this.flushData();
         }
       } catch (error) {
@@ -2185,8 +2616,8 @@
     async executeTask(task) {
       try {
         this.killPoll();
-        this.isSendingUpdate = true;
         this.resetTaskState('replaced');
+        this.isSendingUpdate = true;
         this.currentTaskId = task.id;
         this.taskRoute = task.route || '';
         this.taskStartedAt = Date.now();
@@ -2325,20 +2756,26 @@
       }
     }
 
-    async reportFailure(message) {
-      const id = this.currentTaskId;
-      try {
-        const response = await gmRequest({
-          action: 'update', id, text: this.accumulatedText || '', isDone: true, failed: message,
-          sessionSecret: this.sessionSecret,
-        }, 8000).promise;
-        if (this.releaseTerminatedTask(id, response)) { return; }
-      } catch (_) { /* the sidebar shows its pending state if the bridge is gone */ }
-      if (this.currentTaskId !== id) { return; }
+    async reportFailure(message, finalAttempt = false) {
+      if (!this.currentTaskId || (this.transferError && !finalAttempt)) { return; }
+      // Latch failure before abort, so neither a stale progress ACK nor a
+      // trailing DOM completion can publish a successful terminal snapshot.
+      this.transferError = String(message).slice(0, 300);
+      this.doneSignal = true;
+      this.stopDomWatcher();
+      this.proxy?.clearIdle();
+      this.cancelGeminiCompletion?.();
+      this.cancelGeminiCompletion = null;
+      this.cancelChatGPTCompletion?.();
+      this.cancelChatGPTCompletion = null;
+      this.cancelUpdateRetry?.();
+      this.cancelUpdateRetry = null;
+      this.pendingUpdateRequest?.abort();
+      this.pendingUpdateRequest = null;
+      this.accumulatedText = this.accumulatedText.slice(0, 200000).replace(/[\uD800-\uDBFF]$/, '');
       setStatus('本次中继失败：' + message);
       notify(message);
-      this.resetTaskState('failed');
-      this.schedulePolling();
+      return this.performUpdate(finalAttempt);
     }
 
     // --- input strategies (subset of the reference connector) ---
@@ -2403,9 +2840,13 @@
       return 'value' in el ? String(el.value || '') : String(el.innerText || el.textContent || '');
     }
 
-    matchesInput(el, expected) {
-      const normalize = (value) => String(value || '').replace(/\r\n?/g, '\n').replace(/ /g, ' ').trim();
-      return normalize(this.readText(el)) === normalize(expected);
+    selectEditorContents(el) {
+      const selection = window.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      selection?.removeAllRanges();
+      selection?.addRange(range);
+      return selection;
     }
 
     pasteEvent(transfer) {
@@ -2429,9 +2870,7 @@
       protectDraft?.(el);
       el.focus();
       if (inputConfig.method === 'gemini' && !('value' in el)) {
-        const selection = window.getSelection();
-        const range = document.createRange(); range.selectNodeContents(el);
-        selection?.removeAllRanges(); selection?.addRange(range);
+        const selection = this.selectEditorContents(el);
         let accepted = false;
         try {
           const transfer = new DataTransfer(); transfer.setData('text/plain', text);
@@ -2448,6 +2887,9 @@
           return true;
         }
         selection?.removeAllRanges();
+        if (this.currentTaskId !== taskId || !el.isConnected) { return false; }
+        if (this.inputAccepts(inputConfig, text)) { return true; }
+        protectDraft?.(el);
       }
       if (inputConfig.method === 'chatgpt') {
         this.chatGPTTextPaste = null;
@@ -2455,9 +2897,7 @@
         // show the right words while its internal document (and Send) stays empty.
         if (!('value' in el)) {
           const before = this.pastedTextSnapshot();
-          const selection = window.getSelection();
-          const range = document.createRange(); range.selectNodeContents(el);
-          selection?.removeAllRanges(); selection?.addRange(range);
+          const selection = this.selectEditorContents(el);
           let accepted = false;
           try {
             const transfer = new DataTransfer(); transfer.setData('text/plain', text);
@@ -2506,34 +2946,36 @@
           case 'paste': {
             const dt = new DataTransfer();
             dt.setData('text/plain', text);
+            this.selectEditorContents(el);
             el.dispatchEvent(this.pasteEvent(dt));
             break;
           }
           case 'div': {
-            el.innerHTML = text.split('\n').map((line) => `<p>${escapeHtml(line)}</p>`).join('');
+            const fragment = document.createDocumentFragment();
+            for (const line of text.split('\n')) {
+              const paragraph = document.createElement('p');
+              paragraph.textContent = line;
+              fragment.append(paragraph);
+            }
+            el.replaceChildren(fragment);
             el.dispatchEvent(new InputEvent('input', { bubbles: true }));
             break;
           }
           case 'gemini':
           case 'contenteditable': {
-            const selection = window.getSelection();
-            const range = document.createRange();
-            range.selectNodeContents(el);
-            selection?.removeAllRanges();
-            selection?.addRange(range);
+            if ('value' in el) { return this.refillByReplace(inputConfig, text, protectDraft); }
+            const selection = this.selectEditorContents(el);
             let inserted = false;
             try { inserted = document.execCommand('insertText', false, text); } catch { }
             if (!inserted || !this.readText(el).trim()) { el.textContent = text; }
             selection?.removeAllRanges();
             el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
             el.dispatchEvent(new Event('change', { bubbles: true }));
-            // Gemini/Angular can replace the editor node; refill the live one.
-            const accepted = await this.waitForCondition(() => {
-              const current = this.findUsable(inputConfig.selector);
-              return current && (this.matchesInput(current, text) || this.readText(current).trim()) ? current : null;
-            }, 1500);
-            if (!accepted) { return false; }
-            break;
+            // Angular can replace the editor. Verify the live editor's full
+            // contents and Quill model before considering this write complete.
+            const accepted = await this.waitForCondition(() => this.currentTaskId !== taskId
+              || this.inputAccepts(inputConfig, text), 1500);
+            return this.currentTaskId === taskId && Boolean(accepted);
           }
           default: {
             el.value = text;
@@ -2620,19 +3062,29 @@
     }
 
     composerFileInputs(scope, editor) {
-      const form = editor.closest('form');
+      const form = editor?.closest('form');
       const history = this.conversationTurnSelector();
       return [...document.querySelectorAll('input[type=file]')].filter(node =>
         (form && node.form ? node.form === form : scope.contains(node)) && !node.closest(history));
     }
 
-    attachmentFileInput(scope, editor, type) {
-      const candidates = this.composerFileInputs(scope, editor).filter(node => !node.disabled && !node.files?.length);
-      const accepts = node => node.accept.toLowerCase().split(',').map(value => value.trim());
-      const group = type.split('/')[0] + '/*';
-      const extension = '.' + type.split('/')[1];
-      return candidates.find(node => accepts(node).some(token => [type, extension, group].includes(token)))
-        || candidates.find(node => accepts(node).some(token => ['', '*/*'].includes(token)));
+    attachmentFileInput(scope, editor, ...types) {
+      const form = editor?.closest('form');
+      let generic = null;
+      for (const node of this.composerFileInputs(scope, editor)) {
+        const region = node.closest('nav, aside, [role="navigation"], [role="dialog"]');
+        if (node.files?.length || node.matches(':disabled') || node.closest('[inert], [aria-disabled="true"]')
+          || (node.form && node.form !== form)
+          || (region && !region.contains(editor) && !(form && form === node.form))) { continue; }
+        const accepts = node.accept.toLowerCase().split(',').map(value => value.trim()).filter(Boolean);
+        if (!accepts.length || accepts.includes('*/*')) { generic ??= node; continue; }
+        if (types.every(type => {
+          const [group, subtype] = type.toLowerCase().split('/');
+          return accepts.includes(group + '/*') || accepts.includes(type.toLowerCase())
+            || accepts.includes('.' + subtype) || (subtype === 'jpeg' && accepts.includes('.jpg'));
+        })) { return node; }
+      }
+      return generic;
     }
 
     // Read the live draft on every attempt. Removing a file in the site UI
@@ -2757,11 +3209,11 @@
 
     draftTileMatches({ text, labels }, name) {
       const normalize = value => value.normalize().replace(/\s+/g, ' ').trim();
-      const stripAction = value => value.replace(/^(?:(?:remove|delete|uploaded?)\s+(?:(?:attachment|file)\s*[:：]?\s*)?|(?:移除|删除)(?:附件|文件)?\s*[:：]?\s*)/i, '');
+      const stripAction = value => value.replace(/^(?:(?:remove|delete|upload(?:ed)?|preview|download)(?:\s+(?:attachment|file))?(?:\s*[:：]\s*|\s+)|(?:移除|删除|预览|下载)\s*(?:附件|文件)?\s*[:：]?\s*)/i, '');
       const expected = normalize(name);
       const fullNames = labels.map(normalize).filter(value => /\.pdf$/i.test(value) && !/…|\.{3}/.test(value));
       if (fullNames.length) { return fullNames.every(value => value === expected || stripAction(value) === expected); }
-      const values = [...labels, ...text, text.join('')].map(normalize);
+      const values = [...labels, ...text, text.join('')].map(normalize).flatMap(value => [value, stripAction(value)]);
       if (values.includes(expected)) { return true; }
       const fullText = text.map(normalize).filter(value => /\.pdf$/i.test(value) && !/…|\.{3}/.test(value));
       if (fullText.length) { return false; }
@@ -2849,8 +3301,8 @@
     }
 
     /** Count physical cards, independently of how many labels each card exposes. */
-    pdfCards(scope, editor, name, existingNodes) {
-      const selector = [
+    pdfCards(scope, editor, name) {
+      const cardSelector = [
         '[data-testid*="attachment" i]', '[data-testid*="file-" i]', '[data-testid*="file_" i]',
         '[data-testid="file" i]', '[data-file-name]', '[data-filename]', '[data-mime-type="application/pdf" i]',
         '[class~="attachment" i]', '[class*="attachment-card" i]', '[class*="attachment-item" i]',
@@ -2858,6 +3310,9 @@
         '[class*="file-preview" i]', '[class*="upload-preview" i]', '[class*="filePreview" i]', '[class*="fileCard" i]',
         '[class*="attachmentPreview" i]', '[class*="attachment-chip" i]', '[class~="group/attachment"]',
         '[class*="file-info" i]', 'uploader-file-preview', 'file-preview', 'ms-file-chip',
+      ].join(',');
+      const selector = [
+        cardSelector,
         'button[aria-label*="remove" i]', 'button[aria-label*="移除"]', 'button[aria-label*="删除"]',
       ].join(',');
       const matchesName = (value, removeLabel = false) => {
@@ -2876,15 +3331,14 @@
       const tiles = this.usesShortPdfName() ? this.draftPdfTiles(scope, editor) : [];
       const cards = [];
       for (const entry of tiles) {
-        existingNodes?.add(entry.tile);
         if (name === undefined || this.draftTileMatches(entry, name)) { cards.push(entry.tile); }
       }
       for (const node of scope.querySelectorAll(selector)) {
         if (tiles.some(({ tile }) => tile.contains(node) || node.contains(tile))) { continue; }
         if (cards.some(card => card.contains(node)) || editor.contains(node) || node.contains(editor)
           || node.matches('input, img, [data-testid*="list" i], [data-testid*="container" i]')
+          || (node.matches('[class*="list" i], [class*="container" i]') && node.querySelector(cardSelector))
           || node.closest(this.conversationTurnSelector() + ', [role="tooltip"], [role="alert"], [role="listbox"], [role="menu"]')) { continue; }
-        existingNodes?.add(node);
         const labels = [node, ...node.querySelectorAll('[title], [aria-label], [data-file-name], [data-filename]')];
         let match = labels.some(el => ['title', 'aria-label', 'data-file-name', 'data-filename', 'data-mime-type'].some(key =>
           matchesName(el.getAttribute(key), (key === 'aria-label' || key === 'title') && el.matches('button, [role="button"]'))));
@@ -2919,6 +3373,7 @@
     async deliverPdf(file, taskId, uploadedPdfs) {
       await this.notifySidebar('正在上传 PDF…');
       if (this.currentTaskId !== taskId || !this.isRunning) { throw new Error('PDF 任务已取消。'); }
+      this.checkTaskRoute();
       const editor = this.taskEditor();
       this.assertComposerPdfs(editor, uploadedPdfs);
       if (this.readText(editor).trim()) { throw new Error('网页已有草稿，请先处理草稿再上传 PDF。'); }
@@ -2928,8 +3383,9 @@
       const transfer = new DataTransfer();
       transfer.items.add(file);
       const name = file.name.normalize();
-      const existingNodes = new Set();
-      const beforeCount = this.pdfCards(scope, editor, name, existingNodes).length;
+      // Empty slots and persistent trays are not files. Only snapshot actual cards.
+      const existingNodes = new Set(this.pdfCards(scope, editor));
+      const beforeCount = this.pdfCards(scope, editor, name).length;
       const initialPreviews = new Set(this.geminiFilePreviews(scope));
       const seenUploading = new WeakSet();
       const tooltipReaders = new Map();
@@ -2951,13 +3407,23 @@
       const failure = /upload failed|failed to upload|upload error|file too large|unsupported (?:file|format)|上传失败|上传出错|文件太大|不支持.{0,6}(?:文件|格式)/i;
       const recognition = { scope: scope.localName, matchingCards: 0, observedDraft: false, lastState: 'waiting' };
       if (this.lastTask) { this.lastTask.pdfRecognition = recognition; }
+      let confirmedCard = null;
       const inspect = () => {
         if (this.currentTaskId !== taskId || !this.isRunning) { return { error: 'PDF 任务已取消。' }; }
+        try { this.checkTaskRoute(); } catch (error) { return { error: error.message }; }
         const input = this.taskEditor();
-        if (this.pdfScope(input) !== scope) { return { error: '网页编辑区已切换，请检查 PDF 附件后重试。' }; }
         if (alerts().some(node => priorAlerts.get(node) !== alertText(node) && failure.test(alertText(node))
           && this.controlIsVisible(node))) { return { error: '网页报告 PDF 上传失败，请查看网页错误提示后重试。' }; }
-        const previews = this.geminiFilePreviews(scope).filter(tile => !initialPreviews.has(tile));
+        // Wait through a missing editor, never follow it to a different composer.
+        if (!input && scope.isConnected && !confirmedCard) { return null; }
+        if (this.pdfScope(input) !== scope) { return { error: '网页编辑区已切换，请检查 PDF 附件后重试。' }; }
+        let previews = this.geminiFilePreviews(scope).filter(tile => !initialPreviews.has(tile));
+        if (confirmedCard && previews.length > 1) {
+          // Only discount subsequent previews matched to another requested file.
+          const siblings = new Set(uploadedPdfs.filter(pdf => pdf !== file)
+            .flatMap(pdf => this.pdfCards(scope, input, pdf.name.normalize())));
+          previews = previews.filter(tile => !siblings.has(tile));
+        }
         if (previews.length > 1) { return { error: '本轮新增了多个附件，无法确定要发送的 PDF。请检查网页草稿。' }; }
         const preview = previews[0];
         if (preview) {
@@ -2990,16 +3456,21 @@
           }
         }
         const current = this.pdfCards(scope, input, name).filter(node => this.controlIsVisible(node));
-        const fresh = current.filter(node => !existingNodes.has(node));
+        // Two requested files can have the same name. Each must keep its own
+        // physical card until Send, even after the next upload has completed.
+        const expected = confirmedCard ? uploadedPdfs.filter(pdf => pdf.name.normalize() === name).length : 0;
+        const fresh = current.filter(node => expected > 1 ? node === confirmedCard : !existingNodes.has(node));
         recognition.matchingCards = fresh.length;
-        if (current.length <= beforeCount || !fresh.length) {
+        if (current.length <= beforeCount || current.length < expected || !fresh.length) {
           if (this.usesShortPdfName() && this.pdfCards(scope, input).some(node =>
             !existingNodes.has(node) && this.controlIsVisible(node))) { recognition.observedDraft = true; }
           if (preview) { recognition.lastState = 'identifying'; return { identifying: true }; }
           return null;
         }
         recognition.observedDraft = true;
-        if (fresh.length > 1) { return { error: '草稿中有多份同名 PDF，请清理重复附件后重试。' }; }
+        if (fresh.length > 1 || current.length > Math.max(beforeCount + 1, expected)) {
+          return { error: '草稿中有多份同名 PDF，请清理重复附件后重试。' };
+        }
         let pending = false;
         for (const node of fresh) {
           const status = [node, ...node.querySelectorAll('[aria-label],[title],[data-state],[data-status]')].map(el =>
@@ -3017,7 +3488,7 @@
           return { pending: true };
         }
         recognition.lastState = 'ready';
-        return { ready: true };
+        return { ready: true, card: fresh[0] };
       };
       const confirmed = async () => {
         const match = await this.waitForValue(inspect, 15000);
@@ -3038,6 +3509,7 @@
         if (result?.error) { throw new Error(result.error); }
         if (!result && recognition.lastState === 'identifying') { throw new Error('网页附件已出现，但还无法核对本轮 PDF，请检查草稿中的文件名。'); }
         if (!result) { throw new Error('PDF 文件卡已出现，但未确认上传完成，请检查网页附件状态。'); }
+        confirmedCard = result.card;
         return true;
       };
       let channel;
@@ -3087,8 +3559,7 @@
       const input = this.findUsable(this.config.input.text.selector)
         || document.querySelector(this.config.input.text.selector)
         || document.querySelector('textarea, [contenteditable="true"]');
-      const fileInput = this.pickFileInput();
-      const anchor = input || fileInput;
+      const anchor = input || this.pickFileInput(document.body, null);
       // Upload cards are siblings of the text editor, not children of it.
       // Prefer the enclosing form/composer over a nearer input-only wrapper.
       if (!anchor) { return document.body; }
@@ -3106,75 +3577,44 @@
       return form || anchor.parentElement || document.body;
     }
 
-    /**
-     * A file-bearing event makes the site mutate the composer (attachment
-     * chip, progress bar, preview URL or test-id). Class-name probes miss
-     * most of those, so watch relevant DOM changes during the delivery window.
-     */
-    startMutationWatch() {
-      if (typeof MutationObserver !== 'function') {
-        const inert = () => false;
-        inert.stop = () => false;
-        return inert;
-      }
-      const scope = this.composerWatchScope();
-      const bodyScope = scope === document.body;
-      const attachmentSelector = [
-        'img[src^="blob:"], img[src^="data:"]',
-        '[class*="attach" i], [class*="file-preview" i], [class*="upload" i], [class*="preview" i]',
-        '[data-testid*="attach" i], [data-testid*="file" i], [data-testid*="upload" i], [data-testid*="preview" i]',
-      ].join(', ');
-      const hasAttachmentNode = (node) => {
-        if (!node || node.nodeType !== 1) { return false; }
-        try { return node.matches(attachmentSelector) || Boolean(node.querySelector(attachmentSelector)); }
-        catch (_) { return false; }
-      };
-      const relevantMutation = (record) => {
-        if (record.type === 'attributes') {
-          return !bodyScope && ['src', 'data-testid'].includes(record.attributeName);
-        }
-        if (record.type !== 'childList' || (!record.addedNodes.length && !record.removedNodes.length)) { return false; }
-        if (!bodyScope) { return true; }
-        return [...record.addedNodes, ...record.removedNodes].some(hasAttachmentNode);
-      };
-      let mutated = false;
-      const observer = new MutationObserver((records) => {
-        if (records.some(relevantMutation)) { mutated = true; }
-      });
-      try {
-        const options = { childList: true, subtree: true };
-        if (!bodyScope) { Object.assign(options, { attributes: true, attributeFilter: ['src', 'data-testid'] }); }
-        observer.observe(scope, options);
-      } catch (_) {
-        const inert = () => false;
-        inert.stop = () => false;
-        return inert;
-      }
-      // The returned function is a peek: it only reads the flag. Disconnecting
-      // is a separate .stop() — waitRegistered polls the peek every tick, and
-      // a peek that also disconnected would kill the observer on first check.
-      const peek = () => mutated;
-      peek.stop = () => {
-        try { observer.disconnect(); } catch (_) {}
-        return mutated;
-      };
-      return peek;
-    }
-
     async deliverImages(images, requireReceipt = false) {
       const transfer = this.buildImageFiles(images);
       if (!transfer) { return null; }
       const before = this.attachmentSnapshot();
       this.lastUpload = { startedAt: new Date().toISOString(), beforeCount: before.count, attempts: [] };
       const taskId = this.currentTaskId;
+      const imageName = transfer.files[0].name;
+      const localPreviews = new Map();
+      const imageKeys = capture => new Set(this.newAttachments(before).filter(node => this.controlIsVisible(node)).map(node => {
+        const src = node.matches('img') ? node.getAttribute('src')
+          : node.style.backgroundImage.match(/url\(["']?([^"')]+)["']?\)/i)?.[1];
+        if (/^(?:blob:|data:image\/)/i.test(src)) {
+          if (capture) { localPreviews.set(node, { src }); }
+          return src;
+        }
+        // A local preview may be promoted to a CDN URL during a later PDF
+        // upload. Trust that transition only on the original screenshot node.
+        const original = localPreviews.get(node);
+        if (original && /^https:\/\//i.test(src)) {
+          const editor = this.taskEditor();
+          if (!editor || this.pdfCards(before.scope, editor).some(card => card.contains(node))) { return null; }
+          original.cdn ??= src;
+          return original.cdn === src ? original.src : null;
+        }
+        const labels = [node.textContent, node.getAttribute('aria-label'), node.title];
+        return labels.some(label => label?.includes(imageName)) ? imageName : null;
+      }).filter(Boolean));
       const confirmed = async (channel) => {
         const attempt = { channel, accepted: false, ready: false, newPreviews: 0 };
         this.lastUpload.attempts.push(attempt);
         // Acceptance gets its own deadline. A late card must not trigger a
         // second upload through a different transport.
-        if (!await this.waitRegistered(before, 15000)) { return null; }
+        if (!await this.waitRegistered(before, 15000, taskId)) { return null; }
+        this.checkTaskRoute();
+        if (this.currentTaskId !== taskId || (taskId && !this.isRunning)) { return null; }
         attempt.accepted = true;
         attempt.newPreviews = this.newAttachments(before).length;
+        if (requireReceipt) { imageKeys(true); }
         setStatus('图片已到网页，正在等待上传完成…');
         try { await this.waitAttachmentsReady(before, taskId); }
         catch (error) { attempt.error = String(error?.message || error); throw error; }
@@ -3184,20 +3624,10 @@
       const input = this.findUsable(this.config.input.text.selector)
         || document.querySelector(this.config.input.text.selector)
         || document.querySelector('textarea, [contenteditable="true"]');
-      const picker = requireReceipt && input
-        ? this.attachmentFileInput(before.scope, input, transfer.files[0].type) : this.pickFileInput();
+      const picker = this.pickFileInput(before.scope, input, Array.from(transfer.files, file => file.type));
       const channel = await this.deliverTransfer(transfer, input, picker, confirmed, taskId);
       if (!channel || !requireReceipt) { return channel; }
-      const imageName = transfer.files[0].name;
-      const imageKeys = () => new Set(this.newAttachments(before).filter(node => this.controlIsVisible(node)).map(node => {
-        const src = node.getAttribute('src');
-        if (node.matches('img') && /^(?:blob:|data:image\/)/i.test(src)) { return src; }
-        const background = node.style.backgroundImage;
-        if (/url\(["']?(?:blob:|data:image\/)/i.test(background)) { return background; }
-        const labels = [node.textContent, node.getAttribute('aria-label'), node.title];
-        return labels.some(label => label?.includes(imageName)) ? imageName : null;
-      }).filter(Boolean));
-      const keys = imageKeys();
+      const keys = imageKeys(true);
       if (!keys.size) { throw new Error('网页未显示可核对的本轮截图预览，请检查附件后重试。'); }
       return () => [...imageKeys()].some(key => keys.has(key)) ? 'ready' : '截图附件已消失，请检查网页后重试。';
     }
@@ -3238,7 +3668,10 @@
           if (!fileInput) { throw new Error('本轮 PDF 上传控件已不可用，请检查网页附件状态。'); }
           fileInput.files = transfer.files;
           // Some uploaders enqueue a file on either event.
-          if (!pdf) { fileInput.dispatchEvent(new Event('input', { bubbles: true })); }
+          if (!pdf) {
+            fileInput.dispatchEvent(new Event('input', { bubbles: true }));
+            assertActive();
+          }
           fileInput.dispatchEvent(new Event('change', { bubbles: true }));
         } else if (channel === 'paste') {
           input.focus();
@@ -3254,7 +3687,10 @@
         assertActive();
         const task = this.lastTask?.id === taskId ? this.lastTask : null;
         const editorChannel = ['DeepSeek', 'AIStudio'].includes(this.config.name) ? 'drop' : 'paste';
-        const channel = task?.pdfUpload?.channel || (fileInput ? 'file-input' : editorChannel);
+        // Reuse a working channel only while available. A retained FileList
+        // belongs to the preceding file and must never be cleared or replaced.
+        const previous = task?.pdfUpload?.channel;
+        const channel = fileInput && (!previous || previous === 'file-input') ? 'file-input' : editorChannel;
         const attempt = { startedAt: new Date().toISOString(), channel, result: 'pending' };
         if (task) { task.pdfUpload = attempt; }
         try {
@@ -3274,24 +3710,23 @@
       for (const channel of channels) {
         try { await dispatch(channel); }
         catch (error) {
+          assertActive();
           console.warn('[Zotero relay] ' + channel + ' channel failed', error);
           continue;
         }
-        if (await confirmed(channel)) { return channel; }
+        assertActive();
+        const ready = await confirmed(channel);
+        assertActive();
+        if (ready) { return channel; }
       }
       return null;
     }
 
-    /** Prefer an input accepting images; any file input beats none. */
-    pickFileInput() {
-      const inputs = Array.from(document.querySelectorAll('input[type=file]'));
-      if (!inputs.length) { return null; }
-      return inputs.find((node) => /image/i.test(node.accept || ''))
-        || inputs.find((node) => !node.accept)
-        || inputs[0];
+    pickFileInput(scope = this.composerWatchScope(), editor = this.taskEditor(), types = ['image/png']) {
+      return this.attachmentFileInput(scope, editor, ...types);
     }
 
-    /** Baseline previews in the same region as the mutation observer. */
+    /** Snapshot previews in the current composer before dispatch. */
     attachmentSnapshot() {
       const scope = this.composerWatchScope();
       const selector = scope === document.body
@@ -3299,6 +3734,7 @@
         : 'img, [style*="background" i], [class*="attachment" i], [class*="file-preview" i], [class*="file-pill" i], [class*="upload-preview" i], [data-testid*="attachment" i], [data-testid*="file" i], [data-testid*="upload" i], [aria-label*="附件"], [aria-label*="attachment" i], button[aria-label*="remove" i], button[aria-label*="移除"], button[aria-label*="删除"]';
       const nodes = new Map();
       for (const node of scope.querySelectorAll(selector)) {
+        if (scope === document.body && node.closest(this.conversationTurnSelector() + ', nav, aside')) { continue; }
         const background = window.getComputedStyle(node).backgroundImage || '';
         if (node.matches('[style*="background" i]') && !/url\(/i.test(background)
           && !node.matches('img, [data-testid*="attachment" i], [class*="attachment" i]')) { continue; }
@@ -3327,7 +3763,7 @@
           && currentCounts.get(now.nodes.get(node)) > (previousCounts.get(now.nodes.get(node)) || 0));
       }
       return Array.from(now.nodes.keys()).filter(node => !before.nodes.has(node)
-        || before.nodes.get(node) !== now.nodes.get(node));
+        || (before.scope !== document.body && before.nodes.get(node) !== now.nodes.get(node)));
     }
 
     /** Pasted-text cards are not image previews and may have no file test-id. */
@@ -3412,7 +3848,7 @@
         setTimeout(() => URL.revokeObjectURL(url), 2000);
         status.textContent = '已请求下载完整 JSON；请把下载的文件拖入对话。';
       });
-      const close = () => { dialog.remove(); if (previousFocus?.isConnected) { previousFocus.focus(); } };
+      const close = () => { dialog.remove(); if (previousFocus?.isConnected) { previousFocus.focus?.(); } };
       button('close', '关闭', close);
       dialog.addEventListener('cancel', event => { event.preventDefault(); close(); });
       dialog.append(title, help, field, status, controls);
@@ -3486,12 +3922,13 @@
     }
 
     /** Poll for an upload indicator until the deadline. */
-    async waitRegistered(before, timeoutMs, mutationSignal) {
-      const taskId = this.currentTaskId;
-      return Boolean(await this.waitForValue(() => {
-        if (this.currentTaskId !== taskId || (taskId && !this.isRunning)) { return { cancelled: true }; }
+    async waitRegistered(before, timeoutMs, taskId = this.currentTaskId) {
+      const result = await this.waitForValue(() => {
+        if (this.currentTaskId !== taskId || (taskId && !this.isRunning)
+          || (this.taskRoute && this.liveRoute() !== this.taskRoute)) { return { cancelled: true }; }
         return this.registeredSince(before) || null;
-      }, timeoutMs));
+      }, timeoutMs);
+      return result === true;
     }
 
     async waitAttachmentsReady(before, taskId) {
@@ -3499,15 +3936,41 @@
       let readySince = null;
       const result = await this.waitForValue(() => {
         if (this.currentTaskId !== taskId || (taskId && !this.isRunning)) { return { error: label + '任务已取消。' }; }
-        const cards = this.newAttachments(before);
+        try { this.checkTaskRoute(); } catch (error) { return { error: error.message }; }
+        const cards = this.newAttachments(before).filter(node => this.controlIsVisible(node));
         if (!cards.length) { readySince = null; return null; }
-        const evidence = cards.map(node => [node.textContent, node.getAttribute('aria-label'), node.getAttribute('title')].join(' ')).join(' ');
-        if (/upload failed|failed to upload|上传失败|上传出错|文件太大|file too large|unsupported file/i.test(evidence)) {
-          return { error: '网页报告' + label + '上传失败，请查看附件旁的具体错误后重试。' };
+        // Text cards include a paper excerpt. Read individual status labels
+        // rather than searching the entire excerpt for words like "processing".
+        const failure = /upload failed|failed to upload|上传失败|上传出错|文件太大|file too large|unsupported file/i;
+        const processing = /^(?:(?:uploading|processing|scanning)(?: (?:file|image|attachment))?|上传中|正在上传|处理中|正在处理)(?:[\s.…:：]|\d+%)*$/i;
+        let failed = false, pending = false;
+        const readStatus = (node, value) => {
+          if (!value) { return; }
+          const status = value.trim().replace(/^(?:.+\.(?:png|jpe?g|webp|gif|txt)|pasted text|粘贴的文本)[\s:：·-]+/i, '');
+          const match = failure.exec(status);
+          if (match && (!match.index || /^(?:image |file |图片|文件)$/i.test(status.slice(0, match.index))
+            || node.closest('[role="alert"], [role="status"], [aria-live="assertive"]'))) {
+            failed ||= this.controlIsVisible(node);
+          }
+          if (processing.test(status)) { pending ||= this.controlIsVisible(node); }
+        };
+        const progress = '[aria-busy="true"], [role="progressbar"], progress';
+        for (const card of cards) {
+          if (card.matches(progress) || [...card.querySelectorAll(progress)].some(node => this.controlIsVisible(node))) {
+            pending = true;
+          }
+          for (const node of [card, ...card.querySelectorAll('[aria-label], [title], [data-status], [data-state]')]) {
+            for (const key of ['aria-label', 'title', 'data-status', 'data-state']) {
+              readStatus(node, node.getAttribute(key));
+            }
+          }
+          const walker = document.createTreeWalker(card, NodeFilter.SHOW_TEXT);
+          while (walker.nextNode()) {
+            const part = walker.currentNode;
+            readStatus(part.parentElement, part.nodeValue);
+          }
         }
-        const pending = /\b(uploading|processing|scanning)\b|上传中|正在上传|处理中|正在处理/i.test(evidence)
-          || cards.some(node => node.matches('[aria-busy="true"], [role="progressbar"]')
-            || node.querySelector('[aria-busy="true"], [role="progressbar"], progress'));
+        if (failed) { return { error: '网页报告' + label + '上传失败，请查看附件旁的具体错误后重试。' }; }
         if (pending) { readySince = null; return null; }
         if (readySince === null) { readySince = Date.now(); }
         return Date.now() - readySince >= 750 ? { ready: true } : null;
@@ -3539,9 +4002,9 @@
 
     /** Select-all + insertText, forcing frameworks to accept the text. */
     async refillByReplace(inputConfig, text, protectDraft) {
-      if (inputConfig.method === 'gemini') { return this.fillInput(inputConfig, text, protectDraft); }
       const el = this.findUsable(inputConfig.selector) || document.querySelector(inputConfig.selector);
       if (!el) { return false; }
+      if (inputConfig.method === 'gemini' && this.inputAccepts(inputConfig, text)) { return true; }
       protectDraft?.(el);
       el.focus();
       if ('value' in el) {
@@ -3553,63 +4016,64 @@
         await sleep(150);
         return this.inputAccepts(inputConfig, text);
       }
-      const selection = window.getSelection();
-      const range = document.createRange();
-      range.selectNodeContents(el);
-      selection?.removeAllRanges();
-      selection?.addRange(range);
+      this.selectEditorContents(el);
       let inserted = false;
       try { inserted = document.execCommand('insertText', false, text); } catch (_) { }
-      if (!inserted) {
-        if ('value' in el) { el.value = text; }
-        else { el.textContent = text; }
-      }
+      if (!inserted) { el.textContent = text; }
       el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: null }));
       el.dispatchEvent(new Event('change', { bubbles: true }));
       await sleep(150);
       return this.inputAccepts(inputConfig, text);
     }
 
-    captureBaseline(messageSelector) {
-      let messages = [];
-      const gemini = this.config.name === 'Gemini';
+    conversationUsers(selector) {
+      if (this.config.name === 'Gemini') { return this.geminiUserNodes(); }
       try {
-        if (gemini) { messages = this.geminiUserNodes(); }
-        else if (messageSelector) { messages = [...document.querySelectorAll(messageSelector)]; }
-      } catch { }
+        return [...document.querySelectorAll(selector)].filter(node => !node.parentElement?.closest(selector));
+      } catch { return []; }
+    }
+
+    captureBaseline(messageSelector) {
+      const messages = this.conversationUsers(messageSelector);
       return {
-        gemini,
         selector: messageSelector,
         count: messages.length,
         last: messages.at(-1) || null,
         lastIdentity: this.messageIdentity(messages.at(-1)),
-        lastContent: messages.length ? String(messages.at(-1).innerText ?? messages.at(-1).textContent ?? '') : null,
+        users: new Set(messages),
+        identities: new Set(messages.map(node => this.messageIdentity(node)).filter(Boolean)),
       };
+    }
+
+    newUserTurn(baseline, messages) {
+      if (!baseline || !messages.length) { return null; }
+      // Editing, expanding, or remounting an old question isn't a send.
+      // Prefer the first turn after the old boundary, even if history grew above it.
+      const previous = messages.indexOf(baseline.last);
+      const grew = messages.length > baseline.count;
+      const next = previous >= 0 ? messages[previous + 1] : grew ? messages[baseline.count] : messages.at(-1);
+      if (!next || baseline.users.has(next)) { return null; }
+      const identity = this.messageIdentity(next);
+      if (identity && baseline.identities.has(identity)) { return null; }
+      // Virtualized lists can replace a turn without increasing the count.
+      return grew || (identity && baseline.lastIdentity) ? next : null;
     }
 
     conversationAdvanced(baseline) {
       if (!baseline) { return false; }
-      let messages;
-      try { messages = baseline.gemini ? this.geminiUserNodes()
-        : [...document.querySelectorAll(baseline.selector || this.config.input.message)]; } catch { return false; }
-      const last = messages.at(-1) || null;
-      const lastContent = last ? String(last.innerText ?? last.textContent ?? '') : null;
-      if (!last) { return false; }
-      const identity = this.messageIdentity(last);
-      return (!baseline.last && Boolean(last)) || lastContent !== baseline.lastContent
-        || (Boolean(identity && baseline.lastIdentity) && identity !== baseline.lastIdentity)
-        || (messages.length > baseline.count && last !== baseline.last);
+      return Boolean(this.newUserTurn(baseline, this.conversationUsers(baseline.selector || this.config.input.message)));
     }
 
     messageIdentity(node) {
       if (!node) { return ''; }
-      return node.getAttribute('data-message-id') || node.getAttribute('data-turn-id') || node.id || '';
+      return node.getAttribute('data-message-id') || node.getAttribute('data-turn-id') || node.getAttribute('data-um-id') || node.id || '';
     }
 
-    controlIsVisible(control) {
+    controlIsVisible(control, decorative = false) {
       for (let node = control; node?.nodeType === 1; node = node.parentElement || node.getRootNode().host) {
         const style = window.getComputedStyle(node);
-        if (node.hidden || node.hasAttribute('inert') || node.getAttribute('aria-hidden') === 'true'
+        if (node.hidden || node.hasAttribute('inert')
+          || (node.getAttribute('aria-hidden') === 'true' && !(decorative && node === control))
           || style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse'
           || style.opacity === '0') { return false; }
       }
@@ -3630,21 +4094,35 @@
     }
 
     isStreamingStopControl(control) {
-      if (!control) { return false; }
-      const inner = control.localName !== 'button' ? control.querySelector?.('button') : null;
-      if (control.matches?.('[data-testid="stop-button"]') || inner?.matches?.('[data-testid="stop-button"]')) { return true; }
-      const stopPattern = /\bstop(?:ping| generating| streaming| response)?\b|cancel(?:ling)? (?:response|generation)|停止(?:生成|回答|响应)?|终止(?:生成|回答|响应)?/i;
-      const attrs = (node) => node ? [
-        node.getAttribute('aria-label'), node.getAttribute('title'),
-        node.getAttribute('mattooltip'), node.getAttribute('data-mat-tooltip'),
-      ].filter(Boolean) : [];
-      const explicitLabel = [...attrs(control), ...attrs(inner)].join(' ').trim();
-      if (explicitLabel) { return stopPattern.test(explicitLabel); }
-      const visibleText = this.visibleControlText(control);
-      if (visibleText && visibleText.length <= 40 && stopPattern.test(visibleText)) { return true; }
-      return Array.from(control.querySelectorAll?.('mat-icon, .stop-icon') || [])
-        .some(icon => (icon.matches('.stop-icon, [fonticon="stop"], [data-mat-icon-name="stop"]')
-          || icon.textContent.trim() === 'stop') && this.controlIsVisible(icon));
+      return this.stopControlKind(control) === 'generation';
+    }
+
+    stopControlKind(control) {
+      if (!control) { return ''; }
+      const inner = control.localName === 'button' ? control
+        : control.shadowRoot?.querySelector('button') || control.querySelector('button') || control;
+      const host = inner.getRootNode().host || inner.closest('gem-icon-button');
+      const nodes = [...new Set([control, inner, host].filter(Boolean))];
+      const labels = nodes.flatMap(node => ['aria-label', 'title', 'mattooltip', 'data-mat-tooltip']
+        .map(attr => node.getAttribute(attr)?.trim()).filter(Boolean));
+      const text = this.visibleControlText(inner);
+      if (text && text.length <= 60) { labels.push(text); }
+      const generation = /\bstop(?:ping)? (?:generating|generation|streaming|response|responding)\b|\bcancel(?:l?ing)? (?:response|generation)\b|(?:停止|终止)(?:生成|回答|回复|响应|输出)/i;
+      // Never click a control that has switched to dictation or screen sharing.
+      // Its square stop icon is not evidence of an answer being generated.
+      const media = /\b(?:recording|listening|speaking|reading|aloud|sharing|dictation|voice|microphone|playback|audio)\b|语音|朗读|录音|录制|麦克风|共享|分享|播放|听写/i;
+      if (labels.some(label => media.test(label))) { return 'media'; }
+      if (nodes.some(node => node.matches('[data-testid="stop-button"]'))
+        || labels.some(label => generation.test(label))) { return 'generation'; }
+      if (labels.some(label => /^(?:stop(?:ping)?|停止|终止)(?:…|\.{3})?$/i.test(label))
+        && nodes.some(node => node.matches(this.config.input.send))) { return 'generation'; }
+      // Material icons are usually aria-hidden even when visibly rendered.
+      // Ignore only the icon's own ARIA flag, never hidden ancestors or CSS.
+      const roots = [control, control.shadowRoot, inner.shadowRoot].filter(Boolean);
+      const glyph = roots.some(root => [...root.querySelectorAll('mat-icon, .stop-icon')].some(icon =>
+        (icon.matches('.stop-icon, [fonticon="stop"], [data-mat-icon-name="stop"]')
+          || icon.textContent.trim() === 'stop') && this.controlIsVisible(icon, true)));
+      return glyph ? 'generation' : '';
     }
 
     geminiSendButtons(scope, selector = this.config.input.send) {
@@ -3748,15 +4226,18 @@
           if (!scope) { return null; }
           if (!gemini) {
             const button = this.findUsable(send, scope);
-            return button && !this.sendButtonAccepted(button) ? button : null;
+            return button && !this.stopControlKind(button) ? button : null;
           }
           const buttons = this.geminiSendButtons(scope, send).filter(button => this.controlIsVisible(button));
-          if (buttons.some(button => this.sendButtonAccepted(button))) { return null; }
-          return buttons.find(button => {
-            const disabled = ':disabled, [disabled], [aria-disabled="true"]';
-            return !button.closest(disabled) && !button.getRootNode().host?.closest(disabled)
-              && button.getBoundingClientRect().width > 0;
-          });
+          const disabled = ':disabled, [disabled], [aria-disabled="true"]';
+          let available = null;
+          for (const button of buttons) {
+            const kind = this.stopControlKind(button);
+            if (kind === 'generation') { return null; }
+            if (!kind && !available && !button.closest(disabled) && !button.getRootNode().host?.closest(disabled)
+              && button.getBoundingClientRect().width > 0) { available = button; }
+          }
+          return available;
         };
         const ready = await this.waitForCondition(() => {
           if (cancelled()) { return { cancelled: true }; }
@@ -3986,7 +4467,7 @@
 
     captureGeminiTurn() {
       this.geminiBaseline = {
-        users: new Set(this.geminiUserNodes()),
+        ...this.captureBaseline(this.config.input.message),
         answers: new Set(document.querySelectorAll('model-response')),
       };
       this.geminiUser = null;
@@ -4055,16 +4536,15 @@
         models: document.querySelectorAll('model-response').length, boundUser: false,
       };
       if (this.lastTask) { this.lastTask.dom = reading; }
+      if (this.manualBaseline || !this.geminiUser?.isConnected) {
+        const user = this.newUserTurn(this.manualBaseline || this.geminiBaseline, users);
+        if (!user) { reading.waitingFor = 'new-user-boundary'; return; }
+        this.geminiUser = user;
+      }
       if (this.manualBaseline) {
-        if (!this.conversationAdvanced(this.manualBaseline)) { reading.waitingFor = 'new-user-boundary'; return; }
-        this.geminiUser = users.at(-1);
         this.acknowledgeManualSend('new-user-turn');
         this.setTaskPhase('waiting-answer');
       }
-      if (!this.geminiUser?.isConnected) {
-        this.geminiUser = users.find(node => !this.geminiBaseline.users.has(node));
-      }
-      if (!this.geminiUser) { reading.waitingFor = 'new-user-boundary'; return; }
       reading.boundUser = true;
       const nextUser = users.find(node => node !== this.geminiUser && follows(node, this.geminiUser));
       const answers = Array.from(document.querySelectorAll('model-response')).filter(node =>
@@ -4177,7 +4657,7 @@
         .some(node => this.controlIsVisible(node));
       const sendReady = this.geminiSawStop && !streaming && Boolean(composer)
         && this.geminiSendButtons(composer, '.send-button, button[data-testid="send-button"]')
-          .some(node => this.controlIsVisible(node) && !this.sendButtonAccepted(node));
+          .some(node => this.controlIsVisible(node) && !this.stopControlKind(node));
       const composerReady = (this.geminiSawStop && micReady) || sendReady;
       const transportDone = this.geminiTransportDone === true;
       Object.assign(reading, {
@@ -4226,14 +4706,17 @@
         && this.currentTaskId === id && this.isRunning && this.isConnected && !this.doneSignal
         && needsWake();
       if (!id || this.domWakeRequest || !eligible()) { return; }
+      let earlyWakes = 0;
       while (eligible()) {
+        const started = Date.now();
         const request = gmRequest({ action: 'domWake', sessionSecret: this.sessionSecret, id }, 8000);
         this.domWakeRequest = request;
         try {
           const reply = await request.promise;
           if (this.domWakeRequest !== request || !eligible()) { return; }
           if (reply.error === 'SESSION_EXPIRED') {
-            void this.disconnect();
+            this.isConnected = false;
+            void this.handshake({ silent: true });
             return;
           }
           if (this.releaseTerminatedTask(id, reply)) { return; }
@@ -4250,6 +4733,8 @@
             this.sampleChatGPTAnswer();
           } else { this.manualDomTick?.(); }
           this.flushData();
+          earlyWakes = Date.now() - started < 250 ? earlyWakes + 1 : 0;
+          if (earlyWakes >= 3 && eligible()) { await sleep(1000); }
         } catch (error) {
           const aborted = this.domWakeRequest !== request || error?.name === 'AbortError';
           if (!aborted && this.lastTask) {
@@ -4270,12 +4755,10 @@
 
     manualAnswer(turn) {
       const selector = this.config.input.message;
-      const users = [...document.querySelectorAll(selector)]
-        .filter(node => !node.parentElement?.closest(selector));
+      const users = this.conversationUsers(selector);
       if (!turn.user) {
-        if (!this.conversationAdvanced(turn.baseline)) { return null; }
-        turn.user = users.at(-1);
-        if (!turn.user) { return null; }
+        turn.user = this.newUserTurn(turn.baseline, users);
+        if (!turn.user || users.at(-1) !== turn.user) { return null; }
         this.acknowledgeManualSend('new-user-turn');
       }
       // Never drift into a later question or the preceding answer toolbar.
@@ -4296,21 +4779,30 @@
       if (!text) { return null; }
       const active = streaming || this.proxy?.activeStreams.get(this.currentTaskId)
         || this.proxy?.activeRequests.get(this.currentTaskId);
-      const root = last.closest('.ds-message, ms-chat-turn, .chat-content-item, [data-test-render-count], article');
-      const scope = root && root !== last ? root : last.parentElement;
+      const root = last.closest('.ds-message, ms-chat-turn, .chat-content-item, [data-test-render-count], article') || last;
+      const actions = 'message-actions, .message-actions, [data-testid*="message-actions"], [data-testid*="turn-actions"]';
+      const controls = 'button, [role="button"]';
+      const buttons = [...root.querySelectorAll(controls)];
+      // Some layouts put the answer action immediately after its turn. Never
+      // scan the entire parent (which may be the full AI Studio transcript).
+      const sibling = root.nextElementSibling;
+      if (sibling?.matches(controls)) { buttons.push(sibling); }
+      else if (sibling?.matches(actions)) { buttons.push(...sibling.querySelectorAll(controls)); }
       const terminal = !active && (turn.sawStreaming || last.closest('[data-is-streaming="false"], [data-status="complete"]')
-        || [...scope.querySelectorAll('button, [role="button"]')].some(button => {
+        || buttons.some(button => {
           if ((!last.contains(button) && !follows(button, last))
-            || button.closest('form, nav, aside, pre, code') || !this.controlIsVisible(button)) { return false; }
-          const label = ['aria-label', 'title', 'data-testid'].map(key => button.getAttribute(key) || '').join(' ')
-            + ' ' + button.textContent;
-          return /copy|regenerate|thumbs?[-_ ]?(up|down)|复制|重新生成|重新回答|点赞|点踩/i.test(label);
+            || button.closest('form, nav, aside, pre, code, code-block, .code-block, [class*="code-header"]')
+            || !this.controlIsVisible(button)) { return false; }
+          const labels = ['aria-label', 'title', 'data-testid'].map(key => button.getAttribute(key) || '');
+          labels.push(button.textContent);
+          return labels.some(value => /^(?:copy[-_ ](?:response|answer|message)|regenerate(?:[-_ ](?:response|answer))?|thumbs?[-_ ]?(?:up|down)|复制(?:回复|回答|响应|消息)|重新生成|重新回答|点赞|点踩)(?:[-_ ]button)?$/i.test(value.trim())
+            || (/^(?:copy|复制)$/i.test(value.trim()) && button.closest(actions)));
         }));
       return { text, isDone: Boolean(terminal) };
     }
 
     startDomWatcher(baseline = this.manualBaseline) {
-      if (this.domWatchInterval) { return; }
+      if (this.domWatchInterval || this.doneSignal) { return; }
       if (this.config.name === 'ChatGPT' && !this.chatGPTBaseline) { this.captureChatGPTTurn(); }
       if (this.config.name === 'Gemini' && !this.geminiBaseline) { this.captureGeminiTurn(); }
       const outputConfig = this.config.output;
@@ -4323,7 +4815,7 @@
         if (ticking) { return; }
         ticking = true;
         try {
-          if (typeof document === 'undefined' || !document.documentElement || !this.isRunning || !this.currentTaskId) { this.stopDomWatcher(); return; }
+          if (typeof document === 'undefined' || !document.documentElement || !this.isRunning || !this.currentTaskId || this.doneSignal) { this.stopDomWatcher(); return; }
           if (this.config.name === 'ChatGPT') { this.sampleChatGPTAnswer(); return; }
           if (this.config.name === 'Gemini') { this.sampleGeminiAnswer(); return; }
           let result = null;
@@ -4410,7 +4902,7 @@
   let sleepSequence = 0;
   let timerWorker = (() => {
     try {
-      const source = 'const timers=new Map();onmessage=({data:d})=>{if(d.cancel){clearTimeout(timers.get(d.cancel));timers.delete(d.cancel);return;}timers.set(d.id,setTimeout(()=>{timers.delete(d.id);postMessage(d.id)},d.ms))}';
+      const source = 'const timers=new Map();onmessage=({data:d})=>{if(d.cancel){clearTimeout(timers.get(d.cancel));timers.delete(d.cancel);return;}timers.set(d.id,setTimeout(()=>{timers.delete(d.id);postMessage(d.id)},d.ms))};postMessage(0)';
       const url = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
       let worker;
       try {
@@ -4425,13 +4917,19 @@
           });
           worker = new Worker(policy.createScriptURL(url));
         }
-      } finally { URL.revokeObjectURL?.(url); }
+      } catch (error) { URL.revokeObjectURL?.(url); throw error; }
+      let released = false;
+      const release = () => {
+        if (!released) { URL.revokeObjectURL?.(url); released = true; }
+      };
       worker.onerror = () => {
+        release();
         worker.terminate();
         timerWorker = null;
         connector?.startDomWake();
       };
       worker.onmessage = (event) => {
+        release();
         sleepWaiters.get(event.data)?.();
       };
       return worker;

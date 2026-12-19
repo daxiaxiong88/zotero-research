@@ -107,6 +107,16 @@ test('custom executable paths preserve spaces and receive URLs as separate argum
   assert.deepEqual(chrome.calls[0].args, ['--disable-backgrounding-occluded-windows', URL]);
 });
 
+test('Windows custom paths use native separators for both validation and launch', async () => {
+  const expected = 'C:\\Program Files\\Browser\\chrome.exe';
+  const h = fixture({
+    getSettings: () => ({ mode: 'custom', executable: '"C:/Program Files\\Browser/chrome.exe"' }),
+    isExecutable: async value => value === expected,
+  });
+  await h.launcher.open(URL);
+  assert.deepEqual(h.calls, [{ exe: expected, args: ['--disable-backgrounding-occluded-windows', URL] }]);
+});
+
 test('invalid custom settings never launch or fall back to another browser', async () => {
   for (const executable of ['', 'chrome.exe', 'C:\\Chrome\\chrome.exe --profile-directory=Other', 'C:\\launch.cmd', 'C:\\Chrome\\chrome.exe\n--no-sandbox']) {
     const h = fixture({ getSettings: () => ({ mode: 'custom', executable }) });

@@ -12,23 +12,53 @@
     try { katexApi = require('katex'); } catch (_) { katexApi = null; }
   }
 
-  /** Split <think>…</think> (tolerating an unclosed block while streaming). */
+  function codeFence(line) {
+    var fence = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence && fence[1][0] === '`' && fence[2].includes('`')) return null;
+    return fence;
+  }
+
+  function closesFence(line, marker) {
+    var end = line.trim();
+    return end.startsWith(marker) && /^(?:`+|~+)$/.test(end);
+  }
+
+  /** Split all non-code <think> blocks, keeping an unfinished one while streaming. */
   function splitThinking(value) {
     var source = String(value || '');
-    var think = '';
-    var answer = source;
-    var open = source.indexOf('<think>');
-    if (open >= 0) {
-      var close = source.indexOf('</think>', open);
-      if (close >= 0) {
-        think = source.slice(open + 7, close).trim();
-        answer = (source.slice(0, open) + source.slice(close + 8)).trim();
-      } else {
-        think = source.slice(open + 7).trim();
-        answer = source.slice(0, open).trim();
+    if (!source.includes('<think>')) return { think: '', answer: source };
+    var think = [], answer = [];
+    var lines = /[^\r\n]+/g, tags = /<\/?think>/g;
+    var line, tag, fence, cursor = 0, thinking = false;
+    while ((line = lines.exec(source)) !== null) {
+      var text = line[0];
+      if (fence) {
+        // Legacy sessions wrapped thoughts without adding newlines at either end.
+        var end = thinking ? text.indexOf('</think>') : -1;
+        if (!closesFence(end < 0 ? text : text.slice(0, end), fence[1])) continue;
+        fence = null;
+        if (end < 0) continue;
+        text = text.slice(end);
       }
+      fence = codeFence(text);
+      if (fence || !text.includes('<')) continue;
+      // Match on masked offsets and slice the original to preserve code and line endings.
+      var offset = lines.lastIndex - text.length;
+      var masked = inlineTokens(text, true).masked;
+      while ((tag = tags.exec(masked)) !== null) {
+        if (tag[0] !== (thinking ? '</think>' : '<think>')) continue;
+        var part = source.slice(cursor, offset + tag.index);
+        if (thinking) think.push(part.trim());
+        else answer.push(part);
+        cursor = offset + tags.lastIndex;
+        thinking = !thinking;
+      }
+      if (cursor > offset) fence = codeFence(source.slice(cursor, lines.lastIndex));
     }
-    return { think: think, answer: answer };
+    if (!cursor) return { think: '', answer: source };
+    if (thinking) think.push(source.slice(cursor).trim());
+    else answer.push(source.slice(cursor));
+    return { think: think.filter(Boolean).join('\n\n'), answer: answer.join('').trim() };
   }
 
   function create(doc, tag, className, text) {
@@ -165,15 +195,15 @@
         : match;
     });
     // Escaped literals and leftover spacing.
-    text = text.replace(/\\([%&#{}_])/g, '$1');
+    text = text.replace(/\\([%&#_])/g, '$1');
     text = text.replace(/\\[,;:!]/g, ' ');
 
     // Superscripts then subscripts; unmappable bodies stay readable.
     text = scriptPass(text, '^', SCRIPT_SUPER);
     text = scriptPass(text, '_', SCRIPT_SUB);
 
-    // Grouping braces are meaningless once the structure is flattened.
-    text = text.replace(/[{}]/g, '');
+    // Drop grouping braces but retain escaped set delimiters.
+    text = text.replace(/\\([{}])|[{}]/g, '$1');
     // Anything still commanding (matrices, cases, align, …) is out of scope.
     if (/\\[A-Za-z]/.test(text)) return null;
     text = text.replace(/\s{2,}/g, ' ').trim();
@@ -238,24 +268,25 @@
   function looksLikeMath(content, following) {
     // A price can precede another price or a real formula. In either case
     // leave the second dollar available as a possible opening delimiter.
-    if (/\d/.test(following) || /^\s/.test(content) !== /\s$/.test(content)) return false;
+    if (/^\s/.test(content) !== /\s$/.test(content)) return false;
     var value = content.trim();
     if (!value || value.length > 400) return false;
     // Don't match through a code span or across surrounding Markdown in
     // e.g. "**$5** for **$x$**". Still accept "$2x$", "$ x^2 $" and "$30^\circ$".
     if (value.includes('`') || /^[+-]?\d[\d,.]*$/.test(value)) return false;
-    if (/^[+-]?\d/.test(value) && /(?:\*\*|~~|\[|\()$/.test(value)) return false;
+    if (/^[+-]?\d/.test(value) && /(?:\*\*|~~|\[|\(|（|【)$/.test(value)) return false;
+    if (/\d/.test(following) && /^[+-]?\d[\d,.]*[\s/+-]/.test(value)) return false;
     return /[\\^_{}=<>+*/]|[A-Za-zα-ωΑ-Ω]/.test(value);
   }
 
   /** Hide complete code/math spans from Markdown delimiters, keeping source
    * offsets. No placeholder in model text can impersonate a token. */
-  function inlineTokens(text) {
+  function inlineTokens(text, codeOnly) {
     var marks = [];
-    var delimiters = /`+|\\[\\$()\[\]]|\$/g;
+    var delimiters = codeOnly ? /`+|\\[\\`]/g : /`+|\\[\\`$()\[\]]|\$/g;
     var match;
     while ((match = delimiters.exec(text)) !== null) {
-      if (match[0] !== '\\\\' && match[0] !== '\\$') {
+      if (match[0] !== '\\\\' && match[0] !== '\\$' && match[0] !== '\\`') {
         marks.push({ marker: match[0], start: match.index });
       }
     }
@@ -267,6 +298,10 @@
       var marker = marks[i].marker;
       var close = marker === '\\(' ? '\\)' : marker === '\\[' ? '\\]' : marker;
       marks[i].close = next.get(close);
+      if (marker === '$') {
+        marks[i].displayClose = next.get('$$');
+        if (marks[i].close === marks[i].start + 1) next.set('$$', marks[i].start);
+      }
       next.set(marker, marks[i].start);
     }
 
@@ -281,8 +316,8 @@
       if (start < cursor || end === undefined || open === '\\)' || open === '\\]') continue;
       // Pair dollars individually first so adjacent $x$$y$ still works.
       if (open === '$' && end === start + 1) {
-        end = marks[j + 1].close;
-        if (end === undefined || text[end + 1] !== '$') continue;
+        end = marks[j + 1].displayClose;
+        if (end === undefined) continue;
         open = '$$';
       }
       if (end <= start + open.length) continue;
@@ -297,11 +332,10 @@
     return { masked: masked + text.slice(cursor), tokens: tokens };
   }
 
-  // Each label excludes its own delimiter, bounding nesting to one emphasis,
-  // one strike and one link. A URL cannot contain a masked space or span
-  // successive unfinished "(https://" openings.
-  var INLINE_SOURCE = /\*\*([^*]+)\*\*/.source
-    + '|' + /(?<!\*)\*([^*]+)\*(?!\*)/.source
+  // Allow the other emphasis marker in a label, keeping code and math masked.
+  // URLs cannot span a masked space or successive unfinished "(https://" openings.
+  var INLINE_SOURCE = /\*\*((?:[^*]|\*[^*]+\*)+)\*\*/.source
+    + '|' + /(?<!\*)\*((?:[^*]|\*\*[^*]+\*\*)+)\*(?!\*)/.source
     + '|' + /~~([^~]+)~~/.source
     + '|' + /\[([^\[\]]*)\]\((https?:\/\/(?:[^()\s]|\([^()\s]*\))+)\)/.source;
 
@@ -340,14 +374,21 @@
     appendFormatted(parent, inline.masked, 0);
   }
 
-  function isTableDivider(line) {
-    return line.indexOf('-') >= 0 && line.indexOf('|', 1) >= 0 && /^[\s:|-]+$/.test(line);
+  function tableHeader(lines, index) {
+    var divider = lines[index + 1];
+    if (!divider || !lines[index].includes('|') || !/^[\s:|-]+$/.test(divider)) return null;
+    var columns = splitTableRow(divider);
+    if (!columns || !columns.every(function valid(cell) { return /^:?-+:?$/.test(cell); })) return null;
+    var header = splitTableRow(lines[index]);
+    return header && header.length === columns.length ? header : null;
   }
 
   function splitTableRow(line) {
+    if (!line.includes('|')) return null;
     var text = line.trim();
     var masked = inlineTokens(text).masked;
     var cells = [];
+    var hasPipe = false;
     var cell = '';
     var cursor = 0;
     var pipes = /\\\\|\\\||\|/g;
@@ -356,14 +397,29 @@
       if (match[0] === '\\\\') continue; // An even pair does not escape a following pipe.
       cell += text.slice(cursor, match.index);
       cursor = pipes.lastIndex;
-      if (match[0] === '\\|') cell += '|';
-      else if (match.index > 0) {
+      if (match[0] === '\\|') { cell += '|'; continue; }
+      hasPipe = true;
+      if (match.index > 0) {
         cells.push(cell.trim());
         cell = '';
       }
     }
     if (cell || cursor < text.length) cells.push((cell + text.slice(cursor)).trim());
-    return cells;
+    return hasPipe && cells.length ? cells : null;
+  }
+
+  function findMathClose(line, close) {
+    var delimiters = /\\[\\$\]]|\$\$/g;
+    var match;
+    while ((match = delimiters.exec(line)) !== null) {
+      if (match[0] === close) return match.index;
+    }
+    return -1;
+  }
+
+  var LIST_MARKER = /^(\s*)(?:[-*+]|(\d+)[.)])\s+/;
+  function startsBlock(line) {
+    return /^\s*(?:#{1,4}\s|>|\$\$|\\\[)/.test(line) || LIST_MARKER.test(line) || codeFence(line);
   }
 
   /** Block pass: math blocks, fenced code, headings, lists, quotes, tables, rules, paragraphs. */
@@ -384,7 +440,7 @@
         var mathPart = line.slice(mathOpen[0].length);
         var closed = false;
         while (index < lines.length) {
-          var closeIndex = mathPart.indexOf(mathClose);
+          var closeIndex = findMathClose(mathPart, mathClose);
           if (closeIndex >= 0) {
             mathLines.push(mathPart.slice(0, closeIndex));
             var remainder = mathPart.slice(closeIndex + mathClose.length);
@@ -404,19 +460,18 @@
       }
 
       // Fenced code block.
-      var fence = /^\s*(```+|~~~+)\s*([\w+-]*)\s*$/.exec(line);
+      var fence = codeFence(line);
       if (fence) {
-        var marker = fence[1].slice(0, 3);
         var codeLines = [];
         index += 1;
-        while (index < lines.length && !lines[index].trimStart().startsWith(marker)) {
+        while (index < lines.length && !closesFence(lines[index], fence[1])) {
           codeLines.push(lines[index]);
           index += 1;
         }
         var fenceClosed = index < lines.length;
         index += 1; // closing fence
         var codeSource = codeLines.join('\n');
-        if (fenceClosed && /^(?:math|latex|tex)$/i.test(fence[2])
+        if (fenceClosed && /^(?:math|latex|tex)$/i.test(fence[2].trim())
           && !/\\(?:documentclass|usepackage)\b|\\begin\{document\}/.test(codeSource)) {
           var fencedMath = codeSource.trim().replace(/^(?:\$\$|\\\[)\s*/, '')
             .replace(/\s*(?:\$\$|\\\])$/, '');
@@ -448,13 +503,14 @@
       }
 
       // Table: header row followed by a divider row.
-      if (line.indexOf('|') >= 0 && index + 1 < lines.length
-        && isTableDivider(lines[index + 1])) {
-        var headCells = splitTableRow(line);
+      var headCells = tableHeader(lines, index);
+      if (headCells) {
         index += 2;
         var bodyRows = [];
-        while (index < lines.length && lines[index].indexOf('|') >= 0 && lines[index].trim()) {
-          bodyRows.push(splitTableRow(lines[index]));
+        while (index < lines.length && !startsBlock(lines[index]) && !tableHeader(lines, index)) {
+          var cells = splitTableRow(lines[index]);
+          if (!cells) break;
+          bodyRows.push(cells);
           index += 1;
         }
         var table = create(doc, 'table', 'zrp-md-table');
@@ -479,7 +535,9 @@
           tbody.appendChild(tr);
         });
         table.appendChild(tbody);
-        fragment.appendChild(table);
+        var wrap = create(doc, 'div', 'zrp-md-table-wrap');
+        wrap.appendChild(table);
+        fragment.appendChild(wrap);
         continue;
       }
 
@@ -497,30 +555,36 @@
         continue;
       }
 
-      // Lists (top level; an indented continuation line joins the item).
-      var bullet = /^\s*[-*+]\s+/.exec(line);
-      var ordered = /^\s*\d+[.)]\s+/.exec(line);
-      if (bullet || ordered) {
-        var items = [];
-        while (index < lines.length) {
-          var entry = lines[index];
-          if (/^\s*[-*+]\s+/.test(entry) || /^\s*\d+[.)]\s+/.test(entry)) {
-            items.push(entry.replace(/^\s*(?:[-*+]|\d+[.)])\s+/, ''));
-            index += 1;
-          } else if (entry.trim() && items.length && /^\s{2,}/.test(entry)) {
-            items[items.length - 1] += ' ' + entry.trim();
-            index += 1;
-          } else {
-            break;
+      // Keep the open list at each indentation level without recursive block parsing.
+      var item = LIST_MARKER.exec(line);
+      if (item) {
+        var levels = [];
+        while (item) {
+          var indent = item[1].replace(/\t/g, '    ').length;
+          var type = item[2] ? 'ol' : 'ul';
+          var level = levels[levels.length - 1];
+          while (level && (level.indent > indent || (level.indent === indent && level.type !== type))) {
+            levels.pop();
+            level = levels[levels.length - 1];
           }
-        }
-        var list = create(doc, ordered ? 'ol' : 'ul', 'zrp-md-list');
-        items.forEach(function addItem(item) {
+          if (!level || level.indent < indent) {
+            var list = create(doc, type, 'zrp-md-list');
+            if (item[2] && Number(item[2]) !== 1) list.setAttribute('start', item[2]);
+            (level ? level.list.lastElementChild : fragment).appendChild(list);
+            level = { indent: indent, type: type, list: list };
+            levels.push(level);
+          }
+          var body = lines[index].slice(item[0].length);
+          index += 1;
+          while (index < lines.length && /^\s{2,}\S/.test(lines[index]) && !LIST_MARKER.test(lines[index])) {
+            body += ' ' + lines[index].trim();
+            index += 1;
+          }
           var li = create(doc, 'li', 'zrp-md-li');
-          renderInline(doc, li, item);
-          list.appendChild(li);
-        });
-        fragment.appendChild(list);
+          renderInline(doc, li, body);
+          level.list.appendChild(li);
+          item = LIST_MARKER.exec(lines[index] || '');
+        }
         continue;
       }
 
@@ -528,9 +592,7 @@
       var paragraph = create(doc, 'p', 'zrp-md-p');
       var first = true;
       while (index < lines.length && lines[index].trim()
-        && !/^\s*(```|~~~|#{1,4}\s|>|\||\$\$|\\\[)/.test(lines[index])
-        && !/^\s*[-*+]\s+/.test(lines[index])
-        && !/^\s*\d+[.)]\s+/.test(lines[index])
+        && !startsBlock(lines[index]) && !tableHeader(lines, index)
         && !/^\s*([-*_])\s*(\1\s*){2,}$/.test(lines[index])) {
         if (!first) paragraph.appendChild(doc.createElement('br'));
         renderInline(doc, paragraph, lines[index].trim());

@@ -106,7 +106,7 @@ function zraCreateAddon(data) {
     return {
       item, key: item.key, id: item.id, libraryID: item.libraryID,
       parentKey: parent?.key || null, editable: library.editable === true,
-      isPDF: true, size: stat.size,
+      isPDF: true, path, size: stat.size,
       stamp: zraHash(JSON.stringify([path, stat.size, stat.lastModified])),
     };
   }
@@ -233,6 +233,7 @@ function zraCreateAddon(data) {
       snapshot.distillRequest = cloneSessionValue(source.distillRequest);
     }
     if (source.timelineStar === true) snapshot.timelineStar = true;
+    if (source.role === 'assistant' && typeof source.thinking === 'string') snapshot.thinking = source.thinking;
     for (const key of ['incomplete', 'startThread', 'hadImage', 'hadPdf']) {
       if (source[key] === true) snapshot[key] = true;
     }
@@ -511,48 +512,29 @@ function zraCreateAddon(data) {
     return typeof btoa === 'function' ? btoa(binary) : Zotero.getMainWindow().btoa(binary);
   }
 
+  async function readPDFAttachment(attachmentKey) {
+    const { path, size } = await attachment(attachmentKey);
+    const limit = ZoteroResearchRelay.MAX_PDF_BYTES;
+    if (size > limit) throw new Error('当前 PDF 超过 32 MiB 的传输上限。');
+    if (size <= 0) throw new Error('PDF 为空或无法读取，请检查附件后重试。');
+    const bytes = await IOUtils.read(path, { maxBytes: limit + 1 });
+    if (bytes.length !== size) {
+      throw new Error('PDF 为空或在读取期间发生了变化，请检查附件后重试。');
+    }
+    return { path, data: encodeAttachment(bytes) };
+  }
+
   async function getAttachmentBase64(attachmentKey) {
-    const info = await attachment(attachmentKey);
-    return encodeAttachment(await IOUtils.read(await info.item.getFilePathAsync()));
+    return (await readPDFAttachment(attachmentKey)).data;
   }
 
   async function getWebPDFAttachment(attachmentKey) {
-    const info = await attachment(attachmentKey);
-    const limit = ZoteroResearchRelay.MAX_PDF_BYTES;
-    if (info.size > limit) throw new Error('当前 PDF 超过 32 MiB 的网页传输上限。');
-    const path = await info.item.getFilePathAsync();
-    const bytes = await IOUtils.read(path, { maxBytes: limit + 1 });
-    if (!bytes.length || bytes.length > limit || bytes.length !== info.size) {
-      throw new Error('PDF 为空或在读取期间发生了变化，请检查附件后重试。');
-    }
-    return { type: 'file', mediaType: 'application/pdf', name: PathUtils.filename(path), data: encodeAttachment(bytes) };
+    const { path, data } = await readPDFAttachment(attachmentKey);
+    return { type: 'file', mediaType: 'application/pdf', name: PathUtils.filename(path), data };
   }
 
   function getAttachmentMediaType(attachmentKey) {
     return 'application/pdf';
-  }
-
-  function resolveAPIProtocol(protocol, baseUrl) {
-    const selected = String(protocol || 'auto').trim().toLowerCase();
-    if (selected === 'anthropic' || selected === 'openai') return selected;
-    const source = String(baseUrl || '');
-    return /\/anthropic(?:\/|$)/i.test(source)
-      || /(^|:\/\/)(?:[^/]+\.)?anthropic\.com(?:[/:?#]|$)/i.test(source)
-      || /\/messages(?:[?#]|$)/i.test(source)
-      ? 'anthropic' : 'openai';
-  }
-
-  function apiEndpoint(baseUrl, protocol) {
-    const source = String(baseUrl || '').trim();
-    const match = source.match(/^([^?#]*)([?#].*)?$/);
-    let path = (match ? match[1] : source).replace(/\/+$/, '');
-    const suffix = protocol === 'anthropic' ? '/messages' : '/chat/completions';
-    const endpoint = protocol === 'anthropic' ? /\/messages$/i : /\/chat\/completions$/i;
-    if (!endpoint.test(path)) {
-      if (!/\/v\d+$/i.test(path)) path += '/v1';
-      path += suffix;
-    }
-    return path + (match?.[2] || '');
   }
 
   function getAPIConfig() {
@@ -560,8 +542,9 @@ function zraCreateAddon(data) {
     const baseUrl = (Zotero.Prefs.get('researchAssistant.apiBaseUrl') || '').trim();
     const model = (Zotero.Prefs.get('researchAssistant.apiModel') || '').trim();
     const apiKey = (Zotero.Prefs.get('researchAssistant.apiKey') || '').trim();
+    const endpoint = ZoteroResearchBrowser.resolveAPIEndpoint(baseUrl, configuredProtocol);
     return {
-      protocol: resolveAPIProtocol(configuredProtocol, baseUrl),
+      protocol: endpoint?.protocol || configuredProtocol, endpoint: endpoint?.url,
       baseUrl, model, apiKey,
     };
   }
@@ -629,6 +612,7 @@ function zraCreateAddon(data) {
     if (!config.baseUrl || !config.model) {
       throw new Error('API 未配置：请在插件设置中填写，或从 CC Switch 导入。');
     }
+    if (!config.endpoint) throw new Error('API Base URL 无效，请检查插件设置。');
     if (attachment && config.protocol !== 'anthropic') {
       throw new Error('附带全文 PDF 目前仅支持 Anthropic 兼容协议。');
     }
@@ -786,13 +770,7 @@ function zraCreateAddon(data) {
   }
 
   async function callAnthropicAPI(config, messages, emit, attachment, signal, images = [], onChunk) {
-    const headers = {
-      'Content-Type': 'application/json',
-      'anthropic-version': '2023-06-01',
-      // Sending both is harmless and works with either gateway.
-      Authorization: 'Bearer ' + config.apiKey,
-      'x-api-key': config.apiKey,
-    };
+    const headers = ZoteroResearchBrowser.apiHeaders(config.protocol, config.apiKey);
     let payloadMessages = messages;
     if ((attachment || images.length) && messages.length) {
       // Anthropic document/image blocks ride on the final user turn.
@@ -828,7 +806,7 @@ function zraCreateAddon(data) {
         },
       ];
     }
-    const response = await fetch(apiEndpoint(config.baseUrl, 'anthropic'), {
+    const response = await fetch(config.endpoint, {
       method: 'POST', headers, signal,
       body: JSON.stringify({
         model: config.model, max_tokens: 16000, stream: true, messages: payloadMessages,
@@ -881,8 +859,7 @@ function zraCreateAddon(data) {
   }
 
   async function callOpenAIAPI(config, messages, emit, signal, images = [], onChunk) {
-    const headers = { 'Content-Type': 'application/json' };
-    if (config.apiKey) headers.Authorization = 'Bearer ' + config.apiKey;
+    const headers = ZoteroResearchBrowser.apiHeaders(config.protocol, config.apiKey);
     let payloadMessages = messages;
     if (images.length && messages.length) {
       // Multimodal chat completions: image parts precede the text part on
@@ -898,7 +875,7 @@ function zraCreateAddon(data) {
         { role: 'user', content: [...parts, { type: 'text', text: String(last.content || '') }] },
       ];
     }
-    const response = await fetch(apiEndpoint(config.baseUrl, 'openai'), {
+    const response = await fetch(config.endpoint, {
       method: 'POST', headers, signal,
       body: JSON.stringify({ model: config.model, max_tokens: 16000, stream: true, messages: payloadMessages }),
     });
@@ -910,7 +887,7 @@ function zraCreateAddon(data) {
       && typeof response?.text !== 'function' && typeof response?.json !== 'function') {
       throw new Error('OpenAI API 响应没有可读正文。');
     }
-    let thinking = '';
+    let thinking;
     let text = '';
     await readSSEStream(response, (payload) => {
       if (!payload || payload === '[DONE]') return;
@@ -928,7 +905,7 @@ function zraCreateAddon(data) {
       const reasoning = typeof source.reasoning_content === 'string'
         ? source.reasoning_content : source.reasoning;
       if (typeof reasoning === 'string') {
-        thinking += reasoning;
+        thinking = (thinking || '') + reasoning;
         emit({ type: 'thinking', text: reasoning });
       }
       if (typeof source.content === 'string') {
@@ -961,13 +938,23 @@ function zraCreateAddon(data) {
         } finally {
           await Zotero.Notifier.commit(queue);
         }
-        const win = Zotero.getMainWindow();
-        const reader = win && Zotero.Reader.getByTabID(win.Zotero_Tabs.selectedID);
-        if (reader?.itemID === info.id) await reader.setAnnotations([saved]);
+        // The annotation is already saved. A closing reader can reject the refresh.
+        try {
+          const tabID = Zotero.getMainWindow()?.Zotero_Tabs?.selectedID;
+          const reader = tabID && Zotero.Reader.getByTabID(tabID);
+          if (reader?.itemID === info.id) await reader.setAnnotations([saved]);
+        } catch (error) { reportPanelError('refreshAnnotation', error); }
         return saved;
       },
     });
-    relayStore = ZoteroResearchRelay.createRelayStore();
+    relayStore = ZoteroResearchRelay.createRelayStore({
+      pairing: {
+        hash: token => zraHash(token),
+        code: () => Services.uuid.generateUUID().toString().replace(/[{}-]/g, '').slice(0, 8).toUpperCase(),
+        read: () => Zotero.Prefs.get('researchAssistant.pairedBrowsers'),
+        write: value => Zotero.Prefs.set('researchAssistant.pairedBrowsers', value),
+      },
+    });
   }
 
   // Extracted text cache keyed by the attachment stamp (path+size+mtime):
@@ -1042,11 +1029,17 @@ function zraCreateAddon(data) {
   /** Group a MinerU content_list array into per-page text blocks. */
   function mineruPagesFromContentList(items, pageCount) {
     const blocks = new Map();
-    for (let index = 0; index < pageCount; index += 1) blocks.set(index, []);
+    // Without PDF metadata the last valid index (including image-only pages)
+    // provides a lower bound. Never allocate an array sized by an output index.
+    const limit = pageCount || ZoteroResearchNative.LIMITS.maxPageNumber;
+    let inferredCount = 0;
     for (const item of Array.isArray(items) ? items : []) {
       if (!item || typeof item !== 'object') continue;
-      const pageIndex = Number(item.page_idx);
-      if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= pageCount) continue;
+      const rawIndex = item.page_idx;
+      const pageIndex = typeof rawIndex === 'string' && /^\d+$/.test(rawIndex.trim())
+        ? Number(rawIndex) : rawIndex;
+      if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= limit) continue;
+      inferredCount = Math.max(inferredCount, pageIndex + 1);
       const type = String(item.type || '');
       let text = '';
       if (type === 'table') {
@@ -1061,14 +1054,13 @@ function zraCreateAddon(data) {
       } else {
         text = String(item.text || '');
       }
-      if (text.trim()) blocks.get(pageIndex).push(text.trim());
+      if (!text.trim()) continue;
+      if (!blocks.has(pageIndex)) blocks.set(pageIndex, []);
+      blocks.get(pageIndex).push(text.trim());
     }
-    const pages = [];
-    for (let index = 0; index < pageCount; index += 1) {
-      const text = blocks.get(index).join('\n').trim();
-      if (text) pages.push({ number: index + 1, text });
-    }
-    return pages;
+    const pages = Array.from(blocks, ([index, lines]) => ({ number: index + 1, text: lines.join('\n') }));
+    pages.sort((a, b) => a.number - b.number);
+    return { pages, pageCount: pageCount || inferredCount };
   }
 
   function validMineruCache(data, stamp) {
@@ -1169,7 +1161,7 @@ function zraCreateAddon(data) {
       'models-dir': { vlm: modelPath },
     }));
 
-    const path = await info.item.getFilePathAsync();
+    const path = info.path;
     const outputDirectory = PathUtils.join(mineruDirectory(), 'runs',
       info.stamp.slice(0, 16) + '-' + String(Date.now()));
     const cleanupRun = async () => {
@@ -1265,8 +1257,8 @@ function zraCreateAddon(data) {
         while ((match = pattern.exec(progressTail)) !== null) {
           const total = Number(match[2]);
           const current = Number(match[1]);
-          if (total > 0 && current >= 0 && current <= total) {
-            latest = { current, total };
+          if (total > 0 && current >= 0 && current <= total && (!latest || match.index > latest.index)) {
+            latest = { current, total, index: match.index };
           }
         }
       }
@@ -1447,30 +1439,30 @@ function zraCreateAddon(data) {
       const dir = queue.shift();
       for (const child of await IOUtils.getChildren(dir)) {
         const stat = await IOUtils.stat(child);
-        if (stat.isDir) queue.push(child);
-        else if (child.endsWith('_content_list.json')) contentPath = child;
+        if (stat.type === 'directory') queue.push(child);
+        else if (stat.type === 'regular' && child.endsWith('_content_list.json')) {
+          contentPath = child;
+          break;
+        }
       }
     }
     if (!contentPath) {
       failParse('MinerU 未生成 content_list.json；请确认模型目录指向完整权重。');
     }
     const payload = JSON.parse(await Zotero.File.getContentsAsync(contentPath));
-    const sourceCount = await (async () => {
-      const pageTexts = await extractPdfPages(info);
-      // Count physical pages even when the text layer is empty (scanned PDFs).
+    let physicalPages;
+    try {
       const result = await Zotero.PDFWorker.getFullText(info.id, undefined, true);
-      const physicalPages = Number.isInteger(result?.totalPages) && result.totalPages > 0
-        ? result.totalPages : result?.extractedPages;
-      return Number.isInteger(physicalPages) && physicalPages > 0
-        ? physicalPages : Math.max(pageTexts.length, 1);
-    })();
-    const pages = mineruPagesFromContentList(payload, sourceCount);
+      physicalPages = [result?.totalPages, result?.extractedPages]
+        .find(count => Number.isSafeInteger(count) && count > 0);
+    } catch (_) { /* Scanned PDFs can have usable MinerU output but no readable text layer. */ }
+    const { pages, pageCount } = mineruPagesFromContentList(payload, physicalPages);
     if (!pages.length) {
       failParse('MinerU 解析完成但没有可用文本；该 PDF 可能是纯图像扫描件。');
     }
     emitProgress({ phase: 'saving' });
     const stats = {
-      pageCount: sourceCount,
+      pageCount,
       textPages: pages.length,
       parsedAt: new Date().toISOString(),
     };
@@ -1640,11 +1632,11 @@ function zraCreateAddon(data) {
 
       async init(requestData) {
         const headers = requestData?.headers || {};
-        // Reject web-page origins (a page reading the relay directly), but let
-        // extension origins through: Tampermonkey's GM_xmlhttpRequest may send
-        // its own chrome-extension:// origin on the privileged request.
-        const origin = String(headers.origin || headers.Origin || '');
-        if (/^https?:/i.test(origin)) {
+        // GM requests can omit Origin or supply the extension's own origin.
+        // Neither is proof of ownership. Connect also requires a paired token.
+        const origins = Object.keys(headers).filter(key => key.toLowerCase() === 'origin');
+        if (origins.length > 1 || origins.some(key => typeof headers[key] !== 'string'
+          || !/^(?:chrome|moz|safari-web)-extension:\/\/[a-z0-9.-]+$/i.test(headers[key].trim()))) {
           return [403, 'application/json', JSON.stringify({ error: 'FORBIDDEN' })];
         }
         const body = requestData?.data || {};
@@ -1735,6 +1727,8 @@ function zraCreateAddon(data) {
     if (record.panel && !panelRoot(props.body)) {
       try { record.panel.destroy(); } catch (_) {}
       record.panel = null;
+      record.context = null;
+      record.generation += 1;
     }
     if (!record.panel) {
       try {
@@ -1742,6 +1736,7 @@ function zraCreateAddon(data) {
           composerDrafts,
           navigate,
           relay: {
+            approvePairing: code => relayStore.approvePairing(code),
             enqueueTask: (request) => relayStore.enqueueTask(request),
             cancelTask: (id) => relayStore.cancelTask(id),
             finishPartialTask: (id) => relayStore.finishPartialTask(id),
@@ -1822,12 +1817,13 @@ function zraCreateAddon(data) {
   }
 
   async function renderAsync(props) {
+    if (!alive) return;
     let record = records.get(props.body);
     if (!record?.panel || !panelRoot(props.body)) record = safeMount(props, 'onAsyncRender');
     if (!record?.panel) return;
     const generation = record.generation;
     const context = await resolveContext(props.item, props.doc, props.tabType);
-    if (!alive || !records.has(props.body) || record.generation !== generation) return;
+    if (!alive || records.get(props.body) !== record || !record.panel || record.generation !== generation) return;
     if (JSON.stringify(context) !== JSON.stringify(record.context)) {
       record.context = context;
       record.panel.setContext(context);
@@ -1839,18 +1835,18 @@ function zraCreateAddon(data) {
     }
   }
 
-  function reveal(key) {
-    const win = Zotero.getMainWindow();
+  function reveal(key, win = Zotero.getMainWindow()) {
     if (!win) throw new Error('请先打开 Zotero 主窗口。');
     focusNext = key;
-    const inReader = win.Zotero_Tabs.selectedID !== 'zotero-pane';
-    if (inReader) win.ZoteroContextPane.collapsed = false;
+    const inReader = win.Zotero_Tabs?.selectedID !== 'zotero-pane';
+    if (inReader && win.ZoteroContextPane) win.ZoteroContextPane.collapsed = false;
     const sidenav = win.document.getElementById(inReader ? 'zotero-context-pane-sidenav' : 'zotero-view-item-sidenav');
     const button = sidenav && Array.from(sidenav.querySelectorAll('[data-pane]')).find((node) => node.dataset.pane === sectionID);
     if (button) button.dispatchEvent(new win.MouseEvent('click', { bubbles: true, button: 0, detail: 1 }));
     for (const record of records.values()) {
-      if (record.context?.attachment_key === key) {
+      if (record.panel && record.context?.attachment_key === key) {
         record.panel.setSelection(selections.get(key) || null);
+        focusNext = null;
         record.panel.focusQuestion();
       }
     }
@@ -1871,6 +1867,7 @@ function zraCreateAddon(data) {
         const selected = await highlights.captureSelection(item.key, source);
         if (!alive) return;
         const limit = ZoteroResearchNative.LIMITS.maxStoredSelections;
+        selections.delete(item.key);
         if (selections.size >= limit) selections.delete(selections.keys().next().value);
         selections.set(item.key, selected);
         if (reader.tabID) Zotero.getMainWindow().Zotero_Tabs.select(reader.tabID);
@@ -1884,8 +1881,12 @@ function zraCreateAddon(data) {
     append(button); // Reader requires synchronous append; only the click work is asynchronous.
   };
 
-  const reconnectObserver = { observe: async () => {
+  const reconnectObserver = { observe: async (_subject, _topic, action) => {
     if (!alive) return;
+    if (action === 'forget-pairings') {
+      relayStore.forgetPairings();
+      return;
+    }
     for (const record of records.values()) {
       record.panel?.destroy();
       record.panel = null;
@@ -1931,18 +1932,21 @@ function zraCreateAddon(data) {
       Services.obs.addObserver(reconnectObserver, ZRA_TOPIC);
     },
     addWindow(win) {
-      if (!alive || windowListeners.has(win)) return;
+      if (!alive || !win?.document || typeof win.addEventListener !== 'function' || windowListeners.has(win)) return;
       addDocument(win.document);
       const listener = (event) => {
-        if (event.ctrlKey && event.altKey && event.code === 'KeyR') {
-          const reader = Zotero.Reader.getByTabID(win.Zotero_Tabs.selectedID);
-          if (reader) { event.preventDefault(); reveal(Zotero.Items.get(reader.itemID).key); }
+        if (alive && event.ctrlKey && event.altKey && event.code === 'KeyR') {
+          const tabID = win.Zotero_Tabs?.selectedID;
+          const reader = tabID && Zotero.Reader.getByTabID(tabID);
+          const key = reader?.itemID && Zotero.Items.get(reader.itemID)?.key;
+          if (key) { event.preventDefault(); reveal(key, win); }
         }
       };
       win.addEventListener('keydown', listener);
       windowListeners.set(win, listener);
     },
     removeWindow(win) {
+      if (!win) return;
       const listener = windowListeners.get(win);
       if (listener) win.removeEventListener('keydown', listener);
       windowListeners.delete(win);
@@ -1952,12 +1956,15 @@ function zraCreateAddon(data) {
       documents.delete(win.document);
     },
     async stop() {
+      // Stop accepting new requests before destroying the store or awaiting cleanup.
+      try { delete Zotero.Server.Endpoints[RELAY_ENDPOINT_PATH]; } catch (_) {}
       // Let panels enqueue their last snapshot while the session queues still
       // accept writes and the relay can confirm any already delivered answer.
       for (const record of records.values()) record.panel?.destroy();
       records.clear();
       alive = false;
       browserLauncher.destroy();
+      relayStore?.destroy();
       // Existing jobs notice shutdown in their bounded process-wait loop.
       // Never leave a disabled plugin holding a GPU process indefinitely.
       if (mineruJobs.size) {
@@ -1969,13 +1976,11 @@ function zraCreateAddon(data) {
           ]);
         } finally { if (stopTimer !== undefined) clearTimeout(stopTimer); }
       }
-      relayStore?.destroy();
       Zotero.Reader.unregisterEventListener('renderTextSelectionPopup', selectionListener);
       try { Services.obs.removeObserver(reconnectObserver, ZRA_TOPIC); } catch (_) {}
       await flushSessionQueues();
       if (sectionID) Zotero.ItemPaneManager.unregisterSection(sectionID);
       if (preferenceID) Zotero.PreferencePanes.unregister(preferenceID);
-      try { delete Zotero.Server.Endpoints[RELAY_ENDPOINT_PATH]; } catch (_) {}
       for (const doc of documents) {
         doc.getElementById('zotero-research-styles')?.remove();
         // insertFTLIfNeeded adds <link rel="localization" href="…/zotero-research.ftl">.

@@ -45,6 +45,15 @@ function runtime(windows = []) {
   return { context, events, registrations };
 }
 
+test('packaged defaults cover the timeline toggle and serialized update state', () => {
+  const defaults = new Map();
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../addon/prefs.js'), 'utf8'), {
+    pref: (name, value) => defaults.set(name, value),
+  });
+  assert.equal(defaults.get('extensions.zotero.researchAssistant.timelineEnabled'), true);
+  assert.equal(defaults.get('extensions.zotero.researchAssistant.updateState'), '');
+});
+
 test('Zotero lifecycle registers once, does not launch eagerly, and unregisters returned IDs', async () => {
   const h = runtime();
   await h.context.startup({ id: 'zotero-research@local.invalid', rootURI: 'test:///', version: '0.2.0' }, 3);
@@ -356,15 +365,40 @@ test('session storage preserves thread, provenance and interruption flags but ne
   await adapter.saveChatSession('READING1', { webUrls, freshThread: true, messages: [
     { role: 'user', content: 'q', startThread: true, hadImage: true, image: 'sensitive bytes' },
     { role: 'assistant', content: 'partial', provider: 'gemini', incomplete: true, error: 'disconnected',
-      attachmentKey: 'PDF1', selectionPage: 8 },
+      attachmentKey: 'PDF1', selectionPage: 8, thinking: 'raw </think> text' },
+    { role: 'assistant', content: 'literal <think>', thinking: '' },
   ] });
   const data = await adapter.loadChatSession('READING1');
   assert.equal(data.messages[1].error, 'disconnected');
+  assert.equal(data.messages[1].thinking, 'raw </think> text');
+  assert.equal(data.messages[2].thinking, '');
   assert.ok(data.messages[1].incomplete && data.freshThread && data.messages[0].startThread);
   assert.equal(data.messages[1].provider, 'gemini');
   assert.equal(data.messages[1].selectionPage, 8);
   assert.equal(data.webUrls.chatgpt, webUrls.chatgpt);
   assert.doesNotMatch(JSON.stringify(data), /sensitive bytes/);
+});
+
+test('relay pairs only through the local sidebar, filters origins and stores a digest', async () => {
+  const h = runtime();
+  const prefs = new Map();
+  h.context.Zotero.Prefs = { get: k => prefs.get(k), set: (k, v) => prefs.set(k, v) };
+  h.context.zraHash = token => require('node:crypto').createHash('sha256').update(token).digest('hex');
+  h.context.Services.uuid = { generateUUID: () => '{cafebabe-1234-abcd-abcd-0123456789ab}' };
+  await h.context.startup({ id: 'zotero-research@local.invalid', rootURI: 'test:///' }, 3);
+  const adapter = mountMineruAdapter(h);
+  const endpoint = new h.context.Zotero.Server.Endpoints['/zotero-research/relay']();
+  const data = { action: 'connect', pairingToken: 'a'.repeat(64), sessionSecret: 's'.repeat(64), ai: 'Gemini' };
+  for (const origin of ['null', ' https://example.com', 'file://', 'chrome-extension://evil/extra']) {
+    assert.equal((await endpoint.init({ headers: { ORIGIN: origin }, data }))[0], 403);
+  }
+  const connect = async (headers = {}) => JSON.parse((await endpoint.init({ headers, data }))[2]);
+  const challenge = await connect({ Origin: 'moz-extension://0011-abcd' });
+  assert.equal(challenge.error, 'PAIRING_REQUIRED');
+  assert.equal(adapter.relay.approvePairing(challenge.code), true);
+  assert.doesNotMatch(JSON.stringify([...prefs]), /aaaaaaaaaa|ssssssssss/);
+  assert.equal((await connect()).status, 'connected');
+  await h.context.shutdown({}, 4);
 });
 
 test('session storage migrates legacy evidence into sourceContext before compacting it', async () => {
@@ -636,6 +670,8 @@ test('shutdown waits for an in-flight session write without polling', async () =
   const shutdown = fixture.h.context.shutdown({}, 4).then(() => { stopped = true; });
   await new Promise(resolve => setTimeout(resolve, 0));
   assert.equal(stopped, false);
+  assert.equal(fixture.h.context.Zotero.Server.Endpoints['/zotero-research/relay'], undefined,
+    'shutdown unregisters the endpoint before waiting on session writes');
   assert.equal(await adapter.saveChatSession('STOP001', { messages: [{ role: 'user', content: 'late-save' }] }), false);
   assert.equal(await adapter.clearChatSession('STOP001'), false);
   assert.equal(await adapter.loadChatSession('STOP001'), null);
@@ -701,8 +737,14 @@ test('MinerU stages a short PDF name, accepts wait objects, and surfaces nested 
     exists: async (value) => value === executable || value === modelPath || storedFiles.has(value),
     makeDirectory: async () => {},
     stat: async (value) => value === pdfPath
-      ? ({ size: 1024, lastModified }) : ({ isDir: false }),
-    getChildren: async (directory) => [path.win32.join(directory, 'fixture_content_list.json')],
+      ? ({ size: 1024, lastModified, type: 'regular' })
+      : ({ type: ['input', 'vlm'].includes(path.win32.basename(value)) ? 'directory' : 'regular' }),
+    getChildren: async directory => {
+      const name = path.win32.basename(directory);
+      if (name === 'vlm') return [path.win32.join(directory, 'input_content_list.json')];
+      if (name === 'input') return [path.win32.join(directory, 'vlm')];
+      return ['input.pdf', 'input'].map(child => path.win32.join(directory, child));
+    },
     copy: async (source, destination) => { copies.push([source, destination]); },
     remove: async (value) => {
       if (removalBlock) {
@@ -1029,7 +1071,7 @@ function configureMineruFixture(h, options = {}) {
     exists: async (value) => value === executable || value === modelPath || files.has(value),
     makeDirectory: async () => {},
     stat: async (value) => value === pdfPath
-      ? ({ size: 1024, lastModified: 1234 }) : ({ isDir: false }),
+      ? ({ size: 1024, lastModified: 1234, type: 'regular' }) : ({ type: 'regular' }),
     getChildren: async (directory) => [path.win32.join(directory, 'fixture_content_list.json')],
     copy: async () => {},
     remove: async () => {},
@@ -1037,13 +1079,215 @@ function configureMineruFixture(h, options = {}) {
   h.context.Zotero.File.getContentsAsync = async (name) => {
     if (files.has(name)) return files.get(name);
     if (/_content_list\.json$/.test(name)) {
-      return JSON.stringify([{ type: 'text', page_idx: 0, text: 'Parsed MinerU text' }]);
+      return JSON.stringify(options.content || [{ type: 'text', page_idx: 0, text: 'Parsed MinerU text' }]);
     }
     throw new Error('fixture file missing: ' + name);
   };
   h.context.Zotero.File.putContentsAsync = async (name, value) => { files.set(name, value); };
   return { executable, modelPath, pdfPath, stamp, files, item };
 }
+
+async function readerFixture(t) {
+  let keydown, adapter;
+  const win = {
+    Zotero_Tabs: { selectedID: 'reader' }, ZoteroContextPane: {},
+    addEventListener: (_, listener) => { keydown = listener; }, removeEventListener() {},
+  };
+  const doc = win.document = {
+    defaultView: win, documentElement: { appendChild() {} },
+    createElementNS: () => ({ setAttribute() {}, style: {}, addEventListener(_, fn) { this.click = fn; } }),
+    getElementById: () => null, querySelector: () => null,
+  };
+  const h = runtime([win]);
+  const { item } = configureMineruFixture(h, { key: 'PDFITEM2' });
+  const { Zotero } = h.context;
+  const parent = { id: 1, key: 'PARENT23', libraryID: 1, isRegularItem: () => true, getField: () => 'Paper' };
+  item.parentID = parent.id;
+  Zotero.Items.get = id => id === parent.id ? parent : id === item.id ? item : null;
+  Zotero.getMainWindow = () => win;
+  const reader = { itemID: item.id };
+  Zotero.Reader.getByTabID = () => reader;
+  const errors = [];
+  Zotero.logError = error => errors.push(error);
+  await h.context.startup({ id: 'zotero-research@local.invalid', rootURI: 'test:///' }, 3);
+  t.after(() => h.context.shutdown({}, 4));
+  const panels = [];
+  h.context.ZoteroResearchPanel.mount = (_, value) => {
+    adapter = value;
+    const panel = {
+      contexts: [], selections: [], focused: 0,
+      setContext(context) { this.contexts.push(context); },
+      setSelection(selection) { this.selections.push(selection); },
+      focusQuestion() { this.focused++; }, destroy() {},
+    };
+    panels.push(panel);
+    return panel;
+  };
+  const body = { ownerDocument: doc, querySelector: selector => selector.includes('zrp-root') ? {} : null };
+  const props = { item, doc, body, tabType: 'reader' };
+  const { section, selection } = h.registrations;
+  section.onRender(props);
+  const select = async () => {
+    let button;
+    const annotation = { text: 'selection', position: { pageIndex: 0, rects: [[1, 2, 3, 4]] }, sortIndex: '00000|000005|00480' };
+    selection({ reader, doc, params: { annotation }, append: element => { button = element; } });
+    await button.click();
+    assert.match(button.textContent, /已送入/);
+  };
+  const shortcut = () => keydown({ ctrlKey: true, altKey: true, code: 'KeyR', preventDefault() {} });
+  return { ...h, win, reader, props, section, panels, adapter, select, shortcut, errors };
+}
+
+test('a rejected reader refresh cannot turn a saved highlight into an uncertain write', async t => {
+  const h = await readerFixture(t);
+  const { Zotero } = h.context;
+  const writes = [];
+  Zotero.Notifier = { Queue: class {}, commit: async () => {} };
+  Zotero.Annotations = { saveFromJSON: async (_, json) => { writes.push(json); return json; } };
+  h.reader.setAnnotations = async () => { throw new Error('reader closed'); };
+  await h.select();
+  const args = { attachment_key: h.props.item.key, page: 1, quote: 'selection' };
+  const preview = await h.adapter.prepareHighlight(args);
+  const created = await h.adapter.commitHighlight(preview);
+  assert.equal(created.status, 'created');
+  assert.equal(created.annotation_key, writes[0].key);
+  assert.match(h.errors[0].message, /reader closed/);
+  await assert.rejects(h.adapter.commitHighlight(preview), /已使用/);
+  assert.equal(writes.length, 1);
+  Zotero.Annotations.saveFromJSON = async () => { throw new Error('database failed'); };
+  await assert.rejects(h.adapter.commitHighlight(await h.adapter.prepareHighlight(args)), /写入结果不确定/);
+});
+
+test('an asynchronous render cannot target a destroyed record when the body is reused', async t => {
+  const h = await readerFixture(t);
+  const old = h.section.onAsyncRender(h.props);
+  h.section.onDestroy(h.props);
+  h.section.onRender(h.props);
+  await old;
+  assert.deepEqual(h.panels[0].contexts, [null]);
+  await h.section.onAsyncRender(h.props);
+  assert.equal(h.panels[1].contexts.at(-1).attachment_key, h.props.item.key);
+});
+
+test('reveal consumes focus once and tolerates a missing panel during remount', async t => {
+  const h = await readerFixture(t);
+  await h.section.onAsyncRender(h.props);
+  h.shortcut();
+  await h.section.onAsyncRender(h.props);
+  assert.equal(h.panels[0].focused, 1);
+  h.props.body.querySelector = () => null;
+  h.context.ZoteroResearchPanel.mount = () => { throw new Error('remount failed'); };
+  h.section.onRender(h.props);
+  assert.doesNotThrow(h.shortcut);
+});
+
+test('window and shortcut callbacks tolerate a missing tab or a just-removed attachment', async t => {
+  const h = await readerFixture(t);
+  assert.doesNotThrow(() => h.context.onMainWindowLoad({ window: null }));
+  h.reader.itemID = -1;
+  assert.doesNotThrow(h.shortcut);
+  delete h.win.Zotero_Tabs;
+  assert.doesNotThrow(h.shortcut);
+});
+
+test('replacing a stored selection at capacity retains other sidebar selections', async t => {
+  const h = await readerFixture(t);
+  const { item } = h.props;
+  const first = item.key;
+  await h.select();
+  for (let i = 1; i < h.context.ZoteroResearchNative.LIMITS.maxStoredSelections; i++) {
+    item.key = 'PDFITEM' + 'ABCDEFGHIJKLMNPQRSTUVWXYZ'[i];
+    await h.select();
+  }
+  await h.select();
+  item.key = first;
+  await h.section.onAsyncRender(h.props);
+  assert.equal(h.panels[0].selections.at(-1)?.attachment_key, first);
+});
+
+test('direct and web PDF reads enforce the same bounds before encoding', async t => {
+  const h = runtime();
+  const { item, pdfPath } = configureMineruFixture(h);
+  h.context.btoa = btoa;
+  await h.context.startup({ id: 'zotero-research@local.invalid', rootURI: 'test:///' }, 3);
+  t.after(() => h.context.shutdown({}, 4));
+  const adapter = mountMineruAdapter(h);
+  const limit = 32 * 1024 * 1024;
+  let size, bytes = Uint8Array.of(1, 2, 3);
+  const reads = [];
+  h.context.IOUtils.stat = async () => ({ size, lastModified: 1234 });
+  h.context.IOUtils.read = async (file, options) => {
+    reads.push([file, options?.maxBytes]);
+    return bytes;
+  };
+  for (const read of [adapter.getAttachmentBase64, adapter.getWebPDFAttachment]) {
+    reads.length = 0;
+    size = limit + 1;
+    await assert.rejects(read(item.key), /32 MiB/);
+    size = 0;
+    await assert.rejects(read(item.key), /为空/);
+    assert.deepEqual(reads, [], 'oversized and empty PDFs never reach IOUtils.read');
+    for (size of [2, 4]) await assert.rejects(read(item.key), /变化/);
+    size = bytes.length;
+    const result = await read(item.key);
+    assert.equal(result.data || result, 'AQID');
+    assert.deepEqual(reads, Array(3).fill([pdfPath, limit + 1]));
+  }
+});
+
+async function parseMineruOutput(t, { content, getFullText, chunks = [] }) {
+  const h = runtime();
+  const { item } = configureMineruFixture(h, { content });
+  h.context.Zotero.PDFWorker = { getFullText };
+  h.context.ChromeUtils = { importESModule: () => ({ Subprocess: {
+    call: async () => ({
+      stdout: { readString: async () => chunks.shift() || '' },
+      stderr: { readString: async () => '' },
+      wait: async () => ({ exitCode: 0 }),
+    }),
+  } }) };
+  await h.context.startup({ id: 'zotero-research@local.invalid', rootURI: 'test:///' }, 3);
+  t.after(() => h.context.shutdown({}, 4));
+  const progress = [];
+  const result = await mountMineruAdapter(h).deepParseWithMineru(item.key, update => {
+    if (update.phase === 'parsing') progress.push([update.current, update.total]);
+  });
+  return { ...result, progress };
+}
+
+test('MinerU uses one page-count query and rejects coerced or out-of-range page indices', async t => {
+  let calls = 0;
+  const { pages, stats } = await parseMineruOutput(t, {
+    getFullText: async () => { calls++; return { text: '', extractedPages: 0, totalPages: 3 }; },
+    content: [
+      ...[null, '', ' ', false, true, [], [0], 1.5, -1, 3].map(page_idx => ({ page_idx, text: 'invalid' })),
+      { page_idx: 0, text: 'first' }, { page_idx: '2', text: 'last' },
+    ],
+  });
+  assert.deepEqual(Array.from(pages, page => [page.number, page.text]), [[1, 'first'], [3, 'last']]);
+  assert.equal(stats.pageCount, 3);
+  assert.equal(calls, 1);
+});
+
+test('MinerU preserves sparse physical pages when the PDF text layer fails', async t => {
+  const { pages, stats } = await parseMineruOutput(t, {
+    getFullText: async () => { throw new Error('no text layer'); },
+    content: [
+      { page_idx: 4, text: 'scanned' }, { page_idx: 6, type: 'image' },
+      { page_idx: 1e12, text: 'corrupt' },
+    ],
+  });
+  assert.equal(stats.pageCount, 7);
+  assert.deepEqual(Array.from(pages, page => [page.number, page.text]), [[5, 'scanned']]);
+});
+
+test('MinerU progress follows the most recent valid log entry across formats', async t => {
+  const { progress } = await parseMineruOutput(t, {
+    getFullText: async () => ({ text: 'paper', extractedPages: 1 }),
+    chunks: ['Processed 1/10 pages\n', 'Processing pages: 5/10\r', 'Processed 9/10 pages\nProcessing pages: 12/10'],
+  });
+  assert.deepEqual(progress, [[1, 10], [5, 10], [9, 10]]);
+});
 
 test('MinerU cache hit refreshes pdfTextCache after built-in extraction already ran', async () => {
   const h = runtime();
@@ -1120,7 +1364,7 @@ test('MinerU rejects a different attachment while one GPU parse is active', asyn
   h.context.zraHash = (value) => JSON.parse(value)[0].endsWith('paper-b.pdf')
     ? 'mineru-fixture-b' : 'mineru-fixture-a';
   h.context.IOUtils.stat = async (value) => /\.pdf$/.test(value)
-    ? ({ size: 1024, lastModified: 1234 }) : ({ isDir: false });
+    ? ({ size: 1024, lastModified: 1234, type: 'regular' }) : ({ type: 'regular' });
   h.context.Zotero.PDFWorker = {
     getFullText: async () => ({ text: 'source text', extractedPages: 1, totalPages: 1 }),
   };
@@ -1243,8 +1487,9 @@ test('MinerU cache write IO errors produce a stable parse error without logError
 test('MinerU uses totalPages for scanned PDFs whose text layer has zero pages', async () => {
   const h = runtime();
   configureMineruFixture(h, { key: 'MINERU16', stamp: 'mineru-fixture-scanned' });
+  let calls = 0;
   h.context.Zotero.PDFWorker = {
-    getFullText: async () => ({ text: '', extractedPages: 0, totalPages: 3 }),
+    getFullText: async () => { calls++; return { text: '', extractedPages: 0, totalPages: 3 }; },
   };
   h.context.ChromeUtils = {
     importESModule: () => ({
@@ -1261,6 +1506,7 @@ test('MinerU uses totalPages for scanned PDFs whose text layer has zero pages', 
   await h.context.startup({ id: 'zotero-research@local.invalid', rootURI: 'test:///' }, 3);
   const adapter = mountMineruAdapter(h);
   const result = await adapter.deepParseWithMineru('MINERU16');
+  assert.equal(calls, 1);
   assert.equal(result.stats.pageCount, 3);
   assert.equal(result.pages[0].number, 1);
   await h.context.shutdown({}, 4);
@@ -1360,7 +1606,9 @@ test('MinerU shutdown terminates a running process and awaits its directory clea
   const parse = mountMineruAdapter(h).deepParseWithMineru('MINERU10');
   const rejected = assert.rejects(parse, /插件关闭/);
   await spawned;
-  await h.context.shutdown({}, 4);
+  const shutdown = h.context.shutdown({}, 4);
+  assert.equal(h.context.Zotero.Server.Endpoints['/zotero-research/relay'], undefined);
+  await shutdown;
   await rejected;
   assert.equal(killed, 1);
   assert.equal(cleaned, 1);

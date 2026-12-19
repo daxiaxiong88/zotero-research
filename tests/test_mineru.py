@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,7 @@ import pymupdf as fitz
 import pytest
 
 from zotero_research_mcp import mineru
+from zotero_research_mcp.config import Settings, build_service
 from zotero_research_mcp.mineru import MinerUParser, MinerUParserError
 
 
@@ -21,6 +23,84 @@ def _save_blank_pdf(path: Path) -> None:
         document.new_page()
         document.new_page()
         document.save(path)
+
+
+@pytest.mark.parametrize("blank", ["", " \t "])
+def test_blank_model_setting_does_not_enable_mineru(
+    monkeypatch: pytest.MonkeyPatch, blank: str
+) -> None:
+    monkeypatch.setenv("ZRM_MINERU_MODEL_PATH", blank)
+    settings = Settings()
+    assert settings.mineru_model_path is None
+    service = build_service(settings)
+    try:
+        assert service.parser_status()["heavy"] is None
+    finally:
+        service.close()
+
+
+def test_dotenv_must_be_selected_explicitly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("ZRM_MINERU_MODEL_PATH", raising=False)
+    monkeypatch.delenv("ZRM_MINERU_EXECUTABLE", raising=False)
+    dotenv = tmp_path / ".env"
+    dotenv.write_text(
+        "ZRM_MINERU_MODEL_PATH=models\nZRM_MINERU_EXECUTABLE=custom-cli\n", encoding="utf-8"
+    )
+    defaults = Settings()
+    assert defaults.mineru_executable == "mineru"
+    assert defaults.mineru_model_path is None
+    explicit = Settings(_env_file=dotenv)
+    assert explicit.mineru_executable == "custom-cli"
+    assert explicit.mineru_model_path == Path("models")
+    monkeypatch.setenv("ZRM_MINERU_EXECUTABLE", "from-environment")
+    assert Settings(_env_file=dotenv).mineru_executable == "from-environment"
+
+
+@pytest.mark.parametrize("executable", ["bin/cli", "./cli", "mineru"])
+def test_executable_paths_are_bound_before_switching_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, executable: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    parser = MinerUParser(model_path=tmp_path, executable=executable)
+    pdf = tmp_path / "sample.pdf"
+    _save_blank_pdf(pdf)
+    monkeypatch.chdir(tmp_path.parent)
+    with patch.object(mineru, "_run_cli", return_value=1) as run, pytest.raises(MinerUParserError):
+        parser.extract_pages(pdf)
+    assert run.call_args.args[0][0] == (
+        "mineru" if executable == "mineru" else str(tmp_path / executable)
+    )
+
+
+def test_content_list_uses_the_literal_document_name(tmp_path: Path) -> None:
+    expected = tmp_path / "[2024] Study_content_list.json"
+    expected.touch()
+    (tmp_path / "2 Study_content_list.json").touch()
+    assert mineru._find_content_list(tmp_path, "[2024] Study") == expected
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows executable search")
+def test_bare_windows_command_uses_path_without_implicitly_searching_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import _winapi
+
+    from zotero_research_mcp import _mineru_windows
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "mineru.exe").touch()
+    installed = tmp_path / "bin" / "mineru.exe"
+    installed.parent.mkdir()
+    installed.touch()
+    with patch.object(_winapi, "CreateProcess", return_value=(1, 2, 3, 4)) as create:
+        _mineru_windows._create_suspended(["mineru"], tmp_path, {"PATH": str(installed.parent)})
+        assert create.call_args.args[0] == str(installed)
+        with pytest.raises(FileNotFoundError):
+            _mineru_windows._create_suspended(["mineru.exe"], tmp_path, {"PATH": ""})
+        create.assert_called_once()
 
 
 def test_mineru_parser_runs_fixed_local_cli_and_reads_structured_content(
@@ -110,6 +190,12 @@ def test_mineru_parser_requires_an_existing_explicit_offline_model_path(tmp_path
 
     with pytest.raises(MinerUParserError, match="offline model path is required"):
         MinerUParser().extract_pages(pdf_path)
+
+    with (
+        patch.object(mineru, "_run_cli", side_effect=AssertionError("unexpected CLI launch")),
+        pytest.raises(MinerUParserError, match="offline model path is required"),
+    ):
+        MinerUParser(model_path="  ").extract_pages(pdf_path)
 
     with pytest.raises(MinerUParserError, match="does not exist"):
         MinerUParser(model_path=tmp_path / "missing").extract_pages(pdf_path)
@@ -202,6 +288,99 @@ def _assert_worker_stopped(marker: Path) -> None:
                 if time.monotonic() >= deadline:
                     raise
                 time.sleep(0.01)
+
+
+@pytest.mark.skipif(sys.platform not in ("win32", "linux"), reason="Windows job or Linux group")
+@pytest.mark.parametrize("exit_code", [0, 17])
+def test_cli_exit_releases_worker_files_and_preserves_exit_code(exit_code: int) -> None:
+    worker = """
+import os, time
+with open("worker", "wb") as marker:
+    if os.name == "posix":
+        import fcntl
+        fcntl.flock(marker, fcntl.LOCK_EX)
+    marker.write(b"ready")
+    marker.flush()
+    time.sleep(5)
+"""
+    cli = """
+import pathlib, subprocess, sys, time
+subprocess.Popen([sys.executable, "-I", "-c", sys.argv[1]])
+marker = pathlib.Path("worker")
+while not marker.exists() or not marker.stat().st_size:
+    time.sleep(0.01)
+sys.exit(int(sys.argv[2]))
+"""
+    python = getattr(sys, "_base_executable", sys.executable)
+    # Windows can release file handles just after reporting zero active
+    # processes. Exercise the same bounded cleanup retries as the real parser.
+    with mineru._temporary_output() as output:
+        result = mineru._run_cli(
+            [python, "-I", "-c", cli, worker, str(exit_code)],
+            cwd=output,
+            env=mineru._offline_environment(output / "mineru.json"),
+            timeout=5,
+        )
+        assert result == exit_code
+        if sys.platform == "linux":
+            _assert_worker_stopped(output / "worker")
+        else:
+            assert (output / "worker").read_bytes() == b"ready"
+    assert not output.exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux process group ownership")
+def test_exit_signals_only_the_private_group_before_reaping_its_leader(tmp_path: Path) -> None:
+    def check_group(pgid: int, sig: int) -> None:
+        # A reaped leader's PID may already belong to a different group.
+        status = os.waitid(os.P_PID, pgid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+        assert status is not None and status.si_pid == pgid
+        assert os.getpgid(pgid) == os.getsid(pgid) == pgid
+
+    with patch.object(os, "killpg", side_effect=check_group) as terminate:
+        command = [sys.executable, "-I", "-c", "pass"]
+        assert mineru._run_cli(command, cwd=tmp_path, env={}, timeout=5) == 0
+        terminate.assert_called_once()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux process group ownership")
+def test_already_reaped_cli_never_signals_a_reusable_group_id(tmp_path: Path) -> None:
+    def reap_elsewhere(idtype: int, pid: int, options: int) -> None:
+        os.waitpid(pid, 0)
+        raise ChildProcessError
+
+    with (
+        patch.object(os, "waitid", side_effect=reap_elsewhere) as observe,
+        patch.object(os, "killpg") as terminate,
+    ):
+        mineru._run_cli([sys.executable, "-I", "-c", "pass"], cwd=tmp_path, env={}, timeout=5)
+        observe.assert_called_once()
+        terminate.assert_not_called()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Object")
+def test_job_is_configured_to_kill_on_close_before_cli_creation(tmp_path: Path) -> None:
+    import ctypes
+
+    from zotero_research_mcp import _mineru_windows
+
+    kernel = _mineru_windows._kernel
+
+    def reject(*args: object) -> bool:
+        ctypes.set_last_error(5)
+        return False
+
+    with (
+        patch.object(kernel, "SetInformationJobObject", side_effect=reject) as configure,
+        patch.object(_mineru_windows, "_create_suspended") as launch,
+    ):
+        with pytest.raises(PermissionError):
+            _mineru_windows.run_in_job(["mineru"], cwd=tmp_path, env={}, timeout=5)
+        launch.assert_not_called()
+        _, info_class, info, _ = configure.call_args.args
+        assert info_class == 9  # JobObjectExtendedLimitInformation
+        # LimitFlags follows the two LARGE_INTEGER time limits in the Win32 ABI.
+        assert ctypes.string_at(info, 20)[16:20] == (0x2000).to_bytes(4, "little")
 
 
 def test_timeout_stops_only_the_mineru_tree_before_removing_output(

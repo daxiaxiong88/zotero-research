@@ -57,6 +57,43 @@ def test_paper_question_is_grounded_in_a_closed_evidence_set() -> None:
     assert "40 samples" in endpoint.prompts[0]
 
 
+def test_overview_queries_match_whole_chinese_keywords_but_questions_remain_free_text() -> None:
+    item, extraction = paper_fixture()
+    extraction.pages = [PdfPage(number=1, text="天气不佳，日程待定。")]
+    builder = PaperAnalysisBuilder(retriever=EvidenceRetriever(), model=None)
+    overview = builder.build(item=item, extraction=extraction, task="reading")
+    assert not overview.evidence
+    answer = builder.build(
+        item=item, extraction=extraction, task="question", question="天气如何？"
+    )
+    assert [span.page for span in answer.evidence] == [1]
+
+
+def test_selection_uses_unicode_normalization_and_cannot_match_empty_text() -> None:
+    item, extraction = paper_fixture()
+    extraction.pages[0].text = "\uff4f\ufb03\x00ce"  # fullwidth o, ffi ligature, NUL
+    builder = PaperAnalysisBuilder(retriever=EvidenceRetriever(), model=None)
+    result = builder.build(
+        item=item, extraction=extraction, task="translate", selected_text="office", selection_page=1
+    )
+    assert result.evidence[0].text == "office"
+    with pytest.raises(ValueError):
+        builder.build(
+            item=item, extraction=extraction, task="translate",
+            selected_text="\x00\u00ad", selection_page=1,
+        )
+
+
+def test_punctuation_only_question_can_still_use_the_selection() -> None:
+    item, extraction = paper_fixture()
+    builder = PaperAnalysisBuilder(retriever=EvidenceRetriever(), model=None)
+    result = builder.build(
+        item=item, extraction=extraction, task="explain", question="？！",
+        selected_text="40 samples", selection_page=1,
+    )
+    assert result.evidence[0].text == "40 samples"
+
+
 def test_unknown_model_evidence_is_rejected() -> None:
     item, extraction = paper_fixture()
     builder = PaperAnalysisBuilder(

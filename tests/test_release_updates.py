@@ -4,6 +4,7 @@ import hashlib
 import importlib
 import json
 import re
+import shutil
 import zipfile
 from pathlib import Path
 
@@ -48,6 +49,26 @@ def test_metadata_check_detects_stale_feed_and_package(tmp_path: Path) -> None:
     update_path.write_text('{}', encoding='utf-8')
     with pytest.raises(ValueError, match='stale'):
         module.build_metadata(package.xpi_path, tmp_path, check=True)
+
+
+@pytest.mark.parametrize('end', ['', '// ==/UserScript== extra', '// ==/UserScript==\n' * 2])
+def test_metadata_rejects_missing_or_ambiguous_end_before_writing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, end: str
+) -> None:
+    module = importlib.import_module('scripts.build_release_metadata')
+    package = build_addon(output=tmp_path / 'release.xpi')
+    shutil.copytree(ROOT / 'addon', tmp_path / 'addon')
+    script = tmp_path / 'userscripts/zotero-research-webai.user.js'
+    script.parent.mkdir()
+    script.write_text(
+        f'// ==UserScript==\n// @version 1.2.3\n{end}\nrunBody();\n', encoding='utf-8'
+    )
+    monkeypatch.setattr(module, 'ROOT', tmp_path)
+    output = tmp_path / 'metadata'
+    for check in (False, True):
+        with pytest.raises(ValueError, match='UserScript'):
+            module.build_metadata(package.xpi_path, output, check=check)
+        assert not output.exists()
 
 
 @pytest.mark.parametrize('change', ['missing', 'directory', 'extra', 'duplicate'])

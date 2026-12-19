@@ -20,6 +20,33 @@ assert sys.platform == "win32"
 
 _CREATE_SUSPENDED = 0x00000004
 _JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION = 1
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+
+
+class _JobBasicLimits(ctypes.Structure):
+    _fields_ = [
+        ("process_time", ctypes.c_longlong),
+        ("job_time", ctypes.c_longlong),
+        ("limit_flags", wintypes.DWORD),
+        ("minimum_working_set", ctypes.c_size_t),
+        ("maximum_working_set", ctypes.c_size_t),
+        ("active_process_limit", wintypes.DWORD),
+        ("affinity", ctypes.c_size_t),
+        ("priority_class", wintypes.DWORD),
+        ("scheduling_class", wintypes.DWORD),
+    ]
+
+
+class _JobExtendedLimits(ctypes.Structure):
+    _fields_ = [
+        ("basic", _JobBasicLimits),
+        ("io_counters", ctypes.c_ulonglong * 6),
+        ("process_memory_limit", ctypes.c_size_t),
+        ("job_memory_limit", ctypes.c_size_t),
+        ("peak_process_memory", ctypes.c_size_t),
+        ("peak_job_memory", ctypes.c_size_t),
+    ]
 
 
 class _JobAccounting(ctypes.Structure):
@@ -35,6 +62,13 @@ class _JobAccounting(ctypes.Structure):
 _kernel = ctypes.WinDLL("kernel32", use_last_error=True)
 _kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
 _kernel.CreateJobObjectW.restype = wintypes.HANDLE
+_kernel.SetInformationJobObject.argtypes = [
+    wintypes.HANDLE,
+    ctypes.c_int,
+    ctypes.c_void_p,
+    wintypes.DWORD,
+]
+_kernel.SetInformationJobObject.restype = wintypes.BOOL
 _kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
 _kernel.AssignProcessToJobObject.restype = wintypes.BOOL
 _kernel.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
@@ -51,7 +85,22 @@ _kernel.ResumeThread.argtypes = [wintypes.HANDLE]
 _kernel.ResumeThread.restype = wintypes.DWORD
 
 
+def _application_name(executable: str, env: dict[str, str]) -> str | None:
+    if os.path.dirname(executable):
+        # Paths are already absolute. Let CreateProcess handle optional .exe.
+        return None
+    # Both CreateProcess and Python 3.11's shutil.which implicitly search the
+    # host's working directory before PATH. Only use configured PATH entries.
+    name = executable if Path(executable).suffix else f"{executable}.exe"
+    for directory in env.get("PATH", "").split(os.pathsep):
+        candidate = Path(directory.strip('"')) / name
+        if candidate.is_absolute() and candidate.is_file():
+            return str(candidate)
+    raise FileNotFoundError(executable)
+
+
 def _create_suspended(command: list[str], cwd: Path, env: dict[str, str]) -> tuple[int, int]:
+    application = _application_name(command[0], env)
     # Popen closes the primary thread handle, which we need for ResumeThread.
     # Use its underlying CreateProcess binding and inherit only the NUL handle.
     with open(os.devnull, "r+b", buffering=0) as stream:
@@ -65,7 +114,7 @@ def _create_suspended(command: list[str], cwd: Path, env: dict[str, str]) -> tup
             lpAttributeList={"handle_list": [null]},
         )
         process, thread, _, _ = _winapi.CreateProcess(
-            None,
+            application,
             subprocess.list2cmdline(command),
             None,
             None,
@@ -106,6 +155,16 @@ def run_in_job(command: list[str], *, cwd: Path, env: dict[str, str], timeout: f
         if not job:
             raise ctypes.WinError(ctypes.get_last_error())
         handles.callback(_winapi.CloseHandle, job)
+        # Also cover abrupt host termination, when Python cleanup cannot run.
+        limits = _JobExtendedLimits()
+        limits.basic.limit_flags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not _kernel.SetInformationJobObject(
+            job,
+            _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+            ctypes.byref(limits),
+            ctypes.sizeof(limits),
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
         process, thread = _create_suspended(command, cwd, env)
         handles.callback(_winapi.CloseHandle, process)
         handles.callback(_winapi.CloseHandle, thread)
@@ -119,7 +178,7 @@ def run_in_job(command: list[str], *, cwd: Path, env: dict[str, str], timeout: f
             result = _winapi.WaitForSingleObject(process, math.ceil(timeout * 1000))
             if result == _winapi.WAIT_TIMEOUT:
                 raise subprocess.TimeoutExpired(command, timeout)
-            return _winapi.GetExitCodeProcess(process)
+            exit_code = _winapi.GetExitCodeProcess(process)
         except BaseException as exc:
             try:
                 if assigned:
@@ -131,3 +190,7 @@ def run_in_job(command: list[str], *, cwd: Path, env: dict[str, str], timeout: f
             except OSError as error:
                 exc.add_note(f"MinerU process termination failed: {error}")
             raise
+        # A successful CLI can still leave workers holding files. Drain the job
+        # before the caller reads the output or removes its temporary directory.
+        _terminate_job(job)
+        return exit_code

@@ -13,6 +13,7 @@ test('latexToUnicode converts common chat math', () => {
     ['x \\leq 10', 'x ≤ 10'],
     ['\\sqrt{x^2+y^2}', '√(x²+y²)'],
     ['\\mathbb{R}^{n \\times m}', 'ℝ^(n × m)'],
+    ['\\left\\{x_i, {y}^2\\right\\}', '{xᵢ, y²}'],
   ];
   for (const [input, expected] of cases) {
     assert.equal(md.latexToUnicode(input), expected, input);
@@ -62,6 +63,33 @@ test('dollar amounts stay literal and do not steal the next formula delimiter', 
   assert.equal(formatted.querySelector('strong annotation')?.textContent, 'x');
   assert.equal(formatted.querySelector('code')?.textContent, '$y$');
   assert.deepEqual(Array.from(formatted.querySelectorAll('annotation'), node => node.textContent), ['x', 'x^2']);
+});
+
+test('full-width price parentheses and digits after a variable do not steal math delimiters', () => {
+  const { JSDOM } = require('jsdom');
+  const doc = new JSDOM().window.document;
+  const result = md.renderMarkdown(doc, '（$5） and （$x$），令$y$10倍、$2x$10倍。');
+  assert.match(result.textContent, /^（\$5） and （/);
+  assert.deepEqual(Array.from(result.querySelectorAll('annotation'), node => node.textContent), ['x', 'y', '2x']);
+});
+
+test('inline display math ignores single dollars and keeps adjacent inline formulas separate', () => {
+  const { JSDOM } = require('jsdom');
+  const doc = new JSDOM().window.document;
+  for (const prefix of ['', '公式：']) {
+    const result = md.renderMarkdown(doc, prefix + '$$a$b$$ 后文 $x$$y$');
+    assert.equal(result.querySelector('.zrp-math-block')?.textContent, 'a$b');
+    assert.deepEqual(Array.from(result.querySelectorAll('.zrp-math-inline annotation'), el => el.textContent), ['x', 'y']);
+  }
+});
+
+test('an escaped backslash before a bracket does not end a display formula', () => {
+  const { JSDOM } = require('jsdom');
+  const doc = new JSDOM().window.document;
+  const latex = '\\begin{matrix}a\\\\]b\\end{matrix}';
+  const result = md.renderMarkdown(doc, '\\[' + latex + '\\]后文');
+  assert.equal(result.querySelector('annotation')?.textContent, latex);
+  assert.equal(result.lastElementChild.textContent, '后文');
 });
 
 test('malformed math falls back to safe literal text', () => {

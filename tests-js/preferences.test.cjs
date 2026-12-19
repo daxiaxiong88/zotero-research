@@ -35,6 +35,7 @@ function preferences({ fetchImpl = async () => assert.fail('unexpected API reque
     setTimeout,
     clearTimeout,
     AbortController,
+    TextDecoder,
     URL,
     fetch: fetchImpl,
     Zotero: {
@@ -51,7 +52,9 @@ function preferences({ fetchImpl = async () => assert.fail('unexpected API reque
     },
     Services: { obs: { notifyObservers: (...args) => events.push(args) } },
   });
-  vm.runInContext(fs.readFileSync(path.join(__dirname, '../addon/content/preferences.js'), 'utf8'), context);
+  for (const file of ['browser.js', 'preferences.js']) {
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '../addon/content', file), 'utf8'), context);
+  }
   return {
     api: context.ZoteroResearchPreferences,
     context: context,
@@ -133,9 +136,30 @@ test('save reports invalid API settings and keeps the saved provider', () => {
   const h = preferences();
   h.mountFragment();
   h.api.field('zra-api-base').value = 'missing-scheme.example.org';
+  h.api.field('zra-mineru-model').value = 'draft-path';
   assert.equal(h.api.save(), false);
   assert.equal(h.context.Zotero.Prefs.get('researchAssistant.apiBaseUrl'), '');
+  assert.equal(h.context.Zotero.Prefs.values.has('researchAssistant.mineruModelPath'), false);
   assert.match(h.api.field('zra-api-status').textContent, /http/);
+});
+
+test('API and MinerU saves are independent and failed MinerU writes roll back the path pair', () => {
+  const h = preferences();
+  const prefs = h.context.Zotero.Prefs;
+  prefs.set('researchAssistant.mineruExecutable', 'old.exe');
+  prefs.set('researchAssistant.mineruModelPath', 'old-path');
+  h.mountFragment();
+  h.api.field('zra-mineru-executable').value = 'new.exe';
+  h.api.field('zra-mineru-model').value = 'new-path';
+  h.api.field('zra-api-base').value = 'https://api.example.org';
+  assert.equal(h.api.save(), true);
+  assert.equal(prefs.get('researchAssistant.mineruExecutable'), 'old.exe');
+  const set = prefs.set.bind(prefs);
+  prefs.set = (name, value) => value === 'new-path' ? false : set(name, value);
+  assert.equal(h.api.saveMineru(), false);
+  assert.equal(prefs.get('researchAssistant.mineruExecutable'), 'old.exe');
+  assert.equal(prefs.get('researchAssistant.mineruModelPath'), 'old-path');
+  assert.match(h.api.field('zra-mineru-status').textContent, /失败|未保存/);
 });
 
 test('failed CC Switch imports keep unsaved fields and saved settings intact', async () => {
@@ -211,12 +235,16 @@ test('API connection tests use the same protocol and normalized endpoint as dire
   const h = preferences({
     fetchImpl: async (url, options) => {
       calls.push({ url, options });
-      return {
-        ok: true,
-        status: 200,
-        body: { cancel: async () => { cancelled += 1; } },
-        text: async () => '',
-      };
+      const event = options.headers['anthropic-version']
+        ? 'event: message_start\r\ndata: {"type":"message_start","message":{}}\r\n\r\n'
+        : 'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n';
+      return new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(': heartbeat\n\n' + event.slice(0, 12)));
+          controller.enqueue(new TextEncoder().encode(event.slice(12)));
+        },
+        cancel() { cancelled++; },
+      }), { headers: { 'Content-Type': 'text/event-stream; charset=utf-8' } });
     },
   });
   h.mountFragment();
@@ -236,6 +264,90 @@ test('API connection tests use the same protocol and normalized endpoint as dire
   assert.equal(calls[1].url, 'https://gateway.example.test/anthropic/v1/messages');
   assert.equal(JSON.parse(calls[1].options.body).stream, true);
   assert.equal(calls[1].options.headers['anthropic-version'], '2023-06-01');
+  assert.equal(calls[1].options.headers['x-api-key'], 'test-key');
+  assert.equal(calls[1].options.headers.Authorization, 'Bearer test-key');
   assert.match(h.api.field('zra-api-status').textContent, /协议 anthropic/);
   assert.equal(cancelled, 2, 'successful probes cancel/drain their response body');
+});
+
+test('keyless connection tests preserve versioned routes and infer the protocol from the path', async () => {
+  const calls = [];
+  const h = preferences({ fetchImpl: async (url, { headers }) => {
+    calls.push({ url, headers });
+    return new Response(JSON.stringify(headers['anthropic-version'] ? { content: [{ text: 'ok' }] }
+      : { choices: [{ message: { content: 'ok' } }] }), { headers: { 'Content-Type': 'application/json' } });
+  } });
+  h.mountFragment();
+  h.api.field('zra-api-model').value = 'model';
+  const host = 'https://gateway.example.org';
+  for (const [base, endpoint, protocol] of [
+    ['/anthropic?foo=1', '/anthropic/v1/messages?foo=1', 'anthropic'],
+    ['/v1beta/openai', '/v1beta/openai/chat/completions', 'openai'],
+    ['/v2.0/', '/v2.0/chat/completions', 'openai'],
+  ]) {
+    h.api.field('zra-api-base').value = host + base;
+    await h.api.testAPI();
+    const { url, headers } = calls.at(-1);
+    assert.equal(url, host + endpoint);
+    assert.equal('Authorization' in headers, false);
+    assert.equal('x-api-key' in headers, false);
+    assert.match(h.api.field('zra-api-status').textContent, new RegExp('协议 ' + protocol));
+  }
+});
+
+test('invalid API probes never send a request', async () => {
+  let sent = 0;
+  const h = preferences({ fetchImpl: async () => { sent++; } });
+  h.mountFragment();
+  h.api.field('zra-api-model').value = 'model';
+  for (const base of ['file:///tmp', 'missing-scheme.test', 'https://', 'https://bad host.test']) {
+    h.api.field('zra-api-base').value = base;
+    await h.api.testAPI();
+    assert.equal(sent, 0);
+    assert.match(h.api.field('zra-api-status').textContent, /Base URL/);
+  }
+});
+
+test('HTTP 200 login pages and API errors do not pass a connection test even with SSE headers', async () => {
+  let response;
+  const h = preferences({ fetchImpl: async () => response });
+  h.mountFragment();
+  h.api.field('zra-api-base').value = 'https://gateway.example.org';
+  h.api.field('zra-api-model').value = 'model';
+  for (const [type, body] of [
+    ['text/html; charset=utf-8', '<html>login</html>'],
+    ['application/json', '<html>redirect</html>'],
+    ['application/json', '{"error":{"message":"access denied"}}'],
+    ['text/event-stream', '<html>login</html>'],
+    ['text/event-stream', 'event: error\ndata: {"error":{"message":"access denied"}}\n\n'],
+    ['text/event-stream', ': heartbeat\n\ndata: [DONE]\n\n'],
+  ]) {
+    response = new Response(body, { headers: { 'Content-Type': type } });
+    await h.api.testAPI();
+    assert.match(h.api.field('zra-api-status').textContent, /失败|无效/);
+    assert.ok(response.bodyUsed);
+  }
+});
+
+test('connection tests and CC Switch imports reject overlapping actions and unlock after failure', async () => {
+  let requests = 0, imports = 0, pending;
+  const h = preferences({ fetchImpl: () => { requests++; return pending; } });
+  h.mountFragment();
+  h.mockCCSwitch({});
+  h.context.Zotero.File.getContentsAsync = () => { imports++; return pending; };
+  h.api.field('zra-api-base').value = 'https://gateway.example.org';
+  h.api.field('zra-api-model').value = 'model';
+  const actions = ['zra-api-import', 'zra-api-test', 'zra-api-save'];
+  for (const start of [() => h.api.testAPI(), () => h.api.importFromCCSwitch()]) {
+    let complete;
+    pending = new Promise(resolve => { complete = resolve; });
+    const running = start();
+    const duplicates = [h.api.testAPI(), h.api.importFromCCSwitch()];
+    complete(new Response('invalid'));
+    assert.ok(actions.every(id => h.api.field(id).disabled));
+    await Promise.all([running, ...duplicates]);
+    assert.ok(actions.every(id => !h.api.field(id).disabled));
+  }
+  assert.equal(requests, 1);
+  assert.equal(imports, 1);
 });

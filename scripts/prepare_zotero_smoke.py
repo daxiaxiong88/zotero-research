@@ -8,16 +8,23 @@ The fixture extension is never included in the distributable research XPI.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
+import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import zipfile
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 import pymupdf
+
+from zotero_research_mcp.zotero import ZoteroLocalClient
 
 PLUGIN_ID = "zotero-research@local.invalid"
 FIXTURE_ID = "zotero-research-smoke@local.invalid"
@@ -134,7 +141,61 @@ def prepare(
     return root, port
 
 
-def launch(zotero_executable: Path, root: Path, port: int) -> subprocess.Popen[bytes]:
+@dataclass(frozen=True)
+class _SmokeProcess:
+    pid: int
+    terminate: Callable[[], None]
+    close: Callable[[], object]
+
+
+def _spawn(command: list[str], *, cwd: Path, env: dict[str, str]) -> _SmokeProcess:
+    if sys.platform == "win32":
+        import _winapi
+        import ctypes
+        from ctypes import wintypes
+
+        from zotero_research_mcp import _mineru_windows as win
+
+        # The launcher may exit before its Zotero child. Assign it to a private
+        # job before resuming it, so cleanup never relies on names or stale PIDs.
+        job = win._kernel.CreateJobObjectW(None, None)
+        if not job:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            with contextlib.ExitStack() as handles:
+                process, thread = win._create_suspended(command, cwd, env)
+                handles.callback(_winapi.CloseHandle, process)
+                handles.callback(_winapi.CloseHandle, thread)
+                try:
+                    pid = win._kernel.GetProcessId(wintypes.HANDLE(process))
+                    if not pid or not win._kernel.AssignProcessToJobObject(job, process):
+                        raise ctypes.WinError(ctypes.get_last_error())
+                    if win._kernel.ResumeThread(thread) == 0xFFFFFFFF:
+                        raise ctypes.WinError(ctypes.get_last_error())
+                except BaseException:
+                    _winapi.TerminateProcess(process, 1)
+                    raise
+        except BaseException:
+            _winapi.CloseHandle(job)
+            raise
+        return _SmokeProcess(pid, lambda: win._terminate_job(job), lambda: _winapi.CloseHandle(job))
+
+    child = subprocess.Popen(
+        command, cwd=cwd, env=env, start_new_session=True,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+
+    def terminate() -> None:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(child.pid, signal.SIGKILL)
+        child.wait(timeout=5)
+
+    return _SmokeProcess(child.pid, terminate, child.poll)
+
+
+def launch(zotero_executable: Path, root: Path, port: int) -> _SmokeProcess:
+    if not 1 <= port <= 65535 or port == 23119:
+        raise ValueError("Expected a separate smoke port")
     environment = {
         key: value for key, value in os.environ.items() if not key.upper().startswith("ZRM_")
     }
@@ -147,22 +208,40 @@ def launch(zotero_executable: Path, root: Path, port: int) -> subprocess.Popen[b
             "PYTHONUTF8": "1",
         }
     )
-    return subprocess.Popen(
-        [
-            str(zotero_executable.resolve(strict=True)),
-            "-no-remote",
-            "-profile",
-            str(root / "profile"),
-            "-datadir",
-            str(root / "data"),
-        ],
-        cwd=root,
-        env=environment,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
+    command = [
+        str(zotero_executable.resolve(strict=True)),
+        "-no-remote",
+        "-profile",
+        str(root / "profile"),
+        "-datadir",
+        str(root / "data"),
+    ]
+    # Recheck after profile creation. Zotero opens its own listener, so also
+    # verify the actual server identity before accepting the fixture report.
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", port))
+    return _spawn(command, cwd=root, env=environment)
+
+
+def _fixture_status(root: Path, port: int) -> str:
+    deadline = time.monotonic() + 90
+    report = root / "fixture-report.json"
+    while time.monotonic() < deadline:
+        try:
+            observed = json.loads(report.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            observed = {}
+        if observed.get("status") == "fixture_failed":
+            return "fixture_failed"
+        if observed.get("status") == "fixture_ready":
+            with contextlib.closing(ZoteroLocalClient(f"http://127.0.0.1:{port}/api/")) as client:
+                server = client.health()
+            expected = observed.get("serverID")
+            if expected and server.read_supported and server.server_id == expected:
+                return "fixture_ready"
+            return "fixture_server_mismatch"
+        time.sleep(0.5)
+    return "fixture_timeout"
 
 
 def main() -> int:
@@ -195,27 +274,14 @@ def main() -> int:
     )
     info = {"root": str(root), "port": port, "status": "prepared"}
     if args.launch:
-        child = launch(args.zotero_executable, root, port)
-        info["pid"] = child.pid
-        print(json.dumps(info), flush=True)
-        deadline = time.monotonic() + 90
-        report = root / "fixture-report.json"
-        # On Windows Zotero's launcher exits after starting its real child.
-        # Observe the fixture report, not the launcher's early zero exit.
-        while time.monotonic() < deadline:
-            if report.exists():
-                try:
-                    observed = json.loads(report.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError):
-                    observed = {}
-                if observed.get("status") in {"fixture_ready", "fixture_failed"}:
-                    info["status"] = str(observed["status"])
-                    print(json.dumps(info), flush=True)
-                    return 0 if info["status"] == "fixture_ready" else 1
-            time.sleep(0.5)
-        info["status"] = "fixture_timeout"
+        with contextlib.closing(launch(args.zotero_executable, root, port)) as child:
+            info["pid"] = child.pid
+            print(json.dumps(info), flush=True)
+            info["status"] = _fixture_status(root, port)
+            if info["status"] in {"fixture_timeout", "fixture_server_mismatch"}:
+                child.terminate()
     print(json.dumps(info), flush=True)
-    return 1 if args.launch else 0
+    return int(args.launch and info["status"] != "fixture_ready")
 
 
 if __name__ == "__main__":

@@ -58,6 +58,25 @@ def test_locator_uses_asymmetric_crop_box_for_native_coordinates(tmp_path: Path)
     assert location.rects[0][3] == pytest.approx(711.825, abs=0.02)
 
 
+def test_empty_normalized_words_do_not_shift_quote_geometry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pdf = tmp_path / "words.pdf"
+    _save_two_line_pdf(pdf)
+    words = [
+        (10, 100, 20, 110, "prefix", 0, 0, 0),
+        (25, 100, 35, 110, "\x00", 0, 0, 1),
+        (40, 100, 70, 110, "next", 0, 0, 2),
+        (75, 100, 80, 110, " \x00 ", 0, 0, 3),
+        (85, 100, 110, 110, "word", 0, 0, 4),
+    ]
+    monkeypatch.setattr(fitz.Page, "get_text", lambda *args, **kwargs: words)
+    result = PdfQuoteLocator().locate(pdf, page=1, quote="next word")
+    assert result.status == "exact"
+    assert result.rects == [[40, 690, 110, 700]]
+    assert result.sort_index == "00000|000007|00100"
+
+
 def test_locator_uses_unrotated_transform_for_asymmetric_crop_and_rotation(
     tmp_path: Path,
 ) -> None:

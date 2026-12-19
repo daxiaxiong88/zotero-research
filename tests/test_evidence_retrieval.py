@@ -4,6 +4,7 @@ from pathlib import Path
 
 import httpx
 import pymupdf
+import pytest
 
 from zotero_research_mcp.models import ItemSummary, PdfExtraction, PdfPage, ReadingCard
 from zotero_research_mcp.pdf import assess_pdf_quality
@@ -74,9 +75,9 @@ def test_retrieve_evidence_ranks_relevant_page_and_returns_stable_citations(
     assert result.evidence[0].score > result.evidence[1].score
 
 
-def _reading_card(*texts: str) -> ReadingCard:
+def _extraction(*texts: str) -> PdfExtraction:
     pages = [PdfPage(number=i, text=text) for i, text in enumerate(texts, start=1)]
-    extraction = PdfExtraction(
+    return PdfExtraction(
         attachment_key="PDFKEY23",
         file_name="paper.pdf",
         parser="pymupdf",
@@ -86,9 +87,41 @@ def _reading_card(*texts: str) -> ReadingCard:
         quality=assess_pdf_quality(pages),
         fallback_used=False,
     )
+
+
+@pytest.mark.parametrize(
+    ("query", "match", "unrelated"),
+    [
+        ("β", "测得Β值", "测得α值"),
+        ("café", "Café", "caf"),
+        ("cafe\u0301", "Café", "cafe"),
+        ("office", "\uff4f\ufb03\x00ce", "official"),
+    ],
+)
+def test_unicode_terms_are_searchable_without_truncated_matches(
+    query: str, match: str, unrelated: str
+) -> None:
+    result = EvidenceRetriever().retrieve(_extraction(unrelated, match), query)
+    assert [span.page for span in result.evidence] == [2]
+    assert result.evidence[0].text == match.replace("\x00", "")
+
+
+def test_whole_keywords_ignore_punctuation_and_match_longest_phrase_first() -> None:
+    extraction = _extraction("结局待定", "研究生", "研究", "生物")
+    result = EvidenceRetriever().retrieve(extraction, "结论，研究 研究生。", whole_keywords=True)
+    assert {span.page for span in result.evidence} == {2, 3}
+
+
+def test_punctuation_only_query_does_not_return_arbitrary_evidence() -> None:
+    result = EvidenceRetriever().retrieve(_extraction("Methods..."), "？！")
+    assert result.evidence == []
+    assert any("searchable" in warning for warning in result.warnings)
+
+
+def _reading_card(*texts: str) -> ReadingCard:
     return ReadingCardBuilder(retriever=EvidenceRetriever(), model=None).build(
         item=ItemSummary(key="PARENT23", item_type="journalArticle", title="中文论文"),
-        extraction=extraction,
+        extraction=_extraction(*texts),
     )
 
 

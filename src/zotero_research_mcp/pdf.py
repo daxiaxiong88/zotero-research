@@ -7,7 +7,7 @@ from typing import Protocol
 
 import pymupdf
 
-from .models import PdfExtraction, PdfPage, PdfQuality
+from .models import PdfExtraction, PdfPage, PdfQuality, RequestValidationError
 
 
 class HeavyPdfParser(Protocol):
@@ -47,7 +47,7 @@ class PdfExtractor:
         force_heavy: bool = False,
     ) -> PdfExtraction:
         if force_heavy and not allow_heavy_fallback:
-            raise ValueError("force_heavy=True requires allow_heavy_fallback=True")
+            raise RequestValidationError("force_heavy=True requires allow_heavy_fallback=True")
 
         try:
             resolved_path = path.resolve()

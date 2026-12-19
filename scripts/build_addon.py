@@ -3,20 +3,22 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import hashlib
 import io
 import json
 import os
+import re
+import stat
 import tempfile
 import zipfile
-from collections.abc import Sequence
+import zlib
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-PACKAGE_VERSION = "0.10.2"
+PACKAGE_VERSION = "0.11.0"
 EXPECTED_ADDON_ID = "zotero-research@local.invalid"
 EXPECTED_ZOTERO_MIN_VERSION = "10.0"
 EXPECTED_ZOTERO_MAX_VERSION = "10.0.*"
@@ -50,6 +52,13 @@ ALLOWED_RUNTIME_FILES = frozenset(
     }
 )
 REQUIRED_RUNTIME_FILES = ALLOWED_RUNTIME_FILES
+# Only rollback candidates may predate these additions. Current builds and
+# the update feed always require the complete runtime.
+_RUNTIME_INTRODUCED = {
+    "content/browser.js": (0, 8, 11),
+    "content/timeline.js": (0, 9),
+    "content/updates.js": (0, 9, 1),
+}
 RUNTIME_DIRECTORIES = (
     "content/",
     "locale/",
@@ -62,16 +71,17 @@ _SENSITIVE_SUFFIXES = frozenset(
 _SENSITIVE_NAMES = frozenset(
     {"credentials.json", "secrets.json", "token.json", "auth.json", "config.local.json"}
 )
-_SENSITIVE_CONFIG_KEY_PARTS = (
-    "accesskey",
-    "apikey",
-    "credential",
-    "password",
-    "privatekey",
-    "secret",
-    "token",
+# Match credential shapes, not identifiers, "sk-..." UI hints or "task-..." IDs.
+_SECRET_LITERAL = re.compile(
+    rb"(?<![A-Za-z0-9_])(?:AKIA[A-Z0-9]{16}|ghp_[A-Za-z0-9]{36}"
+    rb"|sk-(?:[A-Za-z0-9]{20,}|(?:proj-|svcacct-|ant-)[A-Za-z0-9_-]{20,})"
+    rb"|xoxb-\d+-\d+-[A-Za-z0-9]{16,})(?![A-Za-z0-9_])"
+    rb"|-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----"
 )
-_SECRET_VALUE_PREFIXES = ("AKIA", "ghp_", "sk-", "xoxb-")
+_NONEMPTY_API_KEY_PREF = re.compile(
+    rb"""(?m)^\s*(?:user_)?pref\s*\(\s*["']extensions\.zotero\.researchAssistant\.apiKey"""
+    rb"""["']\s*,\s*["'][^"'\r\n]"""
+)
 
 
 class PackageError(ValueError):
@@ -105,39 +115,44 @@ def build_addon(
     """Validate the addon tree and build one deterministic XPI."""
 
     source_input = Path(addon_dir or REPO_ROOT / "addon").expanduser()
-    if source_input.is_symlink():
-        raise PackageError("addon directory must not be a symlink")
+    if _is_link(source_input):
+        raise PackageError("addon directory must not be a symlink or junction")
     source_dir = _resolve_directory(source_input, "addon directory")
     output_path = _resolve_output(output or DEFAULT_OUTPUT)
     if _is_relative_to(output_path, source_dir):
         raise PackageError("output must not be inside addon directory")
 
     source_files = _validate_addon_tree(source_dir)
-    manifest = _read_manifest(source_dir / "manifest.json")
-
     file_bytes = {
         relative_path: (source_dir / Path(relative_path)).read_bytes()
         for relative_path in source_files
     }
+    for name, payload in file_bytes.items():
+        _check_secrets(name, payload)
+    manifest = _read_manifest(file_bytes["manifest.json"])
     target_version = manifest["version"]
     assert isinstance(target_version, str)
     candidate = _select_previous_release(output_path, target_version)
     sha256_path = output_path.with_name(output_path.name + ".sha256")
     manifest_path = output_path.with_name(output_path.name + ".manifest.json")
     original_artifacts = _snapshot_artifacts((output_path, sha256_path, manifest_path))
+    replaced: dict[Path, bytes | None] = {}
     try:
         _write_xpi_atomically(output_path, file_bytes)
+        replaced[output_path] = original_artifacts[output_path]
 
         digest = hashlib.sha256(output_path.read_bytes()).hexdigest()
         _write_text_atomically(sha256_path, f"{digest}  {output_path.name}\n")
+        replaced[sha256_path] = original_artifacts[sha256_path]
 
         inventory = _inventory_for_manifest(manifest, file_bytes)
         _write_text_atomically(manifest_path, _json_text(inventory))
+        replaced[manifest_path] = original_artifacts[manifest_path]
+        if candidate is not None:
+            _promote_previous_release(output_path, candidate)
     except Exception:
-        _restore_artifacts(original_artifacts)
+        _restore_artifacts(replaced)
         raise
-    if candidate is not None:
-        _promote_previous_release(output_path, candidate)
     return PackageResult(
         xpi_path=output_path,
         sha256_path=sha256_path,
@@ -189,33 +204,21 @@ def _select_previous_release(output_path: Path, target_version: str) -> _Release
     if not output_dir.is_dir():
         return None
 
-    candidates: list[_ReleaseCandidate] = []
-    candidate_paths = [
-        output_dir / PREVIOUS_STABLE_NAME,
-        *sorted(output_dir.glob("*.xpi"), key=lambda value: value.name),
-    ]
-    seen_paths: set[Path] = set()
-    for path in candidate_paths:
-        if (
-            path in seen_paths
-            or not path.is_file()
-            or path.is_symlink()
-        ):
-            continue
-        seen_paths.add(path)
-        candidate = _inspect_release(path)
-        if candidate is None or candidate.version_key >= target_key:
-            continue
-        candidates.append(candidate)
-    if not candidates:
-        return None
+    # Keep the best validated snapshot, even if it is the output about to
+    # be replaced, without retaining the payload of every older release.
+    candidates = (
+        _inspect_release(path)
+        for path in output_dir.glob("*.xpi")
+        if not path.is_symlink() and path.is_file()
+    )
     return max(
-        candidates,
+        (item for item in candidates if item is not None and item.version_key < target_key),
         key=lambda value: (
             value.version_key,
-            value.path.name == PREVIOUS_STABLE_NAME,
+            value.path == output_dir / PREVIOUS_STABLE_NAME,
             value.path.name,
         ),
+        default=None,
     )
 
 
@@ -225,45 +228,59 @@ def _inspect_release(path: Path) -> _ReleaseCandidate | None:
     try:
         payload = path.read_bytes()
         with zipfile.ZipFile(io.BytesIO(payload)) as archive:
-            infos = archive.infolist()
-            names = [info.filename for info in infos]
-            if len(names) != len(set(names)):
+            manifest = _read_manifest(archive.read("manifest.json"), current=False)
+            version_key = _version_key(manifest.get("version"))
+            if version_key is None:
                 return None
-            if archive.testzip() is not None:
-                return None
-            manifest_infos = [info for info in infos if info.filename == "manifest.json"]
-            if len(manifest_infos) != 1:
-                return None
-            manifest = json.loads(archive.read(manifest_infos[0]).decode("utf-8"))
-            files = [info.filename for info in infos if not info.is_dir()]
+            validate_xpi_inventory(archive, rollback_version=version_key)
+            files = []
+            for info in archive.infolist():
+                content = archive.read(info)  # also verifies each CRC
+                if not info.is_dir():
+                    _check_secrets(info.filename, content)
+                    files.append(info.filename)
     except (
         OSError,
-        UnicodeDecodeError,
         ValueError,
         KeyError,
         RuntimeError,
         zipfile.BadZipFile,
+        zlib.error,
     ):
         return None
 
-    if not isinstance(manifest, dict) or manifest.get("manifest_version") != 2:
-        return None
-    version = manifest.get("version")
-    version_key = _version_key(version)
-    if version_key is None:
-        return None
-    try:
-        addon_id = _zotero_manifest(manifest).get("id")
-    except (AssertionError, KeyError, TypeError):
-        return None
-    if addon_id != EXPECTED_ADDON_ID:
-        return None
     return _ReleaseCandidate(
         path=path,
         payload=payload,
         inventory=_inventory_for_manifest(manifest, files),
         version_key=version_key,
     )
+
+
+def validate_xpi_inventory(
+    archive: zipfile.ZipFile, *, rollback_version: tuple[int, ...] | None = None
+) -> None:
+    entries = archive.infolist()
+    names = {info.filename for info in entries}
+    missing = REQUIRED_RUNTIME_FILES.union(RUNTIME_DIRECTORIES) - names
+    if rollback_version is not None:
+        missing = missing.difference(
+            name for name, version in _RUNTIME_INTRODUCED.items() if rollback_version < version
+        )
+    unexpected = names - ALLOWED_RUNTIME_FILES - set(RUNTIME_DIRECTORIES)
+    unsafe = any(
+        info.orig_filename != info.filename
+        or stat.S_ISLNK(info.external_attr >> 16)
+        or (info.is_dir() and info.file_size != 0)
+        or _is_sensitive_path(info.filename)
+        for info in entries
+    )
+    if missing or unexpected or unsafe or len(entries) != len(names):
+        raise PackageError(
+            f"Invalid XPI file list: missing={sorted(missing)}, "
+            f"unexpected={sorted(unexpected)}, unsafe={unsafe}, "
+            f"duplicates={len(entries) - len(names)}"
+        )
 
 
 def _version_key(version: Any) -> tuple[int, ...] | None:
@@ -297,7 +314,12 @@ def _resolve_output(value: Path | str) -> Path:
         raise PackageError(f"output must have an .xpi suffix: {path}")
     if not path.is_absolute():
         path = REPO_ROOT / path
-    return path.resolve()
+    if _is_link(path):
+        raise PackageError(f"artifact target must be a regular file: {path}")
+    resolved = path.resolve()
+    if PREVIOUS_STABLE_NAME.casefold() in {path.name.casefold(), resolved.name.casefold()}:
+        raise PackageError(f"output name is reserved for rollback: {PREVIOUS_STABLE_NAME}")
+    return resolved
 
 
 def _is_relative_to(path: Path, parent: Path) -> bool:
@@ -308,18 +330,29 @@ def _is_relative_to(path: Path, parent: Path) -> bool:
     return True
 
 
+def _is_link(path: Path) -> bool:
+    # Python 3.11's is_symlink() and os.walk(followlinks=False) miss NTFS junctions.
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISLNK(info.st_mode) or (
+        os.name == "nt" and info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+    )
+
+
 def _validate_addon_tree(addon_dir: Path) -> list[str]:
     files: list[str] = []
     for root, directory_names, file_names in os.walk(addon_dir, followlinks=False):
         root_path = Path(root)
         for name in directory_names:
             directory = root_path / name
-            if directory.is_symlink():
-                raise PackageError(f"symlink is not allowed in addon tree: {directory}")
+            if _is_link(directory):
+                raise PackageError(f"symlink or junction is not allowed in addon tree: {directory}")
         for name in file_names:
             file_path = root_path / name
-            if file_path.is_symlink():
-                raise PackageError(f"symlink is not allowed in addon tree: {file_path}")
+            if _is_link(file_path):
+                raise PackageError(f"symlink or junction is not allowed in addon tree: {file_path}")
             relative_path = file_path.relative_to(addon_dir).as_posix()
             if _is_sensitive_path(relative_path):
                 raise PackageError(f"sensitive file is not allowed in addon tree: {relative_path}")
@@ -345,22 +378,24 @@ def _is_sensitive_path(relative_path: str) -> bool:
     )
 
 
-def _read_json_object(path: Path, description: str) -> dict[str, Any]:
+def _check_secrets(name: str, payload: bytes) -> None:
+    if _SECRET_LITERAL.search(payload) or (
+        name == "prefs.js" and _NONEMPTY_API_KEY_PREF.search(payload)
+    ):
+        raise PackageError(f"possible embedded secret in addon runtime file: {name}")
+
+
+def _read_manifest(payload: bytes, *, current: bool = True) -> dict[str, Any]:
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise PackageError(f"{description} must be valid UTF-8 JSON: {path.name}") from exc
-    if not isinstance(payload, dict):
-        raise PackageError(f"{description} must be a JSON object: {path.name}")
-    return payload
-
-
-def _read_manifest(path: Path) -> dict[str, Any]:
-    manifest = _read_json_object(path, "manifest.json")
+        manifest = json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise PackageError("manifest.json must be valid UTF-8 JSON") from exc
+    if not isinstance(manifest, dict):
+        raise PackageError("manifest.json must be a JSON object")
     if manifest.get("manifest_version") != 2:
         raise PackageError("manifest_version must be 2")
     version = manifest.get("version")
-    if version != PACKAGE_VERSION:
+    if current and version != PACKAGE_VERSION:
         raise PackageError(
             f"manifest version must be {PACKAGE_VERSION!r}, got {version!r}"
         )
@@ -461,24 +496,35 @@ def _inventory_for_manifest(
 def _replace_artifacts_with_restore(artifacts: dict[Path, bytes]) -> None:
     original_artifacts = _snapshot_artifacts(artifacts)
     temporary_paths: list[tuple[Path, Path]] = []
+    replaced: dict[Path, bytes | None] = {}
     try:
         for target, payload in artifacts.items():
             temporary_path = _temporary_path(target)
-            temporary_path.write_bytes(payload)
             temporary_paths.append((target, temporary_path))
+            temporary_path.write_bytes(payload)
         for target, temporary_path in temporary_paths:
             os.replace(temporary_path, target)
+            replaced[target] = original_artifacts[target]
     except Exception:
-        with contextlib.suppress(Exception):
-            _restore_artifacts(original_artifacts)
+        _restore_artifacts(replaced)
         raise
     finally:
         for _target, temporary_path in temporary_paths:
             temporary_path.unlink(missing_ok=True)
 
 
-def _snapshot_artifacts(paths: Sequence[Path]) -> dict[Path, bytes | None]:
-    return {path: path.read_bytes() if path.is_file() else None for path in paths}
+def _snapshot_artifacts(paths: Iterable[Path]) -> dict[Path, bytes | None]:
+    snapshot: dict[Path, bytes | None] = {}
+    for path in paths:
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            snapshot[path] = None
+        else:
+            if not stat.S_ISREG(mode):
+                raise PackageError(f"artifact target must be a regular file: {path}")
+            snapshot[path] = path.read_bytes()
+    return snapshot
 
 
 def _write_bytes_atomically(path: Path, payload: bytes) -> None:
@@ -494,10 +540,8 @@ def _restore_artifacts(snapshot: dict[Path, bytes | None]) -> None:
     for path, payload in snapshot.items():
         if payload is None:
             path.unlink(missing_ok=True)
-    existing = {path: payload for path, payload in snapshot.items() if payload is not None}
-    for path, payload in existing.items():
-        assert payload is not None
-        _write_bytes_atomically(path, payload)
+        else:
+            _write_bytes_atomically(path, payload)
 
 
 def _write_xpi_atomically(output: Path, files: dict[str, bytes]) -> None:

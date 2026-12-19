@@ -24,6 +24,7 @@
     aistudio: ['aistudio.google.com', /^\/(?:app\/)?(?:u\/\d+\/)?prompts\/[\w-]+$/, /^\/(?:app\/)?(?:u\/\d+\/)?prompts\/new_chat$/],
   };
   function conversationRoute(provider, url) {
+    provider = String(provider || '').toLowerCase();
     const spec = routes[provider];
     const match = /^https:\/\/([a-z0-9.-]+)(\/[^?#]*)?(?:[?#].*)?$/.exec(String(url || ''));
     if (!Array.isArray(spec) || !match || (match[1] !== spec[0]
@@ -152,6 +153,61 @@
     const pollWaiters = []; // {resolve, timer}
     const listeners = new Set();
     let watchdog = null;
+    let destroyed = false;
+    const pairing = options?.pairing;
+    let pendingPairing = null;
+
+    // Only the local panel can confirm a challenge. The public comparison
+    // code is unrelated to the credential retained by the userscript.
+    function trustedBrowsers() {
+      try {
+        const list = JSON.parse(pairing.read() || '[]');
+        return Array.isArray(list) ? list.filter(value => typeof value === 'string').slice(-8) : [];
+      } catch (_) { return []; }
+    }
+
+    function clearPairing() {
+      if (!pendingPairing) return;
+      cancel(pendingPairing.timer);
+      pendingPairing = null;
+      notify({ type: 'pairing' });
+    }
+
+    function pairingCheck(token) {
+      if (!pairing) return null;
+      if (typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token)) {
+        return { error: '请更新篡改猴中的网页 AI 中继脚本并刷新网页，首次连接需要配对。' };
+      }
+      const digest = pairing.hash(token);
+      if (trustedBrowsers().includes(digest)) return null;
+      if (pendingPairing && pendingPairing.expiresAt <= now()) clearPairing();
+      if (!pendingPairing) {
+        pendingPairing = { digest, code: pairing.code(), expiresAt: now() + 120000,
+          timer: schedule(clearPairing, 120000) };
+        notify({ type: 'pairing' });
+      }
+      if (pendingPairing.digest !== digest) return { error: 'PAIRING_BUSY' };
+      return { error: 'PAIRING_REQUIRED', code: pendingPairing.code };
+    }
+
+    function approvePairing(code) {
+      if (destroyed || !pendingPairing || pendingPairing.code !== code || pendingPairing.expiresAt <= now()) return false;
+      const digest = pendingPairing.digest;
+      try {
+        pairing.write(JSON.stringify([...trustedBrowsers(), digest].slice(-8)));
+        if (!trustedBrowsers().includes(digest)) return false;
+      } catch (_) { return false; }
+      clearPairing();
+      return true;
+    }
+
+    function forgetPairings() {
+      if (!pairing || destroyed) return;
+      pairing.write('[]');
+      clearPairing();
+      if (session) disconnect({ sessionSecret: session.secret });
+      for (const id of [...queue]) cancelTask(id);
+    }
 
     function armWatchdog() {
       if (watchdog !== null) cancel(watchdog);
@@ -193,15 +249,17 @@
     }
 
     function state() {
-      return session
+      const snapshot = session
         ? { connected: true, ai: session.ai, url: session.url, connectedAt: session.connectedAt, connectionId, queue: queue.length }
         : { connected: false, queue: queue.length };
+      if (pendingPairing && pendingPairing.expiresAt > now()) snapshot.pairingCode = pendingPairing.code;
+      return snapshot;
     }
 
     function checkConversation(meta) {
       const target = meta?.conversation;
       if (!target || !session) return '';
-      if (meta.provider !== session.ai.toLowerCase().replace(/[^a-z]/g, '')) {
+      if (String(meta.provider || '').toLowerCase() !== session.ai.toLowerCase().replace(/[^a-z]/g, '')) {
         return '当前连接的是 ' + session.ai + '，请打开所选平台的网页，或切换侧栏中的平台。';
       }
       if (!session.supportsBinding) return '请更新篡改猴中继脚本并刷新 AI 网页，以便核对本文会话。';
@@ -234,18 +292,22 @@
       notify({ type: 'session', connected: true, ai: session.ai, url });
     }
 
+    function sessionUrl(ai, value) {
+      const url = String(value || '').split(/[?#]/, 1)[0];
+      if (url.length > 500) return '';
+      return conversationRoute(ai.toLowerCase().replace(/[^a-z]/g, ''), url)?.url || url;
+    }
+
     function connect(payload) {
-      const secret = String((payload && payload.sessionSecret) || '');
-      if (!secret || secret.length < 8) return { error: 'INVALID_SESSION' };
-      if (session && session.secret !== secret) {
-        releaseWaiters({ error: 'SESSION_EXPIRED' });
-        failClaimedTasks('已切换网页，请在当前网页重新发送问题。');
-      } else {
-        // The browser aborts its old long poll before reconnecting. A socket
-        // abort does not remove that waiter here; never give it the next task.
-        // Same-session reconnect must still preserve already executing work.
-        releaseWaiters({});
-      }
+      if (destroyed) return { error: 'SESSION_EXPIRED' };
+      const secret = payload?.sessionSecret;
+      if (typeof secret !== 'string' || secret.length < 8 || secret.length > 128) return { error: 'INVALID_SESSION' };
+      const pairingError = pairingCheck(payload.pairingToken);
+      if (pairingError) return pairingError;
+      const switching = !!session && session.secret !== secret;
+      const ai = String(payload.ai || 'web-ai').slice(0, 100);
+      const url = sessionUrl(ai, payload.url);
+      releaseWaiters(switching ? { error: 'SESSION_EXPIRED' } : {});
       // A fresh connect supersedes an old page; the old page sees SESSION_EXPIRED.
       if (session?.secret !== secret) connectionId += 1;
       session = {
@@ -253,12 +315,12 @@
         routeSince: Number.isSafeInteger(payload.routeSince) ? payload.routeSince : 0,
         supportsBinding: Array.isArray(payload.capabilities) && payload.capabilities.includes('paper-session-v1'),
         launch: String(payload.launch || '').slice(0, 80),
-        owner: session?.secret === secret && session.url === payload.url ? session.owner : '',
+        owner: session?.secret === secret && session.url === url ? session.owner : '',
         supportsPDF: Array.isArray(payload.capabilities) && payload.capabilities.includes('pdf-upload'),
-        ai: String(payload.ai || 'web-ai').slice(0, 100),
-        url: String(payload.url || '').slice(0, 500),
+        ai, url,
         connectedAt: now(),
       };
+      if (switching) failClaimedTasks('已切换网页，请在当前网页重新发送问题。');
       notify({ type: 'session', connected: true, ai: session.ai, url: session.url });
       return { status: 'connected', capabilities: ['task-heartbeat', 'dom-wake', 'ordered-updates', 'paper-session-v1'] };
     }
@@ -336,8 +398,9 @@
       // whose browser callback was lost, rather than leaving it first in line.
       releaseWaiters({});
       reclaimStaleClaims();
-      if (session.supportsBinding && payload.url && payload.url !== session.url) {
-        changeRoute(String(payload.url).slice(0, 500), '', payload.routeSince);
+      const url = sessionUrl(session.ai, payload.url);
+      if (session.supportsBinding && payload.url && url !== session.url) {
+        changeRoute(url, '', payload.routeSince);
       }
       if (payload.claimId) {
         if (!payload.url || queue[0] !== payload.claimId) return Promise.resolve({});
@@ -381,7 +444,7 @@
       if (error) return error;
       const task = tasks.get(String((payload && payload.id) || ''));
       if (!task) return { error: 'UNKNOWN_TASK' };
-      if (task.meta.conversation && task.claimedSession !== session.secret) return { error: 'UNKNOWN_TASK' };
+      if (task.claimedSession !== session.secret) return { error: 'UNKNOWN_TASK' };
       if (payload.heartbeat === true) {
         if (!task.complete && task.claimedAt !== null) {
           task.claimedAt = now();
@@ -399,7 +462,6 @@
       const snapshot = noticeAfterProgress ? task.text : text;
       if (sequenceNumber !== undefined) {
         if (!Number.isSafeInteger(sequenceNumber) || sequenceNumber < 1) return { error: 'INVALID_SEQUENCE' };
-        if (task.claimedSession !== session.secret) return { error: 'UNKNOWN_TASK' };
         if (sequenceNumber <= (task.lastUpdateSequence || 0)) return { ok: true, duplicate: true };
       }
       if (task.route && (!task.complete || canRecover(task)) && !payload.failed && payload.url) {
@@ -462,14 +524,17 @@
       const task = tasks.get(payload.id);
       if (!task || task.claimedSession !== payload.sessionSecret) return { error: 'UNKNOWN_TASK' };
       if (!task.domWakeWait) {
-        task.domWakeWait = new Promise(resolve => schedule(resolve, 2000))
-          .finally(() => { task.domWakeWait = null; });
+        task.domWakeWait = new Promise(resolve => {
+          const timer = schedule(resolve, 2000);
+          task.stopWake = () => { cancel(timer); resolve(); };
+        }).finally(() => { task.domWakeWait = null; task.stopWake = null; });
       }
       await task.domWakeWait;
       return update({ id: task.id, sessionSecret: payload.sessionSecret, heartbeat: true });
     }
 
     function enqueueTask({ messages, meta }) {
+      if (destroyed) throw new Error('中继已关闭，请重新连接。');
       if (!Array.isArray(messages) || !messages.length) throw new Error('任务内容不能为空。');
       const mismatch = deliveryError(meta, messages);
       if (mismatch) throw new Error(mismatch);
@@ -588,9 +653,15 @@
     }
 
     function destroy() {
+      if (destroyed) return;
+      destroyed = true;
+      clearPairing();
       session = null;
       releaseWaiters({ error: 'SESSION_EXPIRED' });
-      for (const task of tasks.values()) failTask(task.id, '中继已关闭，请重新连接。');
+      for (const task of tasks.values()) {
+        task.stopWake?.();
+        failTask(task.id, '中继已关闭，请重新连接。');
+      }
       queue.length = 0;
       tasks.clear();
       listeners.clear();
@@ -611,7 +682,7 @@
     }
 
     return {
-      connect, disconnect, poll, update, domWake,
+      connect, disconnect, poll, update, domWake, approvePairing, forgetPairings,
       enqueueTask, failTask, cancelTask, completedAnswer, finishPartialTask, subscribe, state, checkConversation, prune, destroy,
       _tasks: tasks, _queue: queue, _pollWaiters: pollWaiters,
     };

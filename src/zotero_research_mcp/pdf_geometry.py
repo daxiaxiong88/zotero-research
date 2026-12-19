@@ -262,7 +262,10 @@ def _read_words(page: pymupdf.Page) -> list[_Word]:
         if not isinstance(raw_word, (tuple, list)) or len(raw_word) < 8:
             continue
         text = raw_word[4]
-        if not isinstance(text, str) or not text.strip():
+        if not isinstance(text, str):
+            continue
+        text = _canonical_text(text)
+        if not text:
             continue
         try:
             coordinates = tuple(float(raw_word[index]) for index in range(4))
@@ -291,15 +294,14 @@ def _word_stream(words: list[_Word]) -> tuple[str, list[int]]:
     starts: list[int] = []
     position = 0
     for word in words:
-        canonical_word = _canonical_text(word.text)
-        if not canonical_word:
-            continue
+        # _read_words already normalized the text. Each start must map to
+        # exactly the same index in the list used to select the rectangles.
         if parts:
             parts.append(" ")
             position += 1
         starts.append(position)
-        parts.append(canonical_word)
-        position += len(canonical_word)
+        parts.append(word.text)
+        position += len(word.text)
     return "".join(parts), starts
 
 

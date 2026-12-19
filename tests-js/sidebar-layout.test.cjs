@@ -36,7 +36,7 @@ test('display math cannot contribute intrinsic width to Zotero flex sections', (
     'Firefox propagates MathML min-content width through Zotero flex sections');
 });
 
-test('narrow sidebar wraps prose after rendering a long formula', (t) => {
+test('narrow sidebar keeps long formulas and wide tables inside readable dark-mode answers', (t) => {
   const browser = findBrowser();
   if (!browser) {
     t.skip('Chrome or Edge is required for the layout regression test');
@@ -44,11 +44,19 @@ test('narrow sidebar wraps prose after rendering a long formula', (t) => {
   }
 
   const answer = [
+    '<think>推理</think>',
+    '# 报告',
+    '> 引用',
+    '',
     '$$\\mathcal{L}(a_t,q_t,\\mathcal{N}_t)=-\\log\\frac{\\exp[\\operatorname{sim}(a_t,q_t)/\\kappa]}{\\exp[\\operatorname{sim}(a_t,q_t)/\\kappa]+\\sum_{n\\in\\mathcal{N}_t}\\exp[\\operatorname{sim}(a_t,n)/\\kappa]}$$',
     '',
     '- **作者在此处梳理的技术演进**：作者按时间线梳理监督模型发展脉络。',
     '- **早期浅层网络**：1990 年代起采用多层感知机进行地震波震相识别与拾取。',
     '- **卷积神经网络（ConvNets）**：用于震相分类、检测和定位。',
+    '',
+    '| ' + 'longword'.repeat(12) + ' | B | C | D | E | F | G | H | I | J | K | L | M | N | O | P |',
+    '|' + ' --- |'.repeat(16),
+    '|' + ' data |'.repeat(16),
   ].join('\n');
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'zrp-layout-profile-'));
   const htmlPath = path.join(os.tmpdir(), `zrp-layout-${process.pid}.html`);
@@ -100,6 +108,9 @@ test('narrow sidebar wraps prose after rendering a long formula', (t) => {
     const card = document.querySelector('.zrp-chat-card');
     const messages = document.querySelector('.zrp-chat-messages');
     const content = document.querySelector('.zrp-message-content');
+    root.dataset.size = 'xl';
+    const tableBox = content.querySelector('table').parentElement;
+    const style = selector => getComputedStyle(root.querySelector(selector));
     const viewport = viewportNode.clientWidth;
     const metrics = {
       viewport,
@@ -115,7 +126,15 @@ test('narrow sidebar wraps prose after rendering a long formula', (t) => {
       cardRight: Math.ceil(card.getBoundingClientRect().right),
       contentRight: Math.ceil(content.getBoundingClientRect().right),
       contentClient: content.clientWidth,
-      contentScroll: content.scrollWidth
+      contentScroll: content.scrollWidth,
+      tableScrolls: getComputedStyle(tableBox).overflowX === 'auto' && tableBox.scrollWidth > tableBox.clientWidth,
+      headerWrap: style('th').overflowWrap,
+      whiteSpace: getComputedStyle(content).whiteSpace,
+      headingSize: parseFloat(style('h2.zrp-md-h').fontSize),
+      bodySize: parseFloat(getComputedStyle(content).fontSize),
+      dark: matchMedia('(prefers-color-scheme: dark)').matches,
+      background: style('.zrp-message-assistant').backgroundColor,
+      colors: ['blockquote', '.zrp-think summary', '.zrp-think-body'].map(selector => style(selector).color)
     };
     const fits = metrics.hostClient <= viewport + 1
       && metrics.hostScroll <= viewport + 1
@@ -135,7 +154,7 @@ test('narrow sidebar wraps prose after rendering a long formula', (t) => {
   try {
     const run = spawnSync(browser, [
       '--headless=new', '--disable-gpu', '--hide-scrollbars', '--allow-file-access-from-files',
-      '--window-size=800,800', '--force-device-scale-factor=1',
+      '--window-size=800,800', '--force-device-scale-factor=1', '--force-dark-mode',
       `--user-data-dir=${profile}`, '--virtual-time-budget=3000', '--dump-dom',
       pathToFileURL(htmlPath).href,
     ], { encoding: 'utf8', timeout: 15000 });
@@ -143,6 +162,21 @@ test('narrow sidebar wraps prose after rendering a long formula', (t) => {
     const result = /<pre id="layout-result">([^<]+)<\/pre>/.exec(run.stdout);
     assert.ok(result, `layout result missing from browser output: ${run.stdout.slice(-500)}`);
     assert.match(result[1], /^PASS /, result[1]);
+    const metrics = JSON.parse(result[1].slice(5));
+    assert.ok(metrics.tableScrolls, 'only the table area should scroll horizontally');
+    assert.equal(metrics.headerWrap, 'anywhere');
+    assert.equal(metrics.whiteSpace, 'normal');
+    assert.ok(metrics.headingSize > metrics.bodySize);
+    assert.equal(metrics.dark, true);
+    function luminance(rgb) {
+      const [r, g, b] = rgb.match(/\d+/g).map(value => Number(value) / 255)
+        .map(c => c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+      return r * 0.2126 + g * 0.7152 + b * 0.0722;
+    }
+    for (const color of metrics.colors) {
+      const contrast = (luminance(color) + 0.05) / (luminance(metrics.background) + 0.05);
+      assert.ok(contrast >= 4.5, 'dark mode text too dim: ' + color);
+    }
   } finally {
     fs.rmSync(htmlPath, { force: true });
     fs.rmSync(profile, { recursive: true, force: true });
