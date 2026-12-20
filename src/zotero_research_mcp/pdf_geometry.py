@@ -83,11 +83,18 @@ class PdfQuoteLocator:
     def locate(self, path: Path, *, page: int, quote: str) -> QuoteLocation:
         """Return a unique geometry-backed location or a refusal status."""
 
-        result_page = page if isinstance(page, int) and page >= 1 else 1
-        if not isinstance(quote, str) or not quote.strip():
+        if not isinstance(page, int) or isinstance(page, bool) or page < 1:
             return self._result(
                 status="unsupported",
-                page=result_page,
+                page=1,
+                text=quote if isinstance(quote, str) else "",
+                reason="page must be a positive one-based integer",
+            )
+        normalized_quote = _canonical_text(quote) if isinstance(quote, str) else ""
+        if not normalized_quote:
+            return self._result(
+                status="unsupported",
+                page=page,
                 text=quote if isinstance(quote, str) else "",
                 reason="quote must contain non-whitespace text",
             )
@@ -97,7 +104,7 @@ class PdfQuoteLocator:
         except (AttributeError, OSError, RuntimeError):
             return self._result(
                 status="unsupported",
-                page=result_page,
+                page=page,
                 text=quote,
                 reason="unable to resolve the local PDF attachment path",
             )
@@ -105,7 +112,7 @@ class PdfQuoteLocator:
         if not resolved_path.is_file():
             return self._result(
                 status="unsupported",
-                page=result_page,
+                page=page,
                 text=quote,
                 reason=f"PDF attachment does not exist: {resolved_path.name}",
             )
@@ -115,23 +122,16 @@ class PdfQuoteLocator:
                 if not document.is_pdf:
                     return self._result(
                         status="unsupported",
-                        page=result_page,
+                        page=page,
                         text=quote,
                         reason="attachment is not a PDF; PyMuPDF detected another document format",
                     )
                 if document.needs_pass:
                     return self._result(
                         status="unsupported",
-                        page=result_page,
+                        page=page,
                         text=quote,
                         reason="encrypted PDF requires a password",
-                    )
-                if not isinstance(page, int) or isinstance(page, bool) or page < 1:
-                    return self._result(
-                        status="unsupported",
-                        page=result_page,
-                        text=quote,
-                        reason="page must be a positive one-based integer",
                     )
                 if page > document.page_count:
                     return self._result(
@@ -154,7 +154,6 @@ class PdfQuoteLocator:
                     )
 
                 stream, word_starts = _word_stream(words)
-                normalized_quote = _canonical_text(quote)
                 matches = _find_matches(stream, word_starts, normalized_quote, words)
                 if not matches:
                     return self._result(
@@ -209,6 +208,14 @@ class PdfQuoteLocator:
                     rects=rects,
                     page_top=float(geometry.visible_bounds.y1),
                 )
+                if sort_index is None:
+                    return self._result(
+                        status="unsupported",
+                        page=page,
+                        text=quote,
+                        page_label=page_label,
+                        reason="quote position exceeds Zotero's sort index limits",
+                    )
                 return QuoteLocation(
                     status="exact",
                     page=page,
@@ -221,7 +228,7 @@ class PdfQuoteLocator:
         except (OSError, RuntimeError, ValueError, pymupdf.FileDataError):
             return self._result(
                 status="unsupported",
-                page=result_page,
+                page=page,
                 text=quote,
                 reason="unable to read PDF text geometry; check that the PDF is readable",
             )
@@ -475,12 +482,10 @@ def _rects_are_reliable(rects: list[list[float]], visible_bounds: pymupdf.Rect) 
     return True
 
 
-def _sort_index(*, page_index: int, offset: int, rects: list[list[float]], page_top: float) -> str:
+def _sort_index(
+    *, page_index: int, offset: int, rects: list[list[float]], page_top: float
+) -> str | None:
     top = max(0, math.floor(page_top - max(rect[3] for rect in rects)))
-    return "|".join(
-        (
-            str(page_index)[:5].zfill(5),
-            str(max(offset, 0))[:6].zfill(6),
-            str(top)[:5].zfill(5),
-        )
-    )
+    if not (0 <= page_index <= 99_999 and 0 <= offset <= 999_999 and top <= 99_999):
+        return None
+    return f"{page_index:05d}|{offset:06d}|{top:05d}"

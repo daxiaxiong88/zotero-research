@@ -27,7 +27,7 @@ function zraCreateAddon(data) {
   let preferenceID = null;
   let relayStore = null;
   let alive = true;
-  let focusNext = null;
+  const focusNext = new WeakMap(); // document -> attachment key awaiting its panel
   const updateChecker = ZoteroResearchUpdates.createChecker({
     kind: 'addon', currentVersion: data.version,
     readState: () => Zotero.Prefs.get('researchAssistant.updateState'),
@@ -639,15 +639,23 @@ function zraCreateAddon(data) {
     let readerFinished = false;
     let readerCancelled = false;
     let doneMarker = false;
-    let abortReject = null;
+    let abortHandler = null;
     let abortPromise = null;
     const abortReason = () => signal?.reason instanceof Error
       ? signal.reason : new Error('API 请求已取消。');
-    const abortHandler = () => { if (abortReject) abortReject(abortReason()); };
-    if (typeof signal?.addEventListener === 'function') {
-      abortPromise = new Promise((_, reject) => { abortReject = reject; });
-      signal.addEventListener('abort', abortHandler, { once: true });
-    }
+    const waitForRead = (pending) => {
+      if (typeof signal?.addEventListener !== 'function') return pending;
+      // Reader setup or the first read can throw synchronously. Only create
+      // the rejecting promise once a race will observe it.
+      if (!abortPromise) {
+        abortPromise = new Promise((_, reject) => {
+          abortHandler = () => reject(abortReason());
+          if (signal.aborted) abortHandler();
+          else signal.addEventListener('abort', abortHandler, { once: true });
+        });
+      }
+      return Promise.race([pending, abortPromise]);
+    };
     const cancelReader = (reason) => {
       if (!reader || readerCancelled || readerFinished || typeof reader.cancel !== 'function') return;
       readerCancelled = true;
@@ -673,11 +681,9 @@ function zraCreateAddon(data) {
       if (!response?.body?.getReader) {
         let raw = '';
         if (typeof response?.text === 'function') {
-          const value = response.text();
-          raw = abortPromise ? await Promise.race([value, abortPromise]) : await value;
+          raw = await waitForRead(response.text());
         } else if (typeof response?.json === 'function') {
-          const value = response.json();
-          raw = JSON.stringify(abortPromise ? await Promise.race([value, abortPromise]) : await value);
+          raw = JSON.stringify(await waitForRead(response.json()));
         }
         else throw new Error('API 响应没有可读正文。');
         if (String(raw).trim()) onEvent(String(raw).trim());
@@ -730,8 +736,7 @@ function zraCreateAddon(data) {
         }
       };
       while (!doneMarker) {
-        const read = reader.read();
-        const result = abortPromise ? await Promise.race([read, abortPromise]) : await read;
+        const result = await waitForRead(reader.read());
         if (result.done) {
           readerFinished = true;
           break;
@@ -759,10 +764,10 @@ function zraCreateAddon(data) {
       if (sawSSEFrame && !doneMarker) throw new Error('API 流在结束标记前中断。');
       if (doneMarker) cancelReader();
     } catch (error) {
-      await cancelResponseBody(error);
+      cancelResponseBody(error);
       throw error;
     } finally {
-      if (typeof signal?.removeEventListener === 'function') {
+      if (abortHandler && typeof signal?.removeEventListener === 'function') {
         signal.removeEventListener('abort', abortHandler);
       }
       try { reader?.releaseLock?.(); } catch (_) {}
@@ -820,8 +825,20 @@ function zraCreateAddon(data) {
       && typeof response?.text !== 'function' && typeof response?.json !== 'function') {
       throw new Error('Anthropic API 响应没有可读正文。');
     }
-    let thinking = '';
+    let thinking;
     let text = '';
+    const appendBlock = (block) => {
+      // An explicit empty thinking field still marks text as literal, even
+      // when a gateway sends both fields in the same block.
+      if (typeof block?.thinking === 'string') {
+        thinking = (thinking || '') + block.thinking;
+        emit({ type: 'thinking', text: block.thinking });
+      }
+      if (typeof block?.text === 'string') {
+        text += block.text;
+        emit({ type: 'text', text: block.text });
+      }
+    };
     await readSSEStream(response, (payload) => {
       if (!payload || payload === '[DONE]') return;
       let data;
@@ -831,26 +848,13 @@ function zraCreateAddon(data) {
       if (data.type === 'error' || data.error) {
         throw new Error('Anthropic API 错误：' + String(data.error?.message || '未知错误').slice(0, 300));
       }
-      if (data.type === 'content_block_delta') {
-        if (typeof data.delta?.thinking === 'string') {
-          thinking += data.delta.thinking;
-          emit({ type: 'thinking', text: data.delta.thinking });
-        } else if (typeof data.delta?.text === 'string') {
-          text += data.delta.text;
-          emit({ type: 'text', text: data.delta.text });
-        }
+      if (data.type === 'content_block_start') {
+        appendBlock(data.content_block);
+      } else if (data.type === 'content_block_delta') {
+        appendBlock(data.delta);
       } else if (Array.isArray(data.content)) {
-        // Some OpenAI-compatible gateways ignore stream:true and return the
-        // regular Anthropic response object instead.
-        for (const block of data.content) {
-          if (typeof block?.thinking === 'string') {
-            thinking += block.thinking;
-            emit({ type: 'thinking', text: block.thinking });
-          } else if (typeof block?.text === 'string') {
-            text += block.text;
-            emit({ type: 'text', text: block.text });
-          }
-        }
+        // Some gateways ignore stream:true and return regular JSON.
+        for (const block of data.content) appendBlock(block);
       } else if (data.type === 'message_stop') {
         return false;
       }
@@ -1632,11 +1636,16 @@ function zraCreateAddon(data) {
 
       async init(requestData) {
         const headers = requestData?.headers || {};
+        // Mirror Zotero.Server's loopback Host check when a Host is supplied.
+        // Direct calls from the local adapter can omit HTTP headers entirely.
+        const invalidHeader = (name, pattern) => {
+          const keys = Object.keys(headers).filter(key => key.toLowerCase() === name);
+          return keys.length > 1 || keys.some(key => typeof headers[key] !== 'string' || !pattern.test(headers[key].trim()));
+        };
         // GM requests can omit Origin or supply the extension's own origin.
         // Neither is proof of ownership. Connect also requires a paired token.
-        const origins = Object.keys(headers).filter(key => key.toLowerCase() === 'origin');
-        if (origins.length > 1 || origins.some(key => typeof headers[key] !== 'string'
-          || !/^(?:chrome|moz|safari-web)-extension:\/\/[a-z0-9.-]+$/i.test(headers[key].trim()))) {
+        if (invalidHeader('host', /^(?:127\.0\.0\.1|\[::1\]|localhost)(?::[0-9]+)?$/i)
+          || invalidHeader('origin', /^(?:chrome|moz|safari-web)-extension:\/\/[a-z0-9.-]+$/i)) {
           return [403, 'application/json', JSON.stringify({ error: 'FORBIDDEN' })];
         }
         const body = requestData?.data || {};
@@ -1715,7 +1724,13 @@ function zraCreateAddon(data) {
     } catch (_) {}
   }
 
+  function destroyPanel(record) {
+    try { record?.panel?.destroy(); }
+    catch (error) { reportPanelError('destroy', error); }
+  }
+
   function mount(props) {
+    if (!alive) return null;
     addDocument(props.doc);
     let record = records.get(props.body);
     if (!record) {
@@ -1725,7 +1740,7 @@ function zraCreateAddon(data) {
       record.refresh = props.refresh;
     }
     if (record.panel && !panelRoot(props.body)) {
-      try { record.panel.destroy(); } catch (_) {}
+      destroyPanel(record);
       record.panel = null;
       record.context = null;
       record.generation += 1;
@@ -1737,6 +1752,7 @@ function zraCreateAddon(data) {
           navigate,
           relay: {
             approvePairing: code => relayStore.approvePairing(code),
+            rejectPairing: code => relayStore.rejectPairing(code),
             enqueueTask: (request) => relayStore.enqueueTask(request),
             cancelTask: (id) => relayStore.cancelTask(id),
             finishPartialTask: (id) => relayStore.finishPartialTask(id),
@@ -1829,24 +1845,24 @@ function zraCreateAddon(data) {
       record.panel.setContext(context);
     }
     if (context && selections.has(context.attachment_key)) record.panel.setSelection(selections.get(context.attachment_key));
-    if (context && focusNext === context.attachment_key) {
-      focusNext = null;
+    if (context && focusNext.get(props.doc) === context.attachment_key) {
+      focusNext.delete(props.doc);
       record.panel.focusQuestion();
     }
   }
 
   function reveal(key, win = Zotero.getMainWindow()) {
     if (!win) throw new Error('请先打开 Zotero 主窗口。');
-    focusNext = key;
+    focusNext.set(win.document, key);
     const inReader = win.Zotero_Tabs?.selectedID !== 'zotero-pane';
     if (inReader && win.ZoteroContextPane) win.ZoteroContextPane.collapsed = false;
     const sidenav = win.document.getElementById(inReader ? 'zotero-context-pane-sidenav' : 'zotero-view-item-sidenav');
     const button = sidenav && Array.from(sidenav.querySelectorAll('[data-pane]')).find((node) => node.dataset.pane === sectionID);
     if (button) button.dispatchEvent(new win.MouseEvent('click', { bubbles: true, button: 0, detail: 1 }));
     for (const record of records.values()) {
-      if (record.panel && record.context?.attachment_key === key) {
+      if (record.body.ownerDocument === win.document && record.panel && record.context?.attachment_key === key) {
         record.panel.setSelection(selections.get(key) || null);
-        focusNext = null;
+        focusNext.delete(win.document);
         record.panel.focusQuestion();
       }
     }
@@ -1881,14 +1897,15 @@ function zraCreateAddon(data) {
     append(button); // Reader requires synchronous append; only the click work is asynchronous.
   };
 
-  const reconnectObserver = { observe: async (_subject, _topic, action) => {
+  const reconnectObserver = { observe: (subject, _topic, action) => {
     if (!alive) return;
     if (action === 'forget-pairings') {
-      relayStore.forgetPairings();
+      const ok = relayStore.forgetPairings();
+      if (subject?.wrappedJSObject) subject.wrappedJSObject.ok = ok;
       return;
     }
     for (const record of records.values()) {
-      record.panel?.destroy();
+      destroyPanel(record);
       record.panel = null;
       record.context = null;
       record.generation += 1;
@@ -1907,6 +1924,7 @@ function zraCreateAddon(data) {
         sidenav: { l10nID: 'zotero-research-pane-sidenav', icon: data.rootURI + 'content/icon.svg' },
         bodyXHTML: '<html:div xmlns:html="http://www.w3.org/1999/xhtml" class="zrp-panel-placeholder" data-zrp-placeholder="true">科研助手正在加载…</html:div>',
         onInit: (props) => {
+          if (!alive) return;
           addDocument(props.doc);
           const record = records.get(props.body) || {
             body: props.body, panel: null, context: null, generation: 0,
@@ -1919,7 +1937,7 @@ function zraCreateAddon(data) {
         onAsyncRender: (props) => renderAsync(props).catch((error) => reportPanelError('onAsyncRender', error)),
         onDestroy: (props) => {
           const { body } = props;
-          records.get(body)?.panel?.destroy();
+          destroyPanel(records.get(body));
           records.delete(body);
         },
       });
@@ -1951,8 +1969,9 @@ function zraCreateAddon(data) {
       if (listener) win.removeEventListener('keydown', listener);
       windowListeners.delete(win);
       for (const [body, record] of records) {
-        if (body.ownerDocument === win.document) { record.panel?.destroy(); records.delete(body); }
+        if (body.ownerDocument === win.document) { destroyPanel(record); records.delete(body); }
       }
+      focusNext.delete(win.document);
       documents.delete(win.document);
     },
     async stop() {
@@ -1960,7 +1979,7 @@ function zraCreateAddon(data) {
       try { delete Zotero.Server.Endpoints[RELAY_ENDPOINT_PATH]; } catch (_) {}
       // Let panels enqueue their last snapshot while the session queues still
       // accept writes and the relay can confirm any already delivered answer.
-      for (const record of records.values()) record.panel?.destroy();
+      for (const record of records.values()) destroyPanel(record);
       records.clear();
       alive = false;
       browserLauncher.destroy();

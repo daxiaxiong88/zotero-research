@@ -231,15 +231,20 @@ def _fixture_status(root: Path, port: int) -> str:
             observed = json.loads(report.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             observed = {}
-        if observed.get("status") == "fixture_failed":
+        if not isinstance(observed, dict) or observed.get("status") == "fixture_failed":
             return "fixture_failed"
         if observed.get("status") == "fixture_ready":
+            expected = observed.get("serverID")
+            if not isinstance(expected, str) or not expected:
+                return "fixture_server_mismatch"
             with contextlib.closing(ZoteroLocalClient(f"http://127.0.0.1:{port}/api/")) as client:
                 server = client.health()
-            expected = observed.get("serverID")
-            if expected and server.read_supported and server.server_id == expected:
-                return "fixture_ready"
-            return "fixture_server_mismatch"
+            # The fixture can finish before the HTTP listener is reachable.
+            # Retry only while offline, never after seeing a different server.
+            if server.reachable:
+                if server.read_supported and server.server_id == expected:
+                    return "fixture_ready"
+                return "fixture_server_mismatch"
         time.sleep(0.5)
     return "fixture_timeout"
 
@@ -273,15 +278,22 @@ def main() -> int:
         native_checks=args.native_checks,
     )
     info = {"root": str(root), "port": port, "status": "prepared"}
-    if args.launch:
-        with contextlib.closing(launch(args.zotero_executable, root, port)) as child:
+    if not args.launch:
+        print(json.dumps(info), flush=True)
+        return 0
+
+    with contextlib.closing(launch(args.zotero_executable, root, port)) as child:
+        ready = False
+        try:
             info["pid"] = child.pid
             print(json.dumps(info), flush=True)
             info["status"] = _fixture_status(root, port)
-            if info["status"] in {"fixture_timeout", "fixture_server_mismatch"}:
+            print(json.dumps(info), flush=True)
+            ready = info["status"] == "fixture_ready"
+        finally:
+            if not ready:
                 child.terminate()
-    print(json.dumps(info), flush=True)
-    return int(args.launch and info["status"] != "fixture_ready")
+    return int(not ready)
 
 
 if __name__ == "__main__":

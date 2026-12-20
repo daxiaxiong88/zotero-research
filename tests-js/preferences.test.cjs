@@ -95,6 +95,54 @@ test('reconnect button refreshes the sidebar through the lifecycle observer', ()
   assert.match(h.fields.get('zra-settings-status').textContent, /已刷新/);
 });
 
+test('forgetting browsers only reports success beside the button after a positive local acknowledgement', t => {
+  const { JSDOM } = require('jsdom');
+  const content = name => fs.readFileSync(path.join(__dirname, '../addon/content', name), 'utf8');
+  const dom = new JSDOM(content('preferences.xhtml'), { contentType: 'application/xhtml+xml', runScripts: 'outside-only' });
+  const { window } = dom;
+  t.after(() => window.close());
+  window.Zotero = { Prefs: { get() { return ''; } } };
+  window.eval(content('preferences.js'));
+  const button = window.document.getElementById('zra-forget-pairings');
+  const status = button.parentNode.querySelector('[role="status"]');
+  assert.ok(status);
+  let calls = 0, result;
+  window.Services = { obs: { notifyObservers(subject, topic, action) {
+    calls++;
+    assert.equal(topic, 'zotero-research:reconnect');
+    assert.equal(action, 'forget-pairings');
+    if (result === 'throw') throw new Error('unavailable');
+    if (result !== undefined) subject.wrappedJSObject.ok = result;
+  } } };
+  window.confirm = () => false;
+  button.click();
+  assert.equal(calls, 0);
+  window.confirm = () => true;
+  for (result of [true, false, undefined, 'throw']) {
+    button.click();
+    assert.match(status.textContent, result === true ? /已取消/ : /失败|未能/);
+    if (result !== true) assert.doesNotMatch(status.textContent, /已取消/);
+  }
+  for (const label of window.document.getElementsByTagNameNS('http://www.w3.org/1999/xhtml', 'label')) {
+    assert.ok(window.document.getElementById(label.getAttribute('for')), label.textContent);
+  }
+});
+
+test('a silently rejected browser mode change rolls back the path and reports failure', () => {
+  const h = preferences();
+  const prefs = h.context.Zotero.Prefs;
+  prefs.set('researchAssistant.browserMode', 'custom');
+  prefs.set('researchAssistant.browserExecutable', 'old.exe');
+  h.mountFragment();
+  h.api.field('zra-browser-mode').value = 'default';
+  h.api.field('zra-browser-executable').value = '';
+  const set = prefs.set.bind(prefs);
+  prefs.set = (name, value) => value === 'default' ? undefined : set(name, value);
+  h.api.saveBrowser();
+  assert.match(h.api.field('zra-browser-status').textContent, /未保存|失败/);
+  assert.equal(prefs.get('researchAssistant.browserExecutable'), 'old.exe');
+});
+
 test('no credential-bearing fields beyond the optional API key', () => {
   const source = fs.readFileSync(
     path.join(__dirname, '..', 'addon', 'content', 'preferences.js'),
@@ -268,6 +316,22 @@ test('API connection tests use the same protocol and normalized endpoint as dire
   assert.equal(calls[1].options.headers.Authorization, 'Bearer test-key');
   assert.match(h.api.field('zra-api-status').textContent, /协议 anthropic/);
   assert.equal(cancelled, 2, 'successful probes cancel/drain their response body');
+});
+
+test('API probes skip SSE metadata but require a model event before an error or end', async () => {
+  const { validAPIResponse } = preferences().context;
+  for (const [protocol, metadata, model] of [
+    ['openai', '{"choices":[],"usage":{}}', '{"choices":[{"delta":{"content":"ok"}}]}'],
+    ['anthropic', '{"type":"metadata"}', '{"type":"message_start"}'],
+  ]) {
+    const probe = body => validAPIResponse(new Response('data: ' + metadata + '\n\n' + body), protocol);
+    const event = 'data: ' + model + '\n\n';
+    assert.equal(await probe(event), true, protocol);
+    assert.equal(await probe(''), false);
+    assert.equal(await probe('data: [DONE]\n\n' + event), false);
+    assert.equal(await probe('data: {"type":"error"}\n\n' + event), false);
+    assert.equal(await probe('event: error\r\ndata: {"message":"denied"}\r\n\r\n' + event), false);
+  }
 });
 
 test('keyless connection tests preserve versioned routes and infer the protocol from the path', async () => {

@@ -110,14 +110,16 @@ def test_smoke_launch_strips_real_assistant_configuration(
     assert environment["ZRM_STATE_DIRECTORY"] == str(tmp_path / "assistant-state")
 
 
-def test_failed_smoke_report_returns_nonzero_status(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("report", ['{"status":"fixture_failed"}', "null"])
+def test_failed_smoke_report_terminates_the_launch_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, report: str
 ) -> None:
-    (tmp_path / "fixture-report.json").write_text('{"status":"fixture_failed"}', encoding="utf-8")
+    (tmp_path / "fixture-report.json").write_text(report, encoding="utf-8")
     monkeypatch.setattr(
         prepare_zotero_smoke, "prepare", lambda *_args, **_kwargs: (tmp_path, 23120)
     )
-    monkeypatch.setattr(prepare_zotero_smoke, "launch", lambda *_args: Mock(pid=123))
+    child = Mock(pid=123)
+    monkeypatch.setattr(prepare_zotero_smoke, "launch", lambda *_args: child)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -131,6 +133,24 @@ def test_failed_smoke_report_returns_nonzero_status(
         ],
     )
     assert prepare_zotero_smoke.main() == 1
+    child.terminate.assert_called_once()
+    child.close.assert_called_once()
+
+
+def test_smoke_terminates_the_launch_tree_on_report_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    child = Mock(pid=123)
+    monkeypatch.setattr(prepare_zotero_smoke, "prepare", Mock(return_value=(tmp_path, 23120)))
+    monkeypatch.setattr(prepare_zotero_smoke, "launch", Mock(return_value=child))
+    monkeypatch.setattr(
+        prepare_zotero_smoke, "_fixture_status", Mock(side_effect=KeyboardInterrupt)
+    )
+    monkeypatch.setattr(sys, "argv", ["smoke", "--xpi", "unused.xpi", "--launch"])
+    with pytest.raises(KeyboardInterrupt):
+        prepare_zotero_smoke.main()
+    child.terminate.assert_called_once()
+    child.close.assert_called_once()
 
 
 def test_launch_refuses_a_port_taken_after_preparation(
@@ -160,7 +180,7 @@ def test_smoke_ready_requires_the_fixture_server_on_the_announced_port(
     )
     health = Mock(
         return_value=SimpleNamespace(
-            server_id="synthetic" if matches else "other", read_supported=True
+            server_id="synthetic" if matches else "other", read_supported=True, reachable=True
         )
     )
     monkeypatch.setattr(ZoteroLocalClient, "health", health)
@@ -176,6 +196,26 @@ def test_smoke_ready_requires_the_fixture_server_on_the_announced_port(
         child.terminate.assert_not_called()
     else:
         child.terminate.assert_called_once()
+
+
+@pytest.mark.parametrize("recovers", [False, True])
+def test_smoke_retries_unreachable_api_only_until_the_original_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recovers: bool
+) -> None:
+    from zotero_research_mcp.models import ZoteroStatus
+
+    (tmp_path / "fixture-report.json").write_text(
+        '{"status":"fixture_ready","serverID":"synthetic"}', encoding="utf-8"
+    )
+    unavailable = ZoteroStatus(reachable=False)
+    ready = ZoteroStatus(reachable=True, read_supported=True, server_id="synthetic")
+    health = Mock(side_effect=[unavailable, ready if recovers else unavailable])
+    monkeypatch.setattr(prepare_zotero_smoke.ZoteroLocalClient, "health", health)
+    clock = SimpleNamespace(monotonic=Mock(side_effect=[0, 0, 89, 91]), sleep=Mock())
+    monkeypatch.setattr(prepare_zotero_smoke, "time", clock)
+    status = prepare_zotero_smoke._fixture_status(tmp_path, 23120)
+    assert status == ("fixture_ready" if recovers else "fixture_timeout")
+    assert health.call_count == 2
 
 
 def test_smoke_timeout_terminates_the_launch_tree_after_the_launcher_exits(

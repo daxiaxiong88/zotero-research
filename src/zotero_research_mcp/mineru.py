@@ -34,6 +34,11 @@ class MinerUParserError(PdfExtractionError):
     """Raised when the local MinerU process or its structured output is unusable."""
 
 
+def _is_blank_model_path(value: object) -> bool:
+    # Path("") and Path(".") are indistinguishable. Require an explicit directory.
+    return isinstance(value, (str, Path)) and (not str(value).strip() or not Path(value).parts)
+
+
 class MinerUParser:
     """Run a fixed, offline MinerU pipeline command and return page text."""
 
@@ -50,7 +55,7 @@ class MinerUParser:
         if isinstance(executable, Path):
             executable_value = str(executable)
         elif isinstance(executable, str) and executable.strip():
-            executable_value = executable
+            executable_value = executable.strip()
         else:
             raise ValueError("MinerU executable must be a non-empty executable name or path")
 
@@ -64,7 +69,7 @@ class MinerUParser:
         self._executable = executable_value
         self._model_path = (
             Path(model_path).expanduser().resolve()
-            if model_path is not None and str(model_path).strip()
+            if model_path is not None and not _is_blank_model_path(model_path)
             else None
         )
         self._timeout_seconds = timeout_seconds
@@ -251,25 +256,35 @@ def _run_cli(command: list[str], *, cwd: Path, env: dict[str, str], timeout: flo
         start_new_session=True,
     )
     try:
-        if sys.platform != "linux":
+        # Some POSIX builds lack waitid or WNOWAIT. A plain wait reaps the
+        # leader, so we must never signal its possibly reused group ID afterward.
+        if not all(
+            hasattr(os, name) for name in ("waitid", "P_PID", "WEXITED", "WNOWAIT", "WNOHANG")
+        ):
             return process.wait(timeout=timeout)
 
         # Keep the exited session leader waitable so its PID cannot be reused
         # for another process group while we stop any remaining workers.
         deadline = time.monotonic() + timeout
         flags = os.WEXITED | os.WNOWAIT | os.WNOHANG
-        while os.waitid(os.P_PID, process.pid, flags) is None:
+        while True:
+            try:
+                status = os.waitid(os.P_PID, process.pid, flags)
+            except (OSError, NotImplementedError):
+                # Already reaped (ECHILD), or the kernel lacks these wait flags.
+                status = None
+                break
+            if status is not None:
+                break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise subprocess.TimeoutExpired(command, timeout)
             time.sleep(min(remaining, 0.05))
-    except ChildProcessError:
-        # Already reaped (e.g. SIGCHLD ignored). The group ID is no longer safe.
-        return process.wait(timeout=timeout)
+        if status is None or status.si_pid != process.pid:
+            return process.wait(timeout=max(0, deadline - time.monotonic()))
     except BaseException as exc:
-        # The session leader's PID is the private group ID. Signal it before
-        # reaping the leader, while that ID cannot be reused for a new group.
-        if process.returncode is None:
+        # A timeout or interrupt can race an exit or an external reaper.
+        if process.poll() is None:
             try:
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:

@@ -182,6 +182,7 @@
       options.onStar?.(entry.id, entry.starred);
     }
     function cancelPress() { view.clearTimeout(pressTimer); pressTimer = null; }
+    function abandonPress() { cancelPress(); suppressed = null; }
     function jump(entry) {
       if (!entry.target?.isConnected) { return; }
       const top = Math.max(0, entry.target.getBoundingClientRect().top - topEdge() + scrollRoot.scrollTop);
@@ -209,7 +210,10 @@
       const index = entries.findIndex(entry => entry.id === dot.getAttribute('data-entry-id'));
       if (index < 0) { return; }
       if (event.key === 'Enter' || event.key === ' ') { suppressed = null; }
-      if (event.key.toLowerCase() === 's') { event.preventDefault(); star(entries[index]); }
+      if (event.key.toLowerCase() === 's' && !event.ctrlKey && !event.metaKey && !event.altKey
+        && !event.repeat && !event.isComposing) {
+        event.preventDefault(); star(entries[index]);
+      }
       const step = event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : 0;
       if (step) { event.preventDefault(); nodes.get(entries[Math.max(0, Math.min(entries.length - 1, index + step))].id)?.focus(); }
       if (event.key === 'Escape') { hidePreview(); }
@@ -218,7 +222,7 @@
       if (event.button !== 0) { return; }
       const id = event.target.closest('[data-entry-id]')?.getAttribute('data-entry-id');
       const entry = entries.find(value => value.id === id);
-      suppressed = null; cancelPress();
+      abandonPress();
       if (entry) {
         pressTimer = view.setTimeout(() => {
           const current = entries.find(value => value.id === id);
@@ -230,7 +234,7 @@
       }
     });
     listen(markers, 'pointerup', cancelPress);
-    listen(markers, 'pointercancel', () => { cancelPress(); suppressed = null; });
+    listen(markers, 'pointercancel', abandonPress);
     listen(track, 'scroll', () => { cancelPress(); hidePreview(); }, { passive: true });
     listen(doc, 'scroll', schedulePosition, { capture: true, passive: true });
     listen(view, 'resize', () => { hidePreview(); schedulePosition(); });
@@ -266,7 +270,10 @@
           if (!dot) {
             dot = create('button', { type: 'button', 'data-entry-id': entry.id });
             dot.appendChild(create('span', { class: 'tick', 'aria-hidden': 'true' }));
-            dot.addEventListener('pointerleave', cancelPress);
+            dot.addEventListener('pointerleave', event => {
+              // Touch sends pointerleave between pointerup and its synthetic click.
+              if (event.pointerType !== 'touch' || event.buttons) { abandonPress(); }
+            });
             for (const event of ['mouseenter', 'focus']) {
               dot.addEventListener(event, () => {
                 const current = entries.find(value => value.id === entry.id);

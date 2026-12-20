@@ -52,6 +52,10 @@ async function openDeepSeekFixture(context, url) {
     window.unsafeWindow = window;
     window.fetch = async () => new Response(new ReadableStream({
       async start(controller) {
+        if (window.failBeforeSubmit) {
+          controller.error(new Error('connection lost before send'));
+          return;
+        }
         if (window.breakStream) {
           controller.enqueue(new TextEncoder().encode('data: {"v":[{"type":"RESPONSE","content":"已收到的半段"}]}\n\n'));
           setTimeout(() => controller.error(new Error('fixture connection lost')), 400);
@@ -106,6 +110,36 @@ async function openDeepSeekFixture(context, url) {
   const input = sidebar.locator('[data-testid="webai-chat-input"]');
   return { web, sidebar, errors, input };
 }
+
+test('transport failure while filling releases the sidebar and the next question succeeds', async ({ context }) => {
+  const { web, sidebar, input, errors } = await openDeepSeekFixture(context, 'https://chat.deepseek.com/a/chat/s/first');
+  await web.evaluate(() => {
+    window.failBeforeSubmit = true;
+    window.rejectDraft = event => {
+      if (!event.target.value) return;
+      event.target.value = '';
+      void fetch('/api/v0/chat/completion', { method: 'POST' });
+    };
+    document.querySelector('textarea').addEventListener('input', rejectDraft);
+  });
+  await input.fill('在准备阶段中断');
+  await input.press('Enter');
+  await expect(sidebar.locator('.zrp-message-assistant').last()).toContainText('传输中断', { timeout: 12000 });
+  await expect(sidebar.getByTestId('webai-chat-send')).toBeEnabled();
+  expect(await web.evaluate(() => sends)).toBe(0);
+  await web.evaluate(() => {
+    document.querySelector('textarea').removeEventListener('input', rejectDraft);
+    window.failBeforeSubmit = false;
+  });
+  await input.fill('新的提问');
+  await input.press('Enter');
+  await expect(sidebar.locator('.zrp-message-assistant').last()).toContainText('最后一段不能遗漏', { timeout: 12000 });
+  await expect(sidebar.getByTestId('webai-chat-send')).toBeEnabled();
+  expect(await sidebar.evaluate(() => events.filter(event => event.type === 'answer').length)).toBe(2);
+  expect(await web.evaluate(() => sends)).toBe(1);
+  expect(errors).toEqual([]);
+  await sidebar.evaluate(() => { panel.destroy(); store.destroy(); });
+});
 
 test('DeepSeek multiple fragments reach the sidebar verbatim and translation follows an in-page switch', async ({ context }) => {
   const { web, sidebar, errors, input } = await openDeepSeekFixture(context, 'https://chat.deepseek.com/a/chat/s/first');

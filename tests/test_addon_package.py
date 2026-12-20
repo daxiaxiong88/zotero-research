@@ -433,8 +433,12 @@ def test_build_addon_rejects_junctions(tmp_path: Path, at_root: bool) -> None:
     ("filename", "value"),
     [
         ("bootstrap.js", "sk-proj-" + "aB34" * 10),
+        ("bootstrap.js", "sk-or-v1-" + "ab34" * 16),
+        ("content/native.js", "AIza" + "aB3_-" * 7),
         ("content/relay.js", "ghp_" + "Ab12" * 9),
+        ("content/relay.js", "github_pat_" + "Ab" * 11 + "_" + "x" * 59),
         ("content/panel.js", "AKIA" + "AB12" * 4),
+        ("content/panel.js", "ASIA" + "AB12" * 4),
         ("content/preferences.js", "xoxb-123456789-123456789-" + "Ab12" * 6),
         ("prefs.js", "local-key-without-known-prefix"),
     ],
@@ -860,6 +864,31 @@ def test_failed_rollback_promotion_restores_both_artifact_sets(
     assert {path: path.read_bytes() for path in output.parent.iterdir()} == before
 
 
+def test_cli_restores_remaining_files_and_reports_both_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    addon_dir, output = _valid_inputs(tmp_path)
+    _write_release_package(output, "0.9.9")
+    # Force promotion to fail after all three current artifacts were replaced.
+    output.with_name(PREVIOUS_STABLE_NAME).mkdir()
+    checksum = output.with_name(output.name + ".sha256")
+    original_checksum = checksum.read_bytes()
+    write = packager._write_bytes_atomically
+
+    def fail_xpi_restore(path: Path, payload: bytes) -> None:
+        if path == output:
+            raise PermissionError("private diagnostic")
+        write(path, payload)
+
+    monkeypatch.setattr(packager, "_write_bytes_atomically", fail_xpi_restore)
+    with pytest.raises(SystemExit):
+        main(["--addon-dir", str(addon_dir), "--output", str(output)])
+    assert checksum.read_bytes() == original_checksum
+    errors = capsys.readouterr().err
+    assert "regular file" in errors and f"Failed to restore {output}" in errors
+    assert "private diagnostic" not in errors
+
+
 @pytest.mark.parametrize(
     "changes",
     [
@@ -874,6 +903,7 @@ def test_failed_rollback_promotion_restores_both_artifact_sets(
         {"zotero_overrides": {"strict_max_version": "11.*"}},
         {"zotero_overrides": {"update_url": ""}},
         {"payload_marker": "\nconst key = 'sk-" + "Ab12" * 10 + "';"},
+        {"payload_marker": "\nconst key = 'sk-or-v1-" + "abc1" * 16 + "';"},
     ],
 )
 def test_build_addon_skips_unsafe_rollback_in_favor_of_valid_package(

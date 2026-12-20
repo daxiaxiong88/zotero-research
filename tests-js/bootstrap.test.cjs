@@ -37,7 +37,10 @@ function runtime(windows = []) {
       else if (url.endsWith('relay.js')) { vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'addon', 'content', 'relay.js'), 'utf8'), context); sandbox.ZoteroResearchRelay = context.ZoteroResearchRelay; }
       else vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'addon', url.replace('test:///', '')), 'utf8'), context);
     } },
-    obs: { addObserver: (fn, topic) => events.push(['observe', topic]), removeObserver: (fn, topic) => events.push(['unobserve', topic]) },
+    obs: {
+      addObserver(fn, topic) { registrations.observer = fn; events.push(['observe', topic]); },
+      removeObserver: (fn, topic) => events.push(['unobserve', topic]),
+    },
     uuid: { generateUUID: () => ({ toString: () => 'random-test-token' }) },
   };
   const context = vm.createContext(sandbox);
@@ -379,13 +382,14 @@ test('session storage preserves thread, provenance and interruption flags but ne
   assert.doesNotMatch(JSON.stringify(data), /sensitive bytes/);
 });
 
-test('relay pairs only through the local sidebar, filters origins and stores a digest', async () => {
+test('relay pairs only through the local sidebar, filters origins and stores a digest', async t => {
   const h = runtime();
   const prefs = new Map();
   h.context.Zotero.Prefs = { get: k => prefs.get(k), set: (k, v) => prefs.set(k, v) };
   h.context.zraHash = token => require('node:crypto').createHash('sha256').update(token).digest('hex');
   h.context.Services.uuid = { generateUUID: () => '{cafebabe-1234-abcd-abcd-0123456789ab}' };
   await h.context.startup({ id: 'zotero-research@local.invalid', rootURI: 'test:///' }, 3);
+  t.after(() => h.context.shutdown({}, 4));
   const adapter = mountMineruAdapter(h);
   const endpoint = new h.context.Zotero.Server.Endpoints['/zotero-research/relay']();
   const data = { action: 'connect', pairingToken: 'a'.repeat(64), sessionSecret: 's'.repeat(64), ai: 'Gemini' };
@@ -398,7 +402,39 @@ test('relay pairs only through the local sidebar, filters origins and stores a d
   assert.equal(adapter.relay.approvePairing(challenge.code), true);
   assert.doesNotMatch(JSON.stringify([...prefs]), /aaaaaaaaaa|ssssssssss/);
   assert.equal((await connect()).status, 'connected');
-  await h.context.shutdown({}, 4);
+  const other = { ...data, pairingToken: 'b'.repeat(64) };
+  const attempt = async () => JSON.parse((await endpoint.init({ data: other }))[2]);
+  assert.equal(adapter.relay.rejectPairing((await attempt()).code), true);
+  assert.deepEqual(await attempt(), { error: 'PAIRING_REJECTED' });
+  assert.equal(adapter.relay.state().connected, true);
+  const forget = () => {
+    const result = {};
+    h.registrations.observer.observe({ wrappedJSObject: result }, 'zotero-research:reconnect', 'forget-pairings');
+    return result.ok;
+  };
+  const write = h.context.Zotero.Prefs.set;
+  h.context.Zotero.Prefs.set = () => {};
+  assert.equal(forget(), false);
+  assert.equal(adapter.relay.state().connected, false);
+  assert.equal((await connect()).error, 'PAIRING_REQUIRED');
+  h.context.Zotero.Prefs.set = write;
+  assert.equal(forget(), true);
+  assert.equal(prefs.get('researchAssistant.pairedBrowsers'), '[]');
+});
+
+test('relay accepts absent and Zotero loopback Host headers but refuses ambiguous or external ones', async t => {
+  const h = runtime();
+  await h.context.startup({ id: 'zotero-research@local.invalid', rootURI: 'test:///' }, 3);
+  t.after(() => h.context.shutdown({}, 4));
+  const endpoint = new h.context.Zotero.Server.Endpoints['/zotero-research/relay']();
+  const status = async headers => (await endpoint.init({ headers, data: { action: 'poll' } }))[0];
+  for (const headers of [{}, { Host: '127.0.0.1:23119' }, { host: '[::1]:23120' }, { HOST: 'LOCALHOST' }]) {
+    assert.equal(await status(headers), 200);
+  }
+  for (const headers of [{ host: 'localhost.test:23119' }, { Host: '127.0.0.1@elsewhere' },
+    { host: 'localhost', HOST: '127.0.0.1' }, { Host: ['localhost'] }, { Host: '' }]) {
+    assert.equal(await status(headers), 403);
+  }
 });
 
 test('session storage migrates legacy evidence into sourceContext before compacting it', async () => {
@@ -659,6 +695,16 @@ test('shutdown accepts the last synchronous panel snapshot before closing the se
   assert.equal(snapshot.messages[1].content, 'Latest fragment');
   assert.equal(snapshot.messages[1].incomplete, true);
   assert.equal(await adapter.saveChatSession('STOP002', { messages: [] }), false);
+});
+
+test('one broken panel cannot interrupt shutdown or allow a late mount', async () => {
+  const fixture = sessionHarness({ onPanelDestroy() { throw new Error('broken panel'); } });
+  const adapter = await fixture.start();
+  const { h } = fixture;
+  await h.context.shutdown({}, 4);
+  assert.ok(h.events.some(([type]) => type === 'unobserve'));
+  assert.throws(() => adapter.relay.enqueueTask({ messages: [{ text: 'q' }] }), /关闭/);
+  assert.equal(mountMineruAdapter(h), undefined);
 });
 
 test('shutdown waits for an in-flight session write without polling', async () => {
@@ -1179,6 +1225,19 @@ test('reveal consumes focus once and tolerates a missing panel during remount', 
   h.context.ZoteroResearchPanel.mount = () => { throw new Error('remount failed'); };
   h.section.onRender(h.props);
   assert.doesNotThrow(h.shortcut);
+});
+
+test('a shortcut focuses the requested reader window, including when its render is still pending', async t => {
+  const h = await readerFixture(t);
+  const doc = { ...h.props.doc };
+  const other = { ...h.props, doc, body: { ...h.props.body, ownerDocument: doc } };
+  h.section.onRender(other);
+  h.shortcut();
+  await h.section.onAsyncRender(other);
+  await h.section.onAsyncRender(h.props);
+  assert.deepEqual(h.panels.map(panel => panel.focused), [1, 0]);
+  h.shortcut();
+  assert.deepEqual(h.panels.map(panel => panel.focused), [2, 0]);
 });
 
 test('window and shortcut callbacks tolerate a missing tab or a just-removed attachment', async t => {

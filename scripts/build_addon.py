@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-PACKAGE_VERSION = "0.11.0"
+PACKAGE_VERSION = "0.11.1"
 EXPECTED_ADDON_ID = "zotero-research@local.invalid"
 EXPECTED_ZOTERO_MIN_VERSION = "10.0"
 EXPECTED_ZOTERO_MAX_VERSION = "10.0.*"
@@ -73,8 +73,9 @@ _SENSITIVE_NAMES = frozenset(
 )
 # Match credential shapes, not identifiers, "sk-..." UI hints or "task-..." IDs.
 _SECRET_LITERAL = re.compile(
-    rb"(?<![A-Za-z0-9_])(?:AKIA[A-Z0-9]{16}|ghp_[A-Za-z0-9]{36}"
-    rb"|sk-(?:[A-Za-z0-9]{20,}|(?:proj-|svcacct-|ant-)[A-Za-z0-9_-]{20,})"
+    rb"(?<![A-Za-z0-9_])(?:(?:AKIA|ASIA)[A-Z0-9]{16}|AIza[A-Za-z0-9_-]{35}"
+    rb"|ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{82}"
+    rb"|sk-(?:[A-Za-z0-9]{20,}|(?:proj-|svcacct-|ant-|or-v1-)[A-Za-z0-9_-]{20,})"
     rb"|xoxb-\d+-\d+-[A-Za-z0-9]{16,})(?![A-Za-z0-9_])"
     rb"|-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----"
 )
@@ -150,8 +151,8 @@ def build_addon(
         replaced[manifest_path] = original_artifacts[manifest_path]
         if candidate is not None:
             _promote_previous_release(output_path, candidate)
-    except Exception:
-        _restore_artifacts(replaced)
+    except Exception as exc:
+        _restore_artifacts(replaced, exc)
         raise
     return PackageResult(
         xpi_path=output_path,
@@ -505,8 +506,8 @@ def _replace_artifacts_with_restore(artifacts: dict[Path, bytes]) -> None:
         for target, temporary_path in temporary_paths:
             os.replace(temporary_path, target)
             replaced[target] = original_artifacts[target]
-    except Exception:
-        _restore_artifacts(replaced)
+    except Exception as exc:
+        _restore_artifacts(replaced, exc)
         raise
     finally:
         for _target, temporary_path in temporary_paths:
@@ -536,12 +537,16 @@ def _write_bytes_atomically(path: Path, payload: bytes) -> None:
         temporary_path.unlink(missing_ok=True)
 
 
-def _restore_artifacts(snapshot: dict[Path, bytes | None]) -> None:
+def _restore_artifacts(snapshot: dict[Path, bytes | None], cause: Exception) -> None:
     for path, payload in snapshot.items():
-        if payload is None:
-            path.unlink(missing_ok=True)
-        else:
-            _write_bytes_atomically(path, payload)
+        try:
+            if payload is None:
+                path.unlink(missing_ok=True)
+            else:
+                _write_bytes_atomically(path, payload)
+        except Exception as exc:
+            # One locked file must not prevent restoring the other artifacts.
+            cause.add_note(f"Failed to restore {path} ({type(exc).__name__})")
 
 
 def _write_xpi_atomically(output: Path, files: dict[str, bytes]) -> None:
@@ -608,7 +613,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             output=arguments.output,
         )
     except PackageError as exc:
-        parser.error(str(exc))
+        parser.error("\n".join([str(exc), *getattr(exc, "__notes__", ())]))
     print(f"Created {result.xpi_path}")
     print(f"SHA-256 {result.sha256_path}")
     print(f"Manifest {result.manifest_path}")

@@ -12,6 +12,7 @@
   // failure) must not wedge the sidebar's pending state forever.
   const STALE_CLAIM_MS = 90000;
   const LATE_RECOVERY_MS = 20 * 60 * 1000;
+  const PAIRING_WINDOW_MS = 120000;
 
   // Store only allowlisted HTTPS conversation paths, never tokens or query strings.
   // The bootstrap scope on older hosts doesn't necessarily expose window.URL.
@@ -156,14 +157,27 @@
     let destroyed = false;
     const pairing = options?.pairing;
     let pendingPairing = null;
+    const rejectedPairings = new Map();
+    let ignoreSavedPairings = false;
 
     // Only the local panel can confirm a challenge. The public comparison
     // code is unrelated to the credential retained by the userscript.
     function trustedBrowsers() {
+      if (ignoreSavedPairings) return [];
       try {
         const list = JSON.parse(pairing.read() || '[]');
         return Array.isArray(list) ? list.filter(value => typeof value === 'string').slice(-8) : [];
       } catch (_) { return []; }
+    }
+
+    function saveTrustedBrowsers(digests) {
+      const value = JSON.stringify(digests.slice(-8));
+      try {
+        // An unreadable preference must not count as a verified empty list.
+        if (pairing.write(value) === false || pairing.read() !== value) return false;
+        ignoreSavedPairings = false;
+        return true;
+      } catch (_) { return false; }
     }
 
     function clearPairing() {
@@ -179,34 +193,51 @@
         return { error: '请更新篡改猴中的网页 AI 中继脚本并刷新网页，首次连接需要配对。' };
       }
       const digest = pairing.hash(token);
+      if (rejectedPairings.get(digest) > now()) return { error: 'PAIRING_REJECTED' };
       if (trustedBrowsers().includes(digest)) return null;
       if (pendingPairing && pendingPairing.expiresAt <= now()) clearPairing();
       if (!pendingPairing) {
-        pendingPairing = { digest, code: pairing.code(), expiresAt: now() + 120000,
-          timer: schedule(clearPairing, 120000) };
+        pendingPairing = { digest, code: pairing.code(), expiresAt: now() + PAIRING_WINDOW_MS,
+          timer: schedule(clearPairing, PAIRING_WINDOW_MS) };
         notify({ type: 'pairing' });
       }
       if (pendingPairing.digest !== digest) return { error: 'PAIRING_BUSY' };
       return { error: 'PAIRING_REQUIRED', code: pendingPairing.code };
     }
 
+    function matchesPairing(code) {
+      return !destroyed && pendingPairing && pendingPairing.code === code && pendingPairing.expiresAt > now();
+    }
+
     function approvePairing(code) {
-      if (destroyed || !pendingPairing || pendingPairing.code !== code || pendingPairing.expiresAt <= now()) return false;
-      const digest = pendingPairing.digest;
-      try {
-        pairing.write(JSON.stringify([...trustedBrowsers(), digest].slice(-8)));
-        if (!trustedBrowsers().includes(digest)) return false;
-      } catch (_) { return false; }
+      if (!matchesPairing(code) || !saveTrustedBrowsers([...trustedBrowsers(), pendingPairing.digest])) return false;
+      clearPairing();
+      return true;
+    }
+
+    function rejectPairing(code) {
+      if (!matchesPairing(code)) return false;
+      // Only a local refusal enters this short-lived list. A retry must not
+      // take the slot back before another browser gets to display its code.
+      const time = now();
+      for (const [digest, until] of rejectedPairings) {
+        if (until <= time) rejectedPairings.delete(digest);
+      }
+      rejectedPairings.set(pendingPairing.digest, time + PAIRING_WINDOW_MS);
       clearPairing();
       return true;
     }
 
     function forgetPairings() {
-      if (!pairing || destroyed) return;
-      pairing.write('[]');
+      if (!pairing || destroyed) return false;
+      // Revoke locally even if the profile is read-only. A subsequent approval
+      // must not copy the old list back into the preference.
+      ignoreSavedPairings = true;
+      const saved = saveTrustedBrowsers([]);
       clearPairing();
       if (session) disconnect({ sessionSecret: session.secret });
       for (const id of [...queue]) cancelTask(id);
+      return saved;
     }
 
     function armWatchdog() {
@@ -292,9 +323,13 @@
       notify({ type: 'session', connected: true, ai: session.ai, url });
     }
 
-    function sessionUrl(ai, value) {
+    function boundedUrl(value) {
       const url = String(value || '').split(/[?#]/, 1)[0];
-      if (url.length > 500) return '';
+      return url.length <= 500 ? url : '';
+    }
+
+    function sessionUrl(ai, value) {
+      const url = boundedUrl(value);
       return conversationRoute(ai.toLowerCase().replace(/[^a-z]/g, ''), url)?.url || url;
     }
 
@@ -465,7 +500,7 @@
         if (sequenceNumber <= (task.lastUpdateSequence || 0)) return { ok: true, duplicate: true };
       }
       if (task.route && (!task.complete || canRecover(task)) && !payload.failed && payload.url) {
-        const next = conversationRoute(task.meta.provider, payload.url);
+        const next = conversationRoute(task.meta.provider, boundedUrl(payload.url));
         if (!next || (task.route.url !== next.url && !(task.route.fresh && !next.fresh && payload.sent))) {
           failTask(task.id, '网页已切换对话，已停止接收。请切回本文后重试。');
           return { error: 'TASK_CLOSED', complete: true };
@@ -484,13 +519,11 @@
         task.text = snapshot;
         if (payload.isDone) {
           task.done = true;
-          task.completionReason = 'delivered';
-          task.error = String(payload.failed || '').slice(0, 300);
-          task.completedAt = now();
+          closeTask(task, 'delivered', String(payload.failed || '').slice(0, 300));
+        } else {
+          // Partial recovery replaces the bubble but retains its incomplete notice.
+          notify(terminalAnswer(task));
         }
-        // Replace the existing bubble without re-locking the input or
-        // restarting the task. Partial recovery retains its incomplete notice.
-        notify(terminalAnswer(task));
         return { ok: true, recovered: true };
       }
       if (sequenceNumber !== undefined) task.lastUpdateSequence = sequenceNumber;
@@ -499,20 +532,14 @@
       task.notice = String((payload && payload.notice) || '').slice(0, 300);
       task.done = Boolean(payload && payload.isDone);
       if (task.done) {
-        task.complete = true;
-        task.completionReason = 'delivered';
-        task.messages = [];
-        removeQueued(task.id);
-        task.completedAt = now();
-        task.error = String((payload && payload.failed) || '').slice(0, 300);
-        notify(terminalAnswer(task));
+        closeTask(task, 'delivered', String(payload.failed || '').slice(0, 300));
       } else {
         notify({
           type: 'progress', id: task.id, text: task.text,
           notice: task.notice, meta: task.meta,
         });
+        armWatchdog();
       }
-      armWatchdog();
       return { ok: true };
     }
 
@@ -523,6 +550,7 @@
       if (error) return error;
       const task = tasks.get(payload.id);
       if (!task || task.claimedSession !== payload.sessionSecret) return { error: 'UNKNOWN_TASK' };
+      if (task.complete && !canRecover(task)) return { ok: true, complete: true };
       if (!task.domWakeWait) {
         task.domWakeWait = new Promise(resolve => {
           const timer = schedule(resolve, 2000);
@@ -611,6 +639,7 @@
     }
 
     function closeTask(task, reason, error) {
+      task.stopWake?.();
       task.complete = true;
       task.completionReason = reason;
       task.messages = [];
@@ -636,6 +665,7 @@
       const task = tasks.get(id);
       if (!task) return;
       if (task.complete) {
+        task.stopWake?.();
         if (task.completionReason === 'timeout' && reason !== 'timeout') task.completionReason = reason;
         return;
       }
@@ -656,10 +686,10 @@
       if (destroyed) return;
       destroyed = true;
       clearPairing();
+      rejectedPairings.clear();
       session = null;
       releaseWaiters({ error: 'SESSION_EXPIRED' });
       for (const task of tasks.values()) {
-        task.stopWake?.();
         failTask(task.id, '中继已关闭，请重新连接。');
       }
       queue.length = 0;
@@ -682,7 +712,7 @@
     }
 
     return {
-      connect, disconnect, poll, update, domWake, approvePairing, forgetPairings,
+      connect, disconnect, poll, update, domWake, approvePairing, rejectPairing, forgetPairings,
       enqueueTask, failTask, cancelTask, completedAnswer, finishPartialTask, subscribe, state, checkConversation, prune, destroy,
       _tasks: tasks, _queue: queue, _pollWaiters: pollWaiters,
     };

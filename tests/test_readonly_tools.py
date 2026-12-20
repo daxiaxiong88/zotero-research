@@ -80,6 +80,22 @@ def test_local_windows_attachment_paths(tmp_path: Path, prefix: str) -> None:
     assert result.samefile(path)
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows extended drive paths")
+@pytest.mark.parametrize("relative", [r"linked\..", ".", "linked/.."])
+def test_extended_windows_paths_reject_dot_segments_before_access(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relative: str
+) -> None:
+    location = f"\\\\?\\{tmp_path}\\{relative}\\paper.pdf"
+
+    def unexpected_access(path: Path) -> None:
+        raise AssertionError("must not substitute a lexically normalized attachment")
+
+    with monkeypatch.context() as patch, pytest.raises(ValueError):
+        patch.setattr(Path, "lstat", unexpected_access)
+        patch.setattr(Path, "resolve", unexpected_access)
+        ZoteroLocalClient._local_pdf_path(location)
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows drive types")
 @pytest.mark.parametrize("location", [r"Z:\paper.pdf", r"\\?\Z:\paper.pdf", "file:///Z:/paper.pdf"])
 @pytest.mark.parametrize("drive_type", [4, 0, 1], ids=["remote", "unknown", "missing"])
@@ -135,8 +151,11 @@ def test_resolved_network_attachment_is_rejected(
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows reparse points")
-@pytest.mark.parametrize("target", [r"\\?\UNC\remote.example\share", r"\\?\Z:\share"])
-def test_remote_directory_link_is_rejected_before_windows_follows_it(
+@pytest.mark.parametrize(
+    "target",
+    [r"\\?\UNC\remote.example\share", r"\\?\Z:\share", r"\\?\C:\linked\..", r"\\?\C:\."],
+)
+def test_unsafe_directory_link_is_rejected_before_windows_follows_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
 ) -> None:
     import ctypes
@@ -159,7 +178,7 @@ def test_remote_directory_link_is_rejected_before_windows_follows_it(
             ctypes.windll.kernel32, "GetDriveTypeW", lambda root: 4 if root == "Z:\\" else 3
         )
         patch.setattr(Path, "lstat", inspect)
-        patch.setattr(Path, "readlink", lambda path: Path(target))
+        patch.setattr(os, "readlink", lambda path: target)
         patch.setattr(Path, "resolve", unexpected_resolution)
         ZoteroLocalClient._local_pdf_path(location)
 

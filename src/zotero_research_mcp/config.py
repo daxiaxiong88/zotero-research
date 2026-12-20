@@ -7,7 +7,7 @@ from pathlib import Path
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from .mineru import MinerUParser
+from .mineru import MinerUParser, _is_blank_model_path
 from .pdf import PdfExtractor
 from .service import ResearchService
 from .zotero import DEFAULT_LOCAL_API_URL, ZoteroLocalClient
@@ -30,8 +30,7 @@ class Settings(BaseSettings):
     @field_validator('mineru_model_path', mode='before')
     @classmethod
     def _empty_model_path(cls, value: object) -> object:
-        # Path('') becomes the current directory, implicitly enabling heavy parsing.
-        return None if isinstance(value, str) and not value.strip() else value
+        return None if _is_blank_model_path(value) else value
 
 
 def build_service(settings: Settings | None = None) -> ResearchService:

@@ -208,6 +208,7 @@
       },
     };
     var destroyed = false;
+    var paperGeneration = 0;
     var contextGeneration = 0;
     var cleanups = [];
     // Completed messages render once (markdown + KaTeX are expensive); their
@@ -373,7 +374,7 @@
 
     function answerParts(message) {
       // A separate reasoning field (even if empty) makes literal tags ordinary
-      // text. Some compatible APIs use only a leading inline thinking block.
+      // text. Otherwise inline reasoning may follow a preamble.
       return typeof message.thinking === 'string'
         ? { think: message.thinking, answer: message.content }
         : markdownApi.splitThinking(message.content);
@@ -564,6 +565,8 @@
       header.appendChild(refs.healthStatus);
       refs.pairBrowser = addButton(header, 'approve-pairing', '', 'approve-pairing', 'zrp-plain-button');
       refs.pairBrowser.hidden = true;
+      refs.rejectBrowser = addButton(header, 'reject-pairing', '拒绝配对', 'reject-pairing', 'zrp-plain-button');
+      refs.rejectBrowser.hidden = true;
       root.appendChild(header);
 
       var quickSection = createElement(document, 'section', { className: 'zrp-quick-section' });
@@ -773,7 +776,14 @@
     function renderSession(keepStatus) {
       var showConnection = !keepStatus && !isBusy();
       selectDestination();
-      refs.pairBrowser.hidden = true;
+      var relayState = null;
+      try { relayState = typeof relayAdapter.state === 'function' ? relayAdapter.state() : null; }
+      catch (_) { relayState = null; }
+      var code = relayState?.pairingCode || '';
+      refs.pairBrowser.hidden = !code || !relayAdapter.approvePairing;
+      refs.rejectBrowser.hidden = !code || !relayAdapter.rejectPairing;
+      refs.pairBrowser.dataset.code = refs.rejectBrowser.dataset.code = code;
+      setText(refs.pairBrowser, code ? '配对码相同时确认 · ' + code : '');
       refs.useCurrent.hidden = true;
       setText(refs.webaiOpen, '打开网页');
       if (isApiMode()) {
@@ -790,14 +800,6 @@
           if (showConnection) setStatus('API 直连未配置：在插件设置中填写或从 CC Switch 导入。');
         }
         return;
-      }
-      var relayState = null;
-      try { relayState = typeof relayAdapter.state === 'function' ? relayAdapter.state() : null; }
-      catch (_) { relayState = null; }
-      if (relayState?.pairingCode && relayAdapter.approvePairing) {
-        refs.pairBrowser.hidden = false;
-        refs.pairBrowser.dataset.code = relayState.pairingCode;
-        setText(refs.pairBrowser, '网页配对码相同时点击确认 · ' + relayState.pairingCode);
       }
       if (relayState && relayState.connected) {
         var ai = text(relayState.ai, '网页 AI');
@@ -1181,7 +1183,7 @@
     function onRelayEvent(event, closing) {
       if (destroyed || !isObject(event)) return;
       if (event.type === 'session' || event.type === 'pairing') {
-        renderSession();
+        renderSession(event.type === 'pairing');
         return;
       }
       if (event.type !== 'progress' && event.type !== 'answer') return;
@@ -1511,7 +1513,6 @@
         assistant.distill ? 250 : HISTORY_PAIR_LIMIT, false);
       if (assistant.distill && !prior.keptPairs) throw new Error('单轮对话过长，无法在预算内保留完整问答，请分段沉淀。');
       assistant.contextNotice = prior.changed ? prior.notice : '';
-      assistant.thinking = config.protocol === 'openai' ? undefined : '';
       var request = {
         messages: prior.messages,
         attachmentKey: hasPdf ? context.attachment_key : null,
@@ -1557,7 +1558,8 @@
         renderMessages();
       }
       function applyDelta(delta) {
-        if (destroyed || generation !== contextGeneration || !assistant.pending || !delta?.text) return;
+        if (destroyed || generation !== contextGeneration || !assistant.pending) return;
+        if (typeof delta?.text !== 'string' || (!delta.text && delta.type !== 'thinking')) return;
         started();
         var first = !assistant.content && !assistant.thinking;
         if (delta.type === 'thinking') assistant.thinking = (assistant.thinking || '') + delta.text;
@@ -1574,13 +1576,9 @@
         if (destroyed || generation !== contextGeneration) return;
         if (typeof result?.thinking === 'string') assistant.thinking = result.thinking;
         if (result?.text?.trim()) assistant.content = result.text;
-        if (assistant.thinking === undefined) {
-          if (/^\s*<think>/.test(assistant.content)) {
-            var parts = markdownApi.splitThinking(assistant.content);
-            assistant.thinking = parts.think;
-            assistant.content = parts.answer;
-          } else assistant.thinking = '';
-        }
+        var parts = answerParts(assistant);
+        assistant.thinking = parts.think;
+        assistant.content = parts.answer;
         if (!assistant.content.trim()) throw new Error('API 返回了空回答。');
       } catch (error) {
         if (destroyed || generation !== contextGeneration) return;
@@ -1667,6 +1665,7 @@
     }
 
     function leaveContext() {
+      paperGeneration += 1;
       parkDraft();
       // Snapshot the old paper synchronously before changing its key, aborting
       // the API request, or letting cancelTask emit its own terminal event.
@@ -1739,7 +1738,7 @@
     }
 
     function restoreDeleted() {
-      if (!undoSession || state.pendingTaskId || state.queueing || state.apiBusy) return;
+      if (!undoSession || isBusy()) return;
       contextGeneration += 1;
       state.messages = undoSession.messages;
       sessionMeta = undoSession.meta;
@@ -1844,6 +1843,7 @@
         return;
       }
       var attachmentKey = state.context.attachment_key;
+      var paper = paperGeneration;
       var generation = contextGeneration;
       state.deepParsing = true;
       setError('');
@@ -1901,7 +1901,9 @@
 
       Promise.resolve()
         .then(function parse() {
-          if (destroyed || generation !== contextGeneration) return null;
+          // Clearing chat detaches the progress UI, but only leaving this
+          // paper should cancel a parse that hasn't reached the backend yet.
+          if (destroyed || paper !== paperGeneration) return null;
           return adapter.deepParseWithMineru(attachmentKey, onProgress);
         })
         .then(function done(result) {
@@ -1986,11 +1988,17 @@
         if (currentSelection()) sendMessage(action === 'selection-translate' ? '请翻译选中原文。' : '请解释选中原文。', { task: action });
       }
       else if (action === 'webai-chat-send') sendMessage(refs.chatInput.value);
-      else if (action === 'approve-pairing' && !target.hidden) {
+      else if (action === 'approve-pairing' && target === refs.pairBrowser && !target.hidden) {
         var approved = relayAdapter.approvePairing(target.dataset.code);
         renderSession(true);
         if (!approved) setError('配对码已过期或无法保存。请在网页脚本菜单重新连接。');
         else if (!isBusy()) setStatus('已确认配对，等待网页连接…');
+      }
+      else if (action === 'reject-pairing' && target === refs.rejectBrowser && !target.hidden) {
+        var rejected = relayAdapter.rejectPairing(target.dataset.code);
+        renderSession(true);
+        if (!rejected) setError('配对请求已过期或已处理。');
+        else if (!isBusy()) setStatus('已拒绝配对。该浏览器可在 2 分钟后重新申请。');
       }
       else if (action === 'webai-open') openWebAI();
       else if (action === 'use-current') useCurrentConversation();
@@ -2118,7 +2126,7 @@
       // IME composition (e.g. Chinese pinyin): Enter confirms the candidate,
       // it must not send the message.
       if (event.isComposing || event.keyCode === 229) return;
-      if (event.key !== 'Enter' || event.shiftKey) return;
+      if (event.key !== 'Enter' || event.shiftKey || event.altKey) return;
       event.preventDefault();
       var input = refs.chatInput;
       if (event.ctrlKey || event.metaKey) {

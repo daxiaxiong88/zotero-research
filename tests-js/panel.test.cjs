@@ -116,6 +116,30 @@ test('only a local click with the displayed code can approve browser pairing', a
   assert.equal(button.hidden, true);
 });
 
+test('API mode keeps both local pairing actions visible without replacing chat status on arrival', t => {
+  const h = makeRelayHarness();
+  let code = '', rejected = '';
+  h.relay.state = () => ({ connected: false, pairingCode: code });
+  h.relay.approvePairing = () => assert.fail('reject must not approve');
+  h.relay.rejectPairing = value => { rejected = value; code = ''; return true; };
+  const { dom, panel, root } = setup(makeAdapter(h, { getProvider: () => 'api' }));
+  t.after(() => { panel.destroy(); dom.window.close(); });
+  panel.setContext(CONTEXT);
+  const status = root.querySelector('[data-testid="webai-chat-status"]');
+  const approve = root.querySelector('[data-zrp-action="approve-pairing"]');
+  const reject = root.querySelector('[data-zrp-action="reject-pairing"]');
+  status.textContent = '当前消息';
+  code = '1234ABCD';
+  h.relay.emit({ type: 'pairing' });
+  assert.equal(approve.hidden, false);
+  assert.match(approve.textContent, /1234ABCD/);
+  assert.equal(reject.hidden, false);
+  assert.equal(status.textContent, '当前消息');
+  reject.click();
+  assert.equal(rejected, '1234ABCD');
+  assert.ok(approve.hidden && reject.hidden);
+});
+
 test('更新提示独立于聊天：打开检查、提示可关闭，手动失败不冒充最新版', async t => {
   const h = makeRelayHarness();
   const marked = [];
@@ -733,6 +757,32 @@ test('兼容 API 只在 content 里放思考时，存档与追问分离正文，
   assert.equal(literal.thinking, '');
 });
 
+for (const protocol of ['openai', 'anthropic']) {
+  test(protocol + ' 前言后的内联思考在流式、完成和追问时保持分离，代码示例不受影响', async t => {
+    const calls = [];
+    const { input, send, el, adapter } = apiHarness(t, {
+      getAPIConfig: () => ({ protocol, baseUrl: 'https://example.test', model: 'm' }),
+      callModelAPI: req => new Promise(resolve => calls.push({ ...req, resolve })),
+    });
+    await settle();
+    input.value = '问'; send.click(); await settle();
+    const text = '好的。\n<think>内部推理</think>正文 `<think>示例</think>`';
+    const body = '好的。\n正文 `<think>示例</think>`';
+    calls[0].onDelta({ type: 'text', text });
+    const message = () => el('webai-chat-message-1');
+    assert.equal(message().querySelector('.zrp-think-body')?.textContent, '内部推理');
+    calls[0].resolve({ text }); await settle();
+    assert.equal(message().querySelector('.zrp-think-body')?.textContent, '内部推理');
+    assert.equal(adapter.archives.get(CONTEXT.item_key).messages[1].content, body);
+    input.value = '追问'; send.click(); await settle();
+    assert.equal(calls[1].messages[1].content, body);
+    calls[1].onDelta({ type: 'thinking', text: '' });
+    calls[1].onDelta({ type: 'text', text: '<think>字面量</think>' });
+    assert.equal(el('webai-chat-message-3').querySelector('.zrp-md').textContent, '<think>字面量</think>');
+    calls[1].resolve({ thinking: '', text: '<think>字面量</think>' }); await settle();
+  });
+}
+
 test('API 读取 PDF 失败不写入中断记录，保留截图、勾选、原问题和删除撤销', async t => {
   let fail;
   const view = apiHarness(t, {
@@ -1054,6 +1104,31 @@ test('selected text shortcuts link only supplied pages, copy and notes use the a
   assert.match(clipboard[0], /\*\*解释\*\*/);
 });
 
+test('同一轮清空不取消刚发起的深度解析，撤销事件不能中断后续解析', async t => {
+  const parses = [];
+  const { el, input, dom } = uxHarness(t, {
+    loadChatSession: async () => ({ messages: [{ role: 'user', content: 'Q' }, { role: 'assistant', content: 'A' }] }),
+    deepParseWithMineru: (key, progress) => new Promise(resolve => parses.push({ key, progress, resolve })),
+  });
+  await settle();
+  el('quick-deep-parse').click();
+  el('webai-clear').click();
+  await settle();
+  assert.equal(parses.length, 1);
+  assert.equal(input.disabled, false);
+  el('quick-deep-parse').click(); await settle();
+  assert.equal(el('undo-clear').disabled, true);
+  el('undo-clear').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }));
+  assert.ok(el('webai-chat-empty'));
+  parses[0].resolve({}); await settle();
+  parses[1].progress({ phase: 'parsing', current: 2, total: 3 });
+  assert.match(el('deep-progress').textContent, /2\/3/);
+  parses[1].resolve({}); await settle();
+  assert.equal(input.disabled, false);
+  el('undo-clear').click();
+  assert.ok(el('webai-chat-message-1'));
+});
+
 test('undo restores messages and starting a new API conversation keeps history out of the next request', async t => {
   const calls = [];
   let session;
@@ -1332,7 +1407,7 @@ test('无效字号从中号起调', t => {
   assert.equal(root.getAttribute('data-size'), 'l');
 });
 
-test('Ctrl/⌘+Enter 在光标处换行，输入法确认不触发', async t => {
+test('Ctrl/⌘+Enter 在光标处换行，输入法确认和 Alt+Enter 不触发发送', async t => {
   const { dom, input, relay } = uxHarness(t);
   const enter = options => input.dispatchEvent(new dom.window.KeyboardEvent('keydown', {
     key: 'Enter', bubbles: true, cancelable: true, ...options,
@@ -1346,6 +1421,7 @@ test('Ctrl/⌘+Enter 在光标处换行，输入法确认不触发', async t => 
   assert.equal(input.value, '甲\n\n丙');
   assert.equal(input.selectionStart, 3);
   assert.equal(enter({ shiftKey: true }), true);
+  assert.equal(enter({ altKey: true }), true);
   await settle();
   assert.equal(relay.calls.length, 0);
 });

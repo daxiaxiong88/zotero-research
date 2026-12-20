@@ -27,12 +27,19 @@ def metadata_contents(xpi_path: Path) -> tuple[str, str]:
             if archive.read(name) != (ROOT / "addon" / name).read_bytes():
                 raise ValueError(f"XPI source is stale: {name}")
     script = (ROOT / "userscripts/zotero-research-webai.user.js").read_text(encoding="utf-8")
-    ends = list(re.finditer(r"^// ==/UserScript==[ \t]*$", script, re.MULTILINE))
-    if len(ends) != 1 or not script.startswith("// ==UserScript==\n"):
+    markers = list(re.finditer(r"^[ \t]*//[ \t]*==/?UserScript==[ \t]*$", script, re.MULTILINE))
+    if (
+        len(markers) != 2
+        or not script.startswith("// ==UserScript==\n")
+        or not markers[1][0].startswith("// ==/UserScript==")
+    ):
         raise ValueError("Missing or ambiguous UserScript header markers")
-    header = script[:ends[0].end()].rstrip() + "\n"
-    script_version = re.search(r"^// @version\s+(\S+)", header, re.MULTILINE)
-    if not script_version or not re.fullmatch(r"\d+(?:\.\d+){1,3}", script_version[1]):
+    header = script[:markers[1].end()].rstrip() + "\n"
+    versions = re.findall(r"^[ \t]*//[ \t]*@version\b.*$", header, re.MULTILINE)
+    if len(versions) != 1:
+        raise ValueError("Expected exactly one UserScript @version")
+    script_version = re.fullmatch(r"// @version[ \t]+([0-9]+(?:\.[0-9]+){1,3})[ \t]*", versions[0])
+    if not script_version:
         raise ValueError("Missing stable userscript version")
     version = manifest["version"]
     zotero = manifest["applications"]["zotero"]

@@ -129,7 +129,8 @@
         var depth = 1;
         var cursor = next + 1;
         while (cursor < text.length && depth > 0) {
-          if (text[cursor] === '{') depth += 1;
+          if (text[cursor] === '\\') cursor += 1; // An escaped brace is a literal.
+          else if (text[cursor] === '{') depth += 1;
           else if (text[cursor] === '}') depth -= 1;
           cursor += 1;
         }
@@ -195,7 +196,7 @@
         : match;
     });
     // Escaped literals and leftover spacing.
-    text = text.replace(/\\([%&#_])/g, '$1');
+    text = text.replace(/\\([%&#_$])/g, '$1');
     text = text.replace(/\\[,;:!]/g, ' ');
 
     // Superscripts then subscripts; unmappable bodies stay readable.
@@ -275,7 +276,7 @@
     // e.g. "**$5** for **$x$**". Still accept "$2x$", "$ x^2 $" and "$30^\circ$".
     if (value.includes('`') || /^[+-]?\d[\d,.]*$/.test(value)) return false;
     if (/^[+-]?\d/.test(value) && /(?:\*\*|~~|\[|\(|（|【)$/.test(value)) return false;
-    if (/\d/.test(following) && /^[+-]?\d[\d,.]*[\s/+-]/.test(value)) return false;
+    if (/\d/.test(following) && /^[+-]?\d[\d,.]*(?:[\s/+-]|[kmbt]?[-–—/]$)/i.test(value)) return false;
     return /[\\^_{}=<>+*/]|[A-Za-zα-ωΑ-Ω]/.test(value);
   }
 
@@ -283,10 +284,10 @@
    * offsets. No placeholder in model text can impersonate a token. */
   function inlineTokens(text, codeOnly) {
     var marks = [];
-    var delimiters = codeOnly ? /`+|\\[\\`]/g : /`+|\\[\\`$()\[\]]|\$/g;
+    var delimiters = codeOnly ? /\\?`+|\\\\/g : /\\?`+|\\[\\$()\[\]]|\$/g;
     var match;
     while ((match = delimiters.exec(text)) !== null) {
-      if (match[0] !== '\\\\' && match[0] !== '\\$' && match[0] !== '\\`') {
+      if (match[0] !== '\\\\' && match[0] !== '\\$') {
         marks.push({ marker: match[0], start: match.index });
       }
     }
@@ -296,6 +297,15 @@
     var next = new Map();
     for (var i = marks.length - 1; i >= 0; i -= 1) {
       var marker = marks[i].marker;
+      if (marker.startsWith('\\`')) {
+        // Inside code, the entire run can close it. Outside, only the first
+        // backtick is escaped, leaving any remaining ticks as an opener.
+        next.set(marker.slice(1), marks[i].start + 1);
+        marks[i].start += 2;
+        marks[i].marker = marker.slice(2);
+        marks[i].close = next.get(marks[i].marker);
+        continue;
+      }
       var close = marker === '\\(' ? '\\)' : marker === '\\[' ? '\\]' : marker;
       marks[i].close = next.get(close);
       if (marker === '$') {
@@ -418,6 +428,8 @@
   }
 
   var LIST_MARKER = /^(\s*)(?:[-*+]|(\d+)[.)])\s+/;
+  function expandTabs(prefix) { return prefix.replace(/\t/g, '    '); }
+
   function startsBlock(line) {
     return /^\s*(?:#{1,4}\s|>|\$\$|\\\[)/.test(line) || LIST_MARKER.test(line) || codeFence(line);
   }
@@ -427,6 +439,49 @@
     var fragment = doc.createDocumentFragment();
     var lines = String(source || '').replace(/\r\n?/g, '\n').split('\n');
     var index = 0;
+
+    function appendCode(parent, source) {
+      var block = create(doc, 'pre', 'zrp-md-pre');
+      block.appendChild(create(doc, 'code', 'zrp-md-codeblock', source));
+      parent.appendChild(block);
+    }
+
+    function appendFence(parent, fence, prefix, itemIndent) {
+      var codeLines = [];
+      index += 1;
+      while (index < lines.length && !closesFence(lines[index], fence[1])) {
+        var nextItem = prefix && LIST_MARKER.exec(lines[index]);
+        if (nextItem && expandTabs(nextItem[1]).length <= itemIndent) break;
+        var sourceLine = lines[index++];
+        codeLines.push(prefix && sourceLine.startsWith(prefix) ? sourceLine.slice(prefix.length) : sourceLine);
+      }
+      var fenceClosed = index < lines.length && closesFence(lines[index], fence[1]);
+      if (fenceClosed) index += 1;
+      var codeSource = codeLines.join('\n');
+      if (fenceClosed && /^(?:math|latex|tex)$/i.test(fence[2].trim())
+        && !/\\(?:documentclass|usepackage)\b|\\begin\{document\}/.test(codeSource)) {
+        var fencedMath = codeSource.trim().replace(/^(?:\$\$|\\\[)\s*/, '')
+          .replace(/\s*(?:\$\$|\\\])$/, '');
+        if (renderWithKatex(doc, parent, fencedMath, true)) return;
+      }
+      appendCode(parent, codeSource);
+    }
+
+    // Indented code cannot interrupt list prose. After a blank line it
+    // starts four columns past the item body, including numbered markers.
+    function appendListCode(parent, marker) {
+      var prefix = ' '.repeat(expandTabs(marker).length + 4);
+      var code = '';
+      for (var row = index + 1; row < lines.length; row += 1) {
+        if (!lines[row].trim()) continue;
+        var line = lines[row].replace(/^[ \t]+/, expandTabs);
+        if (!line.startsWith(prefix)) break;
+        if (code) code += '\n'.repeat(row - index + 1);
+        code += line.slice(prefix.length);
+        index = row + 1;
+      }
+      if (code) appendCode(parent, code);
+    }
 
     while (index < lines.length) {
       var line = lines[index];
@@ -462,24 +517,7 @@
       // Fenced code block.
       var fence = codeFence(line);
       if (fence) {
-        var codeLines = [];
-        index += 1;
-        while (index < lines.length && !closesFence(lines[index], fence[1])) {
-          codeLines.push(lines[index]);
-          index += 1;
-        }
-        var fenceClosed = index < lines.length;
-        index += 1; // closing fence
-        var codeSource = codeLines.join('\n');
-        if (fenceClosed && /^(?:math|latex|tex)$/i.test(fence[2].trim())
-          && !/\\(?:documentclass|usepackage)\b|\\begin\{document\}/.test(codeSource)) {
-          var fencedMath = codeSource.trim().replace(/^(?:\$\$|\\\[)\s*/, '')
-            .replace(/\s*(?:\$\$|\\\])$/, '');
-          if (renderWithKatex(doc, fragment, fencedMath, true)) continue;
-        }
-        var block = create(doc, 'pre', 'zrp-md-pre');
-        block.appendChild(create(doc, 'code', 'zrp-md-codeblock', codeSource));
-        fragment.appendChild(block);
+        appendFence(fragment, fence);
         continue;
       }
 
@@ -560,7 +598,7 @@
       if (item) {
         var levels = [];
         while (item) {
-          var indent = item[1].replace(/\t/g, '    ').length;
+          var indent = expandTabs(item[1]).length;
           var type = item[2] ? 'ol' : 'ul';
           var level = levels[levels.length - 1];
           while (level && (level.indent > indent || (level.indent === indent && level.type !== type))) {
@@ -574,14 +612,24 @@
             level = { indent: indent, type: type, list: list };
             levels.push(level);
           }
+          var li = create(doc, 'li', 'zrp-md-li');
           var body = lines[index].slice(item[0].length);
           index += 1;
-          while (index < lines.length && /^\s{2,}\S/.test(lines[index]) && !LIST_MARKER.test(lines[index])) {
-            body += ' ' + lines[index].trim();
+          while (index < lines.length && !LIST_MARKER.test(lines[index])) {
+            var continuation = /^([ \t]+)\S/.exec(lines[index]);
+            if (!continuation || expandTabs(continuation[1]).length < indent + 2) break;
+            var itemFence = codeFence(lines[index]);
+            if (itemFence) {
+              if (body) renderInline(doc, li, body);
+              body = '';
+              appendFence(li, itemFence, continuation[1], indent);
+              continue;
+            }
+            body += (body ? ' ' : '') + lines[index].trim();
             index += 1;
           }
-          var li = create(doc, 'li', 'zrp-md-li');
-          renderInline(doc, li, body);
+          if (body) renderInline(doc, li, body);
+          if (index < lines.length && !lines[index].trim()) appendListCode(li, item[0]);
           level.list.appendChild(li);
           item = LIST_MARKER.exec(lines[index] || '');
         }

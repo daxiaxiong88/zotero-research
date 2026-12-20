@@ -14,6 +14,10 @@ test('latexToUnicode converts common chat math', () => {
     ['\\sqrt{x^2+y^2}', '√(x²+y²)'],
     ['\\mathbb{R}^{n \\times m}', 'ℝ^(n × m)'],
     ['\\left\\{x_i, {y}^2\\right\\}', '{xᵢ, y²}'],
+    ['\\$10', '$10'],
+    ['x_{a\\}b}', 'x_(a}b)'],
+    ['x_{\\{}^2', 'x_({)²'],
+    ['x^{\\{a\\}}_1', 'x^({a})₁'],
   ];
   for (const [input, expected] of cases) {
     assert.equal(md.latexToUnicode(input), expected, input);
@@ -54,6 +58,9 @@ test('dollar amounts stay literal and do not steal the next formula delimiter', 
     assert.equal(result.textContent, line);
     assert.equal(result.querySelector('.zrp-math-inline'), null);
   }
+  const range = md.renderMarkdown(doc, '$10k-$20k, $1.5M–$2M. Scale $2k$10 and $2k-x$3.');
+  assert.match(range.textContent, /^\$10k-\$20k, \$1\.5M–\$2M/);
+  assert.deepEqual(Array.from(range.querySelectorAll('annotation'), el => el.textContent), ['2k', '2k-x']);
   const mixed = md.renderMarkdown(doc, 'Pay $5 for $x$ and $10 for $2x + 1$; angle $30^\\circ$.');
   assert.deepEqual(Array.from(mixed.querySelectorAll('annotation'), node => node.textContent),
     ['x', '2x + 1', '30^\\circ']);

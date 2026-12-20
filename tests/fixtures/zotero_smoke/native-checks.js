@@ -253,8 +253,26 @@ async function runSyntheticNativeChecks(paper, pdf) {
     const sessionSecret = 'synthetic-native-session-1234';
     const pairingToken = 'ab'.repeat(32);
     check((await relayRequest({ action: 'connect', sessionSecret })).error, 'unpaired relay denied');
+    const unwanted = { action: 'connect', sessionSecret, pairingToken: 'cd'.repeat(32) };
+    check((await endpoint.init({ headers: { host: 'external.invalid' }, data: unwanted }))[0] === 403,
+      'external relay Host rejected');
+    const first = await relayRequest(unwanted);
+    check(first.error === 'PAIRING_REQUIRED' && !registrations.adapter.relay.approvePairing('wrong'),
+      'wrong code cannot approve the pending browser');
+    check((await relayRequest({ action: 'connect', sessionSecret, pairingToken })).error === 'PAIRING_BUSY',
+      'another browser cannot replace the pending code');
+    const reject = body.querySelector('[data-zrp-action="reject-pairing"]');
+    check(reject && !reject.hidden && reject.dataset.code === first.code, 'local rejection targets displayed code');
+    reject.dispatchEvent(new document.defaultView.MouseEvent('click', { bubbles: true, button: 0, detail: 1 }));
+    check((await relayRequest(unwanted)).error === 'PAIRING_REJECTED' && !syntheticTrust,
+      'rejected browser cannot immediately reclaim the slot');
     const pending = await relayRequest({ action: 'connect', sessionSecret, pairingToken });
     check(pending.error === 'PAIRING_REQUIRED' && pending.code?.length === 8, 'first-use pairing challenge');
+    const writePreference = shadowZotero.Prefs.set;
+    try {
+      shadowZotero.Prefs.set = () => {};
+      check(!registrations.adapter.relay.approvePairing(pending.code), 'silent preference write failure detected');
+    } finally { shadowZotero.Prefs.set = writePreference; }
     check(registrations.adapter.relay.approvePairing(pending.code), 'local browser approval');
     check(!syntheticTrust.includes(pairingToken), 'credential not stored in preferences');
     const connected = await relayRequest({

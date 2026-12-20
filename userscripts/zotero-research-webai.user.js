@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Zotero 网页 AI 中继
 // @namespace    zotero-research
-// @version      1.2.0
+// @version      1.2.1
 // @updateURL    https://github.com/daxiaxiong88/zotero-research/releases/latest/download/zotero-research-webai.meta.js
 // @downloadURL  https://github.com/daxiaxiong88/zotero-research/releases/latest/download/zotero-research-webai.user.js
 // @supportURL   https://github.com/daxiaxiong88/zotero-research/issues
@@ -213,6 +213,7 @@
       options.onStar?.(entry.id, entry.starred);
     }
     function cancelPress() { view.clearTimeout(pressTimer); pressTimer = null; }
+    function abandonPress() { cancelPress(); suppressed = null; }
     function jump(entry) {
       if (!entry.target?.isConnected) { return; }
       const top = Math.max(0, entry.target.getBoundingClientRect().top - topEdge() + scrollRoot.scrollTop);
@@ -240,7 +241,10 @@
       const index = entries.findIndex(entry => entry.id === dot.getAttribute('data-entry-id'));
       if (index < 0) { return; }
       if (event.key === 'Enter' || event.key === ' ') { suppressed = null; }
-      if (event.key.toLowerCase() === 's') { event.preventDefault(); star(entries[index]); }
+      if (event.key.toLowerCase() === 's' && !event.ctrlKey && !event.metaKey && !event.altKey
+        && !event.repeat && !event.isComposing) {
+        event.preventDefault(); star(entries[index]);
+      }
       const step = event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : 0;
       if (step) { event.preventDefault(); nodes.get(entries[Math.max(0, Math.min(entries.length - 1, index + step))].id)?.focus(); }
       if (event.key === 'Escape') { hidePreview(); }
@@ -249,7 +253,7 @@
       if (event.button !== 0) { return; }
       const id = event.target.closest('[data-entry-id]')?.getAttribute('data-entry-id');
       const entry = entries.find(value => value.id === id);
-      suppressed = null; cancelPress();
+      abandonPress();
       if (entry) {
         pressTimer = view.setTimeout(() => {
           const current = entries.find(value => value.id === id);
@@ -261,7 +265,7 @@
       }
     });
     listen(markers, 'pointerup', cancelPress);
-    listen(markers, 'pointercancel', () => { cancelPress(); suppressed = null; });
+    listen(markers, 'pointercancel', abandonPress);
     listen(track, 'scroll', () => { cancelPress(); hidePreview(); }, { passive: true });
     listen(doc, 'scroll', schedulePosition, { capture: true, passive: true });
     listen(view, 'resize', () => { hidePreview(); schedulePosition(); });
@@ -297,7 +301,10 @@
           if (!dot) {
             dot = create('button', { type: 'button', 'data-entry-id': entry.id });
             dot.appendChild(create('span', { class: 'tick', 'aria-hidden': 'true' }));
-            dot.addEventListener('pointerleave', cancelPress);
+            dot.addEventListener('pointerleave', event => {
+              // Touch sends pointerleave between pointerup and its synthetic click.
+              if (event.pointerType !== 'touch' || event.buttons) { abandonPress(); }
+            });
             for (const event of ['mouseenter', 'focus']) {
               dot.addEventListener(event, () => {
                 const current = entries.find(value => value.id === entry.id);
@@ -338,8 +345,13 @@
 (function attachReleaseUpdates(global) {
   'use strict';
   const REPO = 'https://github.com/daxiaxiong88/zotero-research';
+  const TAG = REPO + '/releases/tag/v';
   const URL = 'https://raw.githubusercontent.com/daxiaxiong88/zotero-research/main/updates.json';
   const validVersion = value => typeof value === 'string' && /^\d+(?:\.\d+){1,3}$/.test(value);
+  function downloadUrl(tag, script) {
+    return REPO + '/releases/download/v' + tag + '/'
+      + (script ? 'zotero-research-webai.user.js' : 'zotero-research-' + tag + '.xpi');
+  }
   function compare(a, b) {
     const left = a.split('.').map(Number), right = b.split('.').map(Number);
     for (let i = 0; i < Math.max(left.length, right.length); i++) {
@@ -353,16 +365,14 @@
       const item = catalog?.userscript;
       if (!validVersion(item?.version) || !validVersion(item?.release)) { throw new Error('Invalid script release'); }
       return compare(item.version, options.currentVersion) > 0 ? {
-        version: item.version, url: REPO + '/releases/download/v' + item.release + '/zotero-research-webai.user.js',
-        notesUrl: REPO + '/releases/tag/v' + item.release,
+        version: item.version, url: downloadUrl(item.release, true), notesUrl: TAG + item.release,
       } : null;
     }
     const items = catalog?.addons?.['zotero-research@local.invalid']?.updates;
     if (!Array.isArray(items) || !items.length) { throw new Error('Invalid addon release'); }
     let latest = null, checked = false;
     for (const item of items) {
-      if (!validVersion(item?.version)
-        || item.update_link !== REPO + '/releases/download/v' + item.version + '/zotero-research-' + item.version + '.xpi') {
+      if (!validVersion(item?.version) || item.update_link !== downloadUrl(item.version)) {
         continue;
       }
       const newer = compare(item.version, options.currentVersion) > 0;
@@ -376,7 +386,7 @@
     if (!checked) { throw new Error('Invalid addon download'); }
     return latest ? {
       version: latest.version, url: latest.update_link,
-      notesUrl: REPO + '/releases/tag/v' + latest.version,
+      notesUrl: TAG + latest.version,
     } : null;
   }
   function createChecker(options) {
@@ -410,7 +420,9 @@
       check(force = false) {
         if (pending) { return pending.then(() => result(force)); }
         const saved = read(), time = now(), remaining = Number(saved.nextCheckAt) - time;
-        if (!force && remaining > 0 && remaining <= (saved.error ? retry : daily)) {
+        const delay = saved.error && Number.isFinite(saved.retryDelay)
+          ? Math.max(retry, Math.min(daily, saved.retryDelay)) : retry;
+        if (!force && remaining > 0 && remaining <= (saved.error ? delay : daily)) {
           return Promise.resolve(result(false));
         }
         write({ ...saved, nextCheckAt: time + retry });
@@ -418,8 +430,11 @@
           try {
             const catalog = await options.fetchCatalog(URL);
             available(catalog, options);
-            write({ ...read(), catalog, error: false, nextCheckAt: now() + daily });
-          } catch (_) { write({ ...read(), error: true }); }
+            write({ ...read(), catalog, error: false, retryDelay: 0, nextCheckAt: now() + daily });
+          } catch (_) {
+            const retryDelay = saved.error ? Math.min(daily, delay * 2) : retry;
+            write({ ...read(), error: true, retryDelay, nextCheckAt: now() + retryDelay });
+          }
         })().finally(() => { pending = null; });
         return pending.then(() => result(force));
       },
@@ -429,7 +444,12 @@
   function showNotice(host, release, options = {}) {
     const doc = host.ownerDocument;
     const shadow = host.shadowRoot || host.attachShadow({ mode: 'open' });
-    shadow.replaceChildren(); host.hidden = false;
+    shadow.replaceChildren();
+    // A script's release tag is the add-on version, not the script version.
+    const script = options.kind === 'userscript';
+    const tag = script && typeof release.notesUrl === 'string' ? release.notesUrl.slice(TAG.length) : release.version;
+    host.hidden = !validVersion(tag) || release.notesUrl !== TAG + tag || release.url !== downloadUrl(tag, script);
+    if (host.hidden) { return; }
     const make = (tag, text) => {
       const node = doc.createElementNS('http://www.w3.org/1999/xhtml', tag);
       if (text) { node.textContent = text; } return node;
@@ -485,10 +505,10 @@
     const frames = [];
     let event = '';
     let lines = [];
-    const emit = (data, pending = false) => {
+    const emit = (pending = false) => {
       if (!lines.length && !event) { return; }
       const payload = lines.join('\n').trim();
-      frames.push({ event, payload, data: data ?? parseJson(payload), pending });
+      frames.push({ event, payload, data: parseJson(payload), pending });
       lines = [];
       event = '';
     };
@@ -501,22 +521,26 @@
         if (lines.length) { emit(); }
         event = line.slice(6).trim().toLowerCase();
       } else if (line === 'data' || line.startsWith('data:')) {
-        // Some providers omit the blank separator between standalone JSON
-        // records. Never split a pretty-printed object at one of its children.
-        if (lines.length === 1 && /[}\]]\s*$/.test(lines[0])) {
-          const data = parseJson(lines[0]);
-          if (data !== null || lines[0].trim() === '[DONE]') { emit(data); }
-        }
-        lines.push(line.slice(5).replace(/^ /, ''));
+        // Some providers omit the blank separator. After a closed child,
+        // only a comma or another closing bracket can continue the JSON.
+        // Check the boundary without reparsing an ever-growing prefix.
+        const next = line.slice(5).replace(/^ /, '');
+        if (lines.length && !next.trim()) { continue; }
+        if (lines.length && /[}\]]\s*$/.test(lines.at(-1)) && !/^\s*[,}\]]/.test(next)) { emit(); }
+        lines.push(next);
       }
     }
-    emit(undefined, Boolean(event));
+    emit(Boolean(event));
     return frames;
   }
 
   function withThinking(response = '', think = '') {
     if (!think) { return response; }
     return response ? `<think>${think}</think>\n${response}` : `<think>${think}`;
+  }
+
+  function thinkingOnly(value) {
+    return /^\s*<think>/i.test(value) && !/<\/think>\s*\S/i.test(value);
   }
 
   // Only for cumulative snapshots. A delta can legitimately repeat any
@@ -590,7 +614,7 @@
     const stopReason = String(data?.delta?.stop_reason ?? data?.stop_reason ?? '').toLowerCase();
     return data?.done === true || data?.complete === true || data?.completed === true
       || data?.is_done === true || (message?.end_turn === true && chatGPTSnapshotText(message) !== null)
-      || types.some((type) => ['done', 'complete', 'completed', 'response.completed'].includes(type))
+      || types.some((type) => ['done', 'complete', 'completed', 'response.completed', 'message_stream_complete'].includes(type))
       || ['end_turn', 'stop'].includes(stopReason);
   }
 
@@ -601,21 +625,24 @@
   function parseChatGPT(raw) {
     let state = { message: { author: { role: 'assistant' }, content: { content_type: 'text', parts: [] } } };
     const messages = new Map();
+    let anonymous;
     let done = false;
     let streamDone = false;
     const cursor = { path: '', operation: '' };
     const remember = () => {
       const text = chatGPTSnapshotText(state.message);
       if (text === null) { return; }
-      // The first patches may precede the id of this very same message.
-      const id = state.message.id || null;
-      if (id) { messages.delete(null); }
-      messages.set(id, text);
+      // Consecutive anonymous snapshots replace each other. A late id
+      // promotes only the object it was patched onto, not a prior answer.
+      const message = state.message;
+      if (anonymous && (!message.id || anonymous === message)) { messages.delete(anonymous); }
+      anonymous = message.id ? null : message;
+      messages.set(message.id || message, text);
     };
-    const snapshot = value => {
+    const snapshot = (value, context = cursor) => {
       state = value;
       done = false;
-      cursor.path = cursor.operation = '';
+      context.path = context.operation = '';
       remember();
     };
     const apply = (patch, context = cursor, depth = 0) => {
@@ -625,18 +652,21 @@
       const operation = String(patch.o ?? patch.op ?? (path === context.path ? context.operation : '')).toLowerCase();
       const value = Object.hasOwn(patch, 'v') ? patch.v : patch.value;
       if (operation === 'patch' && Array.isArray(value)) {
+        const before = state;
         const nested = { ...context };
         for (const child of value) { apply(child, nested, depth + 1); }
+        if (state !== before) { context.path = context.operation = ''; }
         return;
       }
       if (typeof path !== 'string') { return; }
-      if (!path && value?.message) { snapshot(value); return; }
+      if (!explicitPath && value?.message) { snapshot(value, context); return; }
       if (!path.startsWith('/')) { return; }
       const keys = path.slice(1).split('/').map(key => key.replace(/~1/g, '/').replace(/~0/g, '~'));
       if (keys.some(key => ['__proto__', 'prototype', 'constructor'].includes(key))) { return; }
-      if (value === undefined && (explicitPath == null || (operation !== 'remove' && operation !== 'delete'))) { return; }
+      const remove = operation === 'remove' || operation === 'delete';
+      if (value === undefined && (explicitPath == null || !remove)) { return; }
       context.path = path;
-      context.operation = operation;
+      context.operation = remove ? '' : operation;
       let target = state;
       for (let i = 0; i < keys.length - 1; i++) {
         if (!target[keys[i]] || typeof target[keys[i]] !== 'object') {
@@ -648,7 +678,7 @@
       const append = operation === 'append' || operation === 'add';
       if (Array.isArray(target) && key === '-' && append) { target.push(value); }
       else if (Array.isArray(target) && (!/^\d+$/.test(key) || Number(key) > target.length)) { return; }
-      else if (operation === 'remove' || operation === 'delete') {
+      else if (remove) {
         if (Array.isArray(target)) { target.splice(Number(key), 1); }
         else { delete target[key]; }
       } else if (append && Array.isArray(target[key])) {
@@ -660,19 +690,23 @@
       if (path === '/message' || path === '/message/end_turn') { done = false; }
       remember();
     };
-    for (const { event, payload, data } of ssePayloads(raw)) {
+    const frames = ssePayloads(raw);
+    const { failed, incomplete } = sseStatus(frames);
+    for (const { event, payload, data, pending } of frames) {
       if (payload === '[DONE]') { done = streamDone = true; break; }
       if (data?.message) { snapshot({ message: data.message }); }
-      else if (data?.v?.message && !(data.p ?? data.path)) { snapshot(data.v); }
       else if (data?.p == null && data?.path == null && !data?.o && !data?.op
         && Array.isArray(data?.v) && data.v.every(child => child && typeof child === 'object')) {
         for (const patch of data.v) { apply(patch); }
       } else { apply(data); }
-      if (chatGPTFrameDone(data, state.message) || /^(?:done|complete|completed|response\.completed)$/.test(event)) {
+      if (chatGPTFrameDone(data, state.message)
+        || (!pending && /^(?:done|complete|completed|response\.completed|message_stream_complete)$/.test(event))) {
         done = true;
       }
     }
-    return { text: stripChatGPTInternalCitations(Array.from(messages.values()).filter(Boolean).join('\n\n')), done, streamDone };
+    const text = stripChatGPTInternalCitations(Array.from(messages.values()).filter(Boolean).join('\n\n'));
+    return { text, failed, incomplete, done: done && !failed && !incomplete,
+      streamDone: streamDone && !failed && !incomplete };
   }
 
   function extractGeminiFrames(raw) {
@@ -767,20 +801,17 @@
 
   function parseDeepSeek(raw) {
     const frames = ssePayloads(raw);
-    // SSE_REPLY_END can carry a final delta or an error in the next chunk.
-    const pending = frames.at(-1)?.pending;
-    if (pending) { frames.pop(); }
     const status = sseStatus(frames);
-    if (pending) { status.incomplete = true; }
     const fragments = [];
     let content = '';
     let lastPath = '';
     let lastOperation = 'APPEND';
     let batchPath = '';
     let finished = false;
-    const updateStatus = (value, parent = true) => {
+    const updateStatus = (value, fragment) => {
+      if (fragment?.type === 'SEARCH') { return; }
       if (/^(?:FAILED|ERROR|ABORTED|CANCELED|CANCELLED)$/i.test(value)) { status.failed = true; }
-      if (parent) { finished = value === 'FINISHED'; }
+      if (!fragment) { finished = value === 'FINISHED'; }
     };
     const selectContent = (path, operation = 'APPEND') => {
       lastPath = path;
@@ -793,7 +824,7 @@
     const setFragments = (blocks, replace) => {
       if (replace) { fragments.length = 0; }
       for (const block of blocks) {
-        if (block?.status) { updateStatus(block.status, false); }
+        if (block?.status) { updateStatus(block.status, block); }
         fragments.push(copyFragment(block));
       }
       selectContent(fragments.length ? 'response/fragments/-1/content' : 'response/content');
@@ -822,10 +853,7 @@
         if (Array.isArray(value.fragments)) { setFragments(value.fragments, true); }
         return;
       }
-      if (/^response\/(?:fragments\/-?\d+\/)?status$/.test(path)) {
-        updateStatus(value, path === 'response/status');
-        return;
-      }
+      if (path === 'response/status') { updateStatus(value); return; }
       if (path === 'response/fragments' && Array.isArray(value)) {
         setFragments(value, operation !== 'APPEND');
         return;
@@ -835,13 +863,14 @@
         content = operation === 'APPEND' ? content + value : value;
         return;
       }
-      const match = /^response\/fragments\/(-?\d+)(?:\/(content|type))?$/.exec(path);
-      if (!match) { return; } // Status, token usage and search metadata are not answer text.
+      const match = /^response\/fragments\/(-?\d+)(?:\/(content|type|status))?$/.exec(path);
+      if (!match) { return; } // Token usage and search metadata are not answer text.
       const offset = Number(match[1]);
       const index = offset < 0 ? fragments.length + offset : offset;
+      if (match[2] === 'status') { updateStatus(value, fragments[index] || {}); return; }
       if (index < 0 || index > fragments.length) { return; }
       if (!match[2] && value && typeof value === 'object' && !Array.isArray(value)) {
-        if (value.status) { updateStatus(value.status, false); }
+        if (value.status) { updateStatus(value.status, value); }
         fragments[index] = copyFragment(value);
         selectContent(path + '/content');
         return;
@@ -871,7 +900,7 @@
         : legacyBlocks ? 'response/fragments' : batch || lastPath;
       const operation = String(data.o || (batch ? 'BATCH' : hasPath || legacyBlocks ? 'APPEND' : lastOperation)).toUpperCase();
       if (operation === 'BATCH') { batchPath = path || 'response'; }
-      else if (snapshot || legacyBlocks) { batchPath = ''; }
+      else if (hasPath || snapshot || legacyBlocks) { batchPath = ''; }
       apply(data.v, path, operation);
     }
     const answers = fragments.filter(block => block.type === 'RESPONSE');
@@ -920,9 +949,9 @@
     if (typeof content !== 'string' || !content) { return; }
     const field = thinking ? 'think' : 'response';
     const previous = state[field] || '';
-    // Only unmasked legacy blocks can represent a growing snapshot.
+    // Legacy snapshots can grow or rewind. Masked deltas are always literal.
     if (/^(?:set|replace)$/i.test(data.op)) { state[field] = content; }
-    else if (!data.mask && !data.op && content.length > previous.length) {
+    else if (!data.mask && !data.op && content.length !== previous.length) {
       state[field] = mergeStreamText(previous, content);
     } else { state[field] = previous + content; }
   }
@@ -935,7 +964,7 @@
       this.used = 0;
       this.length = 0;
       this.count = 0;
-      this.decoder = new TextDecoder();
+      this.decoder = new TextDecoder('utf-8', { fatal: true });
       this.body = '';
     }
 
@@ -949,13 +978,22 @@
           if (this.used < 5) { continue; }
           this.remaining = new DataView(this.header.buffer).getUint32(1);
         }
+        const empty = this.remaining === 0;
         const size = Math.min(this.remaining, bytes.length - i);
         this.remaining -= size;
-        this.body += this.decoder.decode(bytes.subarray(i, i + size), { stream: this.remaining > 0 });
+        try {
+          this.body += this.decoder.decode(bytes.subarray(i, i + size), { stream: this.remaining > 0 });
+        } catch {
+          this.failed = true;
+          this.count++;
+          if (!this.remaining) { this.used = 0; }
+          return this;
+        }
         i += size;
         if (this.remaining) { continue; }
         const flags = this.header[0];
-        const data = parseJson(this.body);
+        // Zero-byte keepalives and empty trailers have no JSON body.
+        const data = empty ? {} : parseJson(this.body);
         // A compressed/unknown envelope cannot be trusted as answer text.
         if ((flags !== 0 && flags !== 2) || !data || data.error) { this.failed = true; }
         else if (flags === 2) { this.done = true; }
@@ -982,9 +1020,9 @@
     let think = '';
     const frames = ssePayloads(raw);
     const status = sseStatus(frames);
-    for (const { event, data } of frames) {
+    for (const { event, data, pending } of frames) {
       const type = data?.type || event;
-      if (type === 'message_stop') { status.done = true; }
+      if (!pending && type === 'message_stop') { status.done = true; }
       else if (type === 'completion' && typeof data?.completion === 'string') { response += data.completion; }
       else if (type === 'content_block_delta') {
         if (typeof data?.delta?.thinking === 'string') { think += data.delta.thinking; }
@@ -997,7 +1035,11 @@
   function parseAIStudio(raw) {
     // Close only the open arrays in a partial snapshot. Do this once, and
     // keep the real EOF state separate from the preview shown in progress.
-    const source = String(raw || '').trim();
+    const source = String(raw || '').trimStart().replace(/^\)\]\}',?\s*/, '');
+    if (source.startsWith('{')) {
+      const result = parseJson(source);
+      return { text: '', done: false, failed: Boolean(result?.error), incomplete: !result };
+    }
     let depth = 0;
     let quoted = false;
     let end = 0;
@@ -1019,7 +1061,7 @@
       if (part[12]) { think += text; }
       else { response += text; }
     }
-    const tail = end ? source.slice(end).trim() : '';
+    const tail = end ? source.slice(end).trimStart() : '';
     const status = sseStatus(ssePayloads(tail));
     status.incomplete ||= !end || !data || Boolean(tail && !/^(?:data:|event:|:)/.test(tail));
     return { ...status, text: withThinking(response, think), done: status.done && !status.failed && !status.incomplete };
@@ -1027,9 +1069,9 @@
 
   function genericNetworkDone(source) {
     const frames = Array.isArray(source) ? source : ssePayloads(source);
-    return frames.some(({ event, payload, data }) => payload === '[DONE]'
+    return frames.some(({ event, payload, data, pending }) => !pending && (payload === '[DONE]'
       || /^(?:done|complete|completed|sse_reply_end)$/.test(event)
-      || ['done', 'complete', 'completed', 'finished', 'finished_successfully'].some(key => data?.[key] === true));
+      || ['done', 'complete', 'completed', 'finished', 'finished_successfully'].some(key => data?.[key] === true)));
   }
 
   function sseStatus(frames) {
@@ -1037,7 +1079,10 @@
       done: genericNetworkDone(frames),
       failed: frames.some(({ event, data }) => /^(?:error|abort|failed)$/.test(event)
         || data?.type === 'error' || Boolean(data?.error)),
-      incomplete: frames.some(({ payload, data }) => payload !== '[DONE]' && !data && /^(?:\{|\[)/.test(payload)),
+      // A bare event name can still receive data. A complete JSON payload
+      // without a blank separator is usable at EOF but cannot end a live stream.
+      incomplete: frames.some(({ payload, data, pending }) => payload !== '[DONE]' && data === null
+        && (pending || /^(?:\{|\[)/.test(payload))),
     };
   }
 
@@ -1100,7 +1145,8 @@
       }
       if (tag === 'table') {
         const rows = Array.from(node.rows || [], row => Array.from(row.cells, cell =>
-          walk(cell).trim().replace(/\n+/g, ' ').replace(/(^|[^\\])\|/g, '$1\\|')));
+          walk(cell).trim().replace(/\n+/g, ' ').replace(/(\\*)\|/g,
+            (match, escapes) => escapes.length % 2 ? match : escapes + '\\|')));
         if (!rows.length) { return ''; }
         return '\n' + rows.map((row, index) => '| ' + row.join(' | ') + ' |'
           + (index === 0 ? '\n| ' + row.map(() => '---').join(' | ') + ' |' : '')).join('\n') + '\n';
@@ -1487,7 +1533,8 @@
       // A model/tool pause is not transport completion. Only arm an idle
       // fallback after every response stream belonging to this task closes.
       if (this.activeStreams.get(taskId) || this.activeRequests.get(taskId)
-        || this.connector.lastDataSource !== 'network' || this.answerEpoch !== this.connector.captureEpoch) { return; }
+        || this.connector.lastDataSource !== 'network' || this.answerEpoch !== this.connector.captureEpoch
+        || thinkingOnly(this.connector.accumulatedText)) { return; }
       // Pace through the timer-worker sleep so a hidden tab does not stretch
       // the idle-completion wait; a token cancels superseded schedules.
       const token = (this.idleToken = {});
@@ -1535,7 +1582,8 @@
         this.answerEpoch = this.connector.captureEpoch;
         this.updateActivity(taskId);
       }
-      if (parsed.done && incompleteResponse(this.connector.config.name, parsed)) { parsed.done = false; }
+      if (parsed.done && incompleteResponse(this.connector.config.name, parsed)
+        && !(this.connector.fallbackAnswer && thinkingOnly(parsed.text) && !parsed.failed && !parsed.incomplete)) { parsed.done = false; }
       if (this.connector.lastTask) {
         this.connector.lastTask.networkCaptures += 1;
         this.connector.lastTask.networkChars = allText.length;
@@ -1602,7 +1650,7 @@
     setupFetch() {
       const originalFetch = unsafeWindow && typeof unsafeWindow.fetch === 'function'
         ? unsafeWindow.fetch : null;
-      if (!originalFetch) { return; }
+      if (!originalFetch || this.fetchInstalled) { return; }
       const self = this;
       const proxy = new Proxy(originalFetch, {
         apply(target, thisArg, args) {
@@ -1627,6 +1675,7 @@
       });
       proxy.toString = () => 'function fetch() { [native code] }';
       unsafeWindow.fetch = proxy;
+      this.fetchInstalled = true;
     }
 
     consume(capture, body) {
@@ -1639,6 +1688,8 @@
     checkEnd(capture) {
       // Only bytes parsed from this response can make its EOF incomplete.
       // A partial AI Studio item can hide the preceding complete items.
+      if (thinkingOnly(capture.parsed?.text) && this.connector.manualDomTick
+        && !capture.parsed.failed && !capture.parsed.incomplete) { return; }
       if (capture.hasText && (capture.parsed?.incomplete
         || incompleteResponse(this.connector.config.name, capture.parsed))) { this.fail(capture); }
     }
@@ -1690,7 +1741,8 @@
 
     setupXHR() {
       // Tampermonkey may expose a different constructor inside its sandbox.
-      const PageXHR = unsafeWindow?.XMLHttpRequest || XMLHttpRequest;
+      const PageXHR = unsafeWindow?.XMLHttpRequest || globalThis.XMLHttpRequest;
+      if (this.xhrInstalled || typeof PageXHR?.prototype?.open !== 'function') { return; }
       const originalOpen = PageXHR.prototype.open;
       const cleanup = new WeakMap();
       const self = this;
@@ -1711,7 +1763,7 @@
           else { detach(); }
         };
         const started = () => {
-          if (!capture && self.connector.currentTaskId === taskId && !self.connector.doneSignal) {
+          if (!capture && self.connector.isRunning && self.connector.currentTaskId === taskId && !self.connector.doneSignal) {
             capture = self.observe(taskId);
             capture.detach = detach;
           }
@@ -1756,6 +1808,7 @@
         return result;
       };
       PageXHR.prototype.open.toString = () => 'function open() { [native code] }';
+      this.xhrInstalled = true;
     }
   }
 
@@ -1826,13 +1879,21 @@
     return Array.from(bytes, value => value.toString(16).padStart(2, '0')).join('');
   }
 
+  let pagePairingToken = '';
   function browserToken() {
     const key = 'zra-pairing-v1';
+    if (pagePairingToken) { return pagePairingToken; }
     const value = GM_getValue(key, '');
     if (typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)) { return value; }
     const token = randomSecret();
-    GM_setValue(key, token);
-    return token;
+    try {
+      GM_setValue(key, token);
+      const saved = GM_getValue(key, '');
+      if (typeof saved === 'string' && /^[a-f0-9]{64}$/.test(saved)) { return saved; }
+    } catch (_) { /* Keep the same challenge for this page only. */ }
+    pagePairingToken = token;
+    notify('浏览器未能保存配对信息。本页仍可配对，刷新后可能需要重新确认。');
+    return pagePairingToken;
   }
 
   class Connector {
@@ -1862,6 +1923,7 @@
       this.handshakePromise = null;
       this.connectionGeneration = 0;
       this.lockTimer = null;
+      this.routeTimer = null;
       this.domInitialized = false;
       this.runtime = {
         id: TAB_ID, startedAt: new Date().toISOString(), sourceRevision: 'webai-gemini-completion-1',
@@ -1970,19 +2032,43 @@
     }
 
     // --- cross-tab lock: only one connected tab per browser ---
-    getLock() { try { return JSON.parse(GM_getValue(LOCK_KEY, '{}')) || {}; } catch { return {}; } }
+    getLock() {
+      try {
+        const lock = JSON.parse(GM_getValue(LOCK_KEY, '{}')) || {};
+        if (lock.isLocked) {
+          const renewal = GM_getValue(LOCK_KEY + '-renewal', null);
+          if (renewal?.tabId === lock.tabId && Number.isFinite(renewal.expiresAt)) {
+            lock.expiresAt = Math.max(lock.expiresAt, renewal.expiresAt);
+          }
+        }
+        return lock;
+      } catch { return {}; }
+    }
     acquireLock() {
       const lock = this.getLock();
       if (lock.isLocked && lock.expiresAt > Date.now()) { return lock.tabId === TAB_ID; }
       return this.forceLock();
     }
     forceLock() {
-      GM_setValue(LOCK_KEY, JSON.stringify({ isLocked: true, tabId: TAB_ID, expiresAt: Date.now() + 60000 }));
-      return this.hasLock();
+      try {
+        GM_setValue(LOCK_KEY, JSON.stringify({ isLocked: true, tabId: TAB_ID, expiresAt: Date.now() + 60000 }));
+        return this.hasLock();
+      } catch { return false; }
+    }
+    renewLock() {
+      // A timer that wakes after another tab took over must never write
+      // ownership back to this tab. Renewal only extends the matching lease.
+      const lock = this.getLock();
+      if (!lock.isLocked || lock.tabId !== TAB_ID) { return false; }
+      try {
+        GM_setValue(LOCK_KEY + '-renewal', { tabId: TAB_ID, expiresAt: Date.now() + 60000 });
+        return this.hasLock();
+      } catch { return false; }
     }
     releaseLock() {
-      const lock = this.getLock();
-      if (lock.tabId === TAB_ID) { GM_setValue(LOCK_KEY, JSON.stringify({ isLocked: false, tabId: null })); }
+      try {
+        if (this.getLock().tabId === TAB_ID) { GM_setValue(LOCK_KEY, JSON.stringify({ isLocked: false, tabId: null })); }
+      } catch { /* The last lease expires on its own. */ }
     }
     hasLock() {
       const lock = this.getLock();
@@ -2029,24 +2115,17 @@
         }
       };
       window.navigation?.addEventListener?.('currententrychange', routeChanged);
-      if (!window.navigation?.addEventListener) {
-        // pushState/replaceState have no popstate. Avoid patching page-owned history.
-        setInterval(() => { if (this.isRunning && !document.hidden) { routeChanged(); } }, 500);
-      }
+      this.routeChanged = routeChanged;
       window.addEventListener('popstate', routeChanged);
       window.addEventListener('blur', routeChanged);
       document.addEventListener('visibilitychange', routeChanged);
-      this.lockTimer = setInterval(() => {
-        if (!this.isRunning) { return; }
-        if (this.hasLock()) { this.forceLock(); return; }
-        // After a frozen tab resumes, renew only if nobody else took its lease.
-        if (this.getLock().tabId === TAB_ID && this.forceLock()) { void this.handshake({ silent: true }); }
-        else { void this.disconnect(); }
-      }, 10000);
       const params = new URLSearchParams(location.hash.slice(1));
       const connectHere = params.get('zra-connect') === '1';
       this.launch = connectHere ? (params.get('zra-launch') || '').slice(0, 80) : '';
-      if (connectHere) { history.replaceState(null, document.title, location.pathname + location.search); }
+      if (connectHere) {
+        const other = location.hash.slice(1).split('&').filter(part => !/^zra-(?:connect|launch)=/.test(part)).join('&');
+        history.replaceState(history.state, document.title, location.pathname + location.search + (other ? '#' + other : ''));
+      }
       this.startConnection(connectHere);
     }
 
@@ -2111,8 +2190,22 @@
           this.sessionSecret = randomSecret();
         }
         this.isRunning = true;
+        if (this.lockTimer === null) {
+          this.lockTimer = setInterval(() => {
+            if (!this.isRunning) { return; }
+            const expired = !this.hasLock();
+            if (!this.renewLock()) { void this.disconnect(); }
+            else if (expired) { void this.handshake({ silent: true }); }
+          }, 10000);
+        }
+        if (!window.navigation?.addEventListener && this.routeChanged && this.routeTimer === null) {
+          this.routeTimer = setInterval(() => { if (!document.hidden) { this.routeChanged(); } }, 500);
+        }
         void this.handshake();
-      } else { setStatus('另一标签页已连接 Zotero；从脚本菜单可切换'); }
+      } else {
+        setStatus(this.getLock().isLocked ? '另一标签页已连接 Zotero；从脚本菜单可切换'
+          : '无法保存连接状态，请检查篡改猴存储权限后重连');
+      }
     }
 
     handshake(options = {}) {
@@ -2151,11 +2244,17 @@
           }
           return;
         }
+        if (res.error === 'PAIRING_REJECTED') {
+          void this.disconnect();
+          setStatus('Zotero 已拒绝配对。请在 2 分钟后从脚本菜单重新连接。');
+          return;
+        }
         if (res.error === 'PAIRING_REQUIRED' || res.error === 'PAIRING_BUSY') {
           this.isConnected = false;
-          const code = /^[A-F0-9]{8}$/.test(res.code) ? res.code : '';
+          if (this.currentTaskId) { this.resetTaskState('pairing-required'); }
+          const code = res.error === 'PAIRING_REQUIRED' && typeof res.code === 'string' && /^[A-F0-9]{8}$/.test(res.code) ? res.code : '';
           const message = code ? '配对码 ' + code + '，请在 Zotero 侧栏核对并点击确认'
-            : '另一浏览器正在配对，请稍后再试';
+            : res.error === 'PAIRING_BUSY' ? '另一浏览器正在配对，请稍后再试' : '配对码无效，正在重新请求…';
           if (code && code !== this.pairingCode) { notify(message); }
           this.pairingCode = code;
           setStatus(message);
@@ -2198,6 +2297,9 @@
       this.handshakePromise = null;
       this.isRunning = false;
       this.isConnected = false;
+      this.pairingCode = '';
+      if (this.lockTimer !== null) { clearInterval(this.lockTimer); this.lockTimer = null; }
+      if (this.routeTimer !== null) { clearInterval(this.routeTimer); this.routeTimer = null; }
       this.heartbeatToken = null;
       this.killPoll();
       this.resetTaskState('disconnected');
@@ -2239,6 +2341,7 @@
     }
 
     checkTaskRoute() {
+      if (this.transferError) { throw new Error(this.transferError); }
       if (this.taskRoute && this.liveRoute() !== this.taskRoute) {
         throw new Error('网页已切换对话，已停止投递。请切回本文并检查草稿。');
       }
@@ -2311,6 +2414,8 @@
       this.isSendingUpdate = false;
       this.updateRetryCount = 0;
       this.updateSequence = 0;
+      this.fallbackAnswer = '';
+      this.networkThought = '';
       this.taskRoute = '';
       this.currentTaskId = null;
       this.transferError = '';
@@ -2365,12 +2470,15 @@
       const networkData = source === 'network';
       const chatGPTDom = this.config.name === 'ChatGPT' && source === 'chatgpt-dom';
       const geminiDom = this.config.name === 'Gemini' && source === 'gemini-dom';
-      if (chatGPTDom && this.lastDataSource === 'network') {
-        if (isGeminiTextExtension(this.accumulatedText, nextText)) {
+      if (chatGPTDom) {
+        // Typeset math and citations change the rendered prefix. A toolbar
+        // can confirm completion without supplying a better answer.
+        const network = this.chatGPTNetworkText || (this.lastDataSource === 'network' ? this.accumulatedText : '');
+        if (network && (this.chatGPTTransportDone || isGeminiTextExtension(network, nextText)
+          || (nextText.length <= network.length && !isGeminiTextExtension(nextText, network)))) {
           if (!isDone) { return; }
-          nextText = this.accumulatedText;
-        } else if (!isDone && nextText.length <= this.accumulatedText.length
-          && !isGeminiTextExtension(nextText, this.accumulatedText)) { return; }
+          return this.onNewData(network, true, 'network');
+        }
       }
       if (networkData && !isDone && this.lastDataSource === 'chatgpt-dom'
         && isGeminiTextExtension(this.accumulatedText, nextText)) { return; }
@@ -2382,17 +2490,27 @@
         && this.lastDataSource === 'gemini-dom' && isGeminiTextExtension(this.accumulatedText, nextText)) {
         return; // The page already supplied this prefix plus more of the same answer.
       }
-      const thinkingOnly = value => /^\s*<think>/i.test(value)
-        && !/<\/think>\s*\S/i.test(value);
       if (source === 'dom' && this.lastDataSource === 'network' && !thinkingOnly(this.accumulatedText)) { return; }
-      if (networkData && this.config.output?.type === 'network' && !['ChatGPT', 'Gemini'].includes(this.config.name)) {
-        if (!thinkingOnly(nextText)) { this.stopDomWatcher(); }
-        else if (this.lastDataSource === 'dom' && this.accumulatedText) { return; }
+      if (this.config.output?.type === 'network' && !['ChatGPT', 'Gemini'].includes(this.config.name)) {
+        if (source === 'dom') {
+          this.fallbackAnswer = nextText;
+          if (this.networkThought && !/^\s*<think>/i.test(nextText)) {
+            nextText = withThinking(nextText, this.networkThought);
+          }
+        } else if (networkData && thinkingOnly(nextText)) {
+          this.networkThought = nextText.replace(/^\s*<think>/i, '').replace(/<\/think>\s*$/i, '');
+          if (this.fallbackAnswer) { return this.onNewData(this.fallbackAnswer, isDone, 'dom'); }
+          isDone = false;
+        } else if (networkData) {
+          this.fallbackAnswer = '';
+          this.networkThought = '';
+          this.stopDomWatcher();
+        }
       }
       // Network parsers return the latest complete value, so even a shorter
       // replace/snapshot is authoritative. Before network data arrives,
       // retain the old length guard for unknown/DOM-compatible callers.
-      const stableText = networkData || chatGPTDom || geminiDom || (source === 'dom' && this.manualDomTick) ? nextText
+      const stableText = networkData || chatGPTDom || geminiDom || (source === 'dom' && (this.manualDomTick || this.networkThought)) ? nextText
         : (nextText.length < this.accumulatedText.length
           ? this.accumulatedText : (nextText || this.accumulatedText));
       const nextDone = Boolean(isDone);
@@ -2462,7 +2580,10 @@
           action: 'update', id: tid, text: textToSend || '', isDone: doneToSend,
           ...(this.transferError ? { failed: this.transferError } : {}),
           ...(this.taskRoute ? { url: this.liveRoute(), sent: Boolean(this.lastTask?.sendAcknowledged || this.lastTask?.send?.clicked) } : {}),
-          ...(this.supportsOrderedUpdates && Number.isSafeInteger(sequence) && sequence > 0 ? { updateSequence: sequence } : {}),
+          // A final failure after INVALID_SEQUENCE must not reuse an earlier
+          // sequence. Keep the local counter monotone to ignore stale ACKs.
+          ...(!finalAttempt && this.supportsOrderedUpdates && Number.isSafeInteger(sequence) && sequence > 0
+            ? { updateSequence: sequence } : {}),
           sessionSecret: this.sessionSecret,
         }, 8000);
         this.pendingUpdateRequest = request;
@@ -2479,6 +2600,7 @@
         }
         this.recordDiagnostic('update-response', !doneToSend && !response?.error);
         if (response?.error === 'SESSION_EXPIRED') {
+          this.isConnected = false;
           this.isSendingUpdate = false;
           this.hasPendingData = true;
           this.handshake({ silent: true });
@@ -2499,7 +2621,6 @@
             this.schedulePolling();
             return;
           }
-          if (response.error === 'INVALID_SEQUENCE') { this.updateSequence = 0; }
           return this.reportFailure(response.error === 'TEXT_TOO_LONG'
             ? '回答超过中继长度上限，已保留可接收的部分。请在网页查看完整回答。'
             : '回答顺序校验失败，请检查网页后重试。', true);
@@ -2530,7 +2651,7 @@
             return;
           }
           this.hasPendingData = true;
-          if (isEndpointMissing(error)) { this.handshake({ silent: true }); }
+          if (isEndpointMissing(error)) { this.isConnected = false; this.handshake({ silent: true }); }
           else {
             this.cancelUpdateRetry?.();
             this.cancelUpdateRetry = scheduleDeadline(() => {
@@ -2559,7 +2680,7 @@
             if (this.lastTask) { this.lastTask.heartbeatSchedulingDelayMs = delay; }
             this.recordDiagnostic('heartbeat-delayed');
           }
-          if (this.hasLock()) { this.forceLock(); }
+          if (this.hasLock()) { this.renewLock(); }
           await this.sendHeartbeat();
         }
         if (this.heartbeatToken === token) { this.heartbeatToken = null; }
@@ -2571,7 +2692,16 @@
       // Never send the new message shape to an old XPI: it would interpret
       // the missing text as an empty answer. Negotiate support at connect.
       if (!id || !this.isRunning || !this.isConnected || !this.supportsHeartbeat) { return; }
-      if (!this.doneSignal && this.taskStartedAt && Date.now() - this.taskStartedAt > TASK_WAIT_LIMIT_MS) {
+      // Never renew a finished task. A delayed page action can still hold
+      // the preparation guard even though the transport has already ended.
+      if (this.doneSignal) {
+        if (this.hasPendingData && !this.pendingUpdateRequest && !this.cancelUpdateRetry) {
+          this.isSendingUpdate = false;
+          this.flushData();
+        }
+        return;
+      }
+      if (this.taskStartedAt && Date.now() - this.taskStartedAt > TASK_WAIT_LIMIT_MS) {
         this.stopDomWatcher();
         await this.reportFailure('网页回答等待超时（20 分钟）；已保留收到的内容，但未确认回答完整，请检查网页。');
         return;
@@ -2614,6 +2744,7 @@
     }
 
     async executeTask(task) {
+      const interrupted = () => this.currentTaskId !== task.id || !this.isRunning || Boolean(this.transferError);
       try {
         this.killPoll();
         this.resetTaskState('replaced');
@@ -2659,37 +2790,37 @@
           // A newly opened page can claim the queued task before its editor mounts.
           await this.notifySidebar('正在等待网页加载附件输入区…');
           await this.waitForValue(() => {
-            if (this.currentTaskId !== task.id || !this.isRunning) { return true; }
+            if (interrupted()) { return true; }
             return this.pdfScope(this.taskEditor());
           }, SEND_BUTTON_WAIT_MS);
-          if (this.currentTaskId !== task.id || !this.isRunning) { return; }
+          if (interrupted()) { return; }
           editor = this.taskEditor();
         }
         protectDraft(editor);
         if (!prompt && !images.length && !pdfs.length) {
-          this.isSendingUpdate = false;
           this.onNewData('', true);
           return;
         }
         if (images.length && this.taskRoute) { await this.notifySidebar('正在上传截图…'); }
+        if (interrupted()) { return; }
         if (pdfs.length) {
           this.setTaskPhase('uploading');
           // Track each screenshot independently: a later upload can replace its preview.
           for (const image of images) {
             const receipt = await this.deliverImages([image], true);
-            if (this.currentTaskId !== task.id) { return; }
+            if (interrupted()) { return; }
             if (!receipt) { throw new Error('网页未确认本轮截图，请检查附件后重试。'); }
             receipts.push(receipt);
           }
           for (const pdf of pdfs) {
             receipts.push(await this.deliverPdf(pdf, task.id, uploadedPdfs));
             uploadedPdfs.push(pdf);
-            if (this.currentTaskId !== task.id) { return; }
+            if (interrupted()) { return; }
           }
         } else if (images.length) {
           this.setTaskPhase('uploading');
           const channel = await this.deliverImages(images);
-          if (this.currentTaskId !== task.id) { return; }
+          if (interrupted()) { return; }
           if (!channel) {
             protectDraft(this.taskEditor());
             this.setTaskPhase('waiting-manual-send');
@@ -2700,27 +2831,26 @@
             setStatus('网页未确认截图；请先检查预览，已有图片时无需再次粘贴');
             notify('网页未确认截图：请检查输入框；已有图片请直接发送，不要重复粘贴。没有图片时再 Ctrl+V；文字已自动填好。');
             if (prompt) { await this.fillInput(this.config.input.text, prompt, protectDraft); }
+            if (interrupted()) { return; }
             await this.notifySidebar('网页未确认截图：请先检查网页预览；已有图片时直接发送，无需再次粘贴。没有图片时再 Ctrl+V，问题文字已自动填好。');
             return;
           }
         }
-        if (this.currentTaskId !== task.id) { return; }
+        if (interrupted()) { return; }
         this.setTaskPhase('filling');
         this.checkTaskRoute();
         let filled = prompt ? await this.fillInput(inputConfig, prompt, protectDraft) : true;
-        if (this.currentTaskId !== task.id) { return; }
+        if (interrupted()) { return; }
         if (prompt && (!filled || !this.inputAccepts(inputConfig, prompt))) {
           protectDraft(this.taskEditor());
           filled = await this.refillByReplace(inputConfig, prompt, protectDraft);
         }
-        if (this.currentTaskId !== task.id) { return; }
+        if (interrupted()) { return; }
         if (this.taskStartedAt) {
           setStatus('输入完成 ' + ((Date.now() - this.taskStartedAt) / 1000).toFixed(1) + 's，正在发送…');
         }
         if (prompt && (!filled || !this.inputAccepts(inputConfig, prompt))) {
-          this.isSendingUpdate = false;
-          await this.reportFailure('无法把问题填入网页 AI 输入框（页面可能改版），请手动粘贴发送。');
-          return;
+          throw new Error('无法把问题填入网页 AI 输入框（页面可能改版），请手动粘贴发送。');
         }
         this.setTaskPhase('sending');
         const checkAttachments = pdfs.length ? () => {
@@ -2734,12 +2864,8 @@
           }
         } : null;
         const sent = await this.handleSend(this.config.input.send, this.config.input.message, checkAttachments);
-        if (this.currentTaskId !== task.id) { return; }
-        if (!sent) {
-          this.isSendingUpdate = false;
-          await this.reportFailure('未能确认网页 AI 发送；请手动点击发送按钮。');
-          return;
-        }
+        if (interrupted()) { return; }
+        if (!sent) { throw new Error('未能确认网页 AI 发送；请手动点击发送按钮。'); }
         this.lastTask.sendAcknowledged ||= !this.manualBaseline && !this.awaitingManualSend;
         if (this.taskRoute && (pdfs.length || images.length) && this.lastTask.sendAcknowledged) {
           void this.notifySidebar('附件已随问题发送，等待回答…');
@@ -2747,17 +2873,22 @@
         this.setTaskPhase(this.awaitingManualSend ? 'waiting-manual-send'
           : this.manualBaseline ? 'waiting-send-confirmation' : 'waiting-answer');
         if (!this.doneSignal && (this.config.output?.type === 'dom' || ['ChatGPT', 'Gemini'].includes(this.config.name))) { this.startDomWatcher(); }
-        this.isSendingUpdate = false;
-        this.flushData();
       } catch (error) {
-        if (this.currentTaskId !== task.id) { return; }
-        this.isSendingUpdate = false;
+        if (interrupted()) { return; }
         await this.reportFailure(String(error?.message || error || '任务执行失败'));
+      } finally {
+        // An interrupt queues a failure while the composer owns the send
+        // guard. Release it on every exit, never across tasks or live ACKs.
+        if (this.currentTaskId === task.id && !this.pendingUpdateRequest && !this.cancelUpdateRetry) {
+          this.isSendingUpdate = false;
+          this.flushData();
+        }
       }
     }
 
     async reportFailure(message, finalAttempt = false) {
       if (!this.currentTaskId || (this.transferError && !finalAttempt)) { return; }
+      if (!this.transferError) { this.updateRetryCount = 0; }
       // Latch failure before abort, so neither a stale progress ACK nor a
       // trailing DOM completion can publish a successful terminal snapshot.
       this.transferError = String(message).slice(0, 300);
@@ -3209,7 +3340,7 @@
 
     draftTileMatches({ text, labels }, name) {
       const normalize = value => value.normalize().replace(/\s+/g, ' ').trim();
-      const stripAction = value => value.replace(/^(?:(?:remove|delete|upload(?:ed)?|preview|download)(?:\s+(?:attachment|file))?(?:\s*[:：]\s*|\s+)|(?:移除|删除|预览|下载)\s*(?:附件|文件)?\s*[:：]?\s*)/i, '');
+      const stripAction = value => value.replace(/^(?:(?:remove|delete|upload(?:ed|ing)?|preview|download|open|view|close)(?:\s+(?:attachment|file|pdf))?(?:\s*[:：]\s*|\s+)|(?:移除|删除|预览|下载|已?上传|打开|关闭)\s*(?:附件|文件|pdf)?\s*[:：]?\s*)/i, '');
       const expected = normalize(name);
       const fullNames = labels.map(normalize).filter(value => /\.pdf$/i.test(value) && !/…|\.{3}/.test(value));
       if (fullNames.length) { return fullNames.every(value => value === expected || stripAction(value) === expected); }
@@ -3315,18 +3446,51 @@
         cardSelector,
         'button[aria-label*="remove" i]', 'button[aria-label*="移除"]', 'button[aria-label*="删除"]',
       ].join(',');
-      const matchesName = (value, removeLabel = false) => {
+      const matchesName = (value, expected, removeLabel, names) => {
         const label = (value || '').normalize().trim();
-        if (name === undefined) {
+        if (expected === undefined) {
+          if (names && !removeLabel && /\.pdf$/i.test(label)) { names.add(label); }
           return /\.pdf(?:$|\s+(?:uploading|processing|upload failed|上传中|处理中|上传失败|PDF|\d+(?:\.\d+)?\s*[KMGT]?B)$)/i.test(label)
             || /^application\/pdf$/i.test(label);
         }
-        if (label === name) { return true; }
-        if (removeLabel && label.endsWith(name)) {
-          const prefix = label.slice(0, -name.length);
+        if (label === expected) { return true; }
+        if (removeLabel && label.endsWith(expected)) {
+          const prefix = label.slice(0, -expected.length);
           return /^(?:(?:remove|delete)\s+(?:(?:attachment|file)\s*[:：]?\s+)?|(?:移除|删除)\s*(?:附件|文件)?\s*[:：]?\s*)$/i.test(prefix);
         }
-        return label.startsWith(name) && /^\s+(?:uploading|processing|upload failed|上传中|处理中|上传失败|PDF|\d+(?:\.\d+)?\s*[KMGT]?B)$/i.test(label.slice(name.length));
+        return label.startsWith(expected) && /^\s+(?:uploading|processing|upload failed|上传中|处理中|上传失败|PDF|\d+(?:\.\d+)?\s*[KMGT]?B)$/i.test(label.slice(expected.length));
+      };
+      const matchesCard = (node, expected, names) => {
+        const labels = [node, ...node.querySelectorAll('[title], [aria-label], [data-file-name], [data-filename]')];
+        let match = labels.some(el => ['title', 'aria-label', 'data-file-name', 'data-filename', 'data-mime-type'].some(key =>
+          matchesName(el.getAttribute(key), expected, (key === 'aria-label' || key === 'title') && el.matches('button, [role="button"]'), names)));
+        const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+        // A truncated filename can still have a separate PDF type badge on a file card.
+        const typeBadge = expected === undefined && node.matches('[class*="card" i], [class*="chip" i], [class*="preview" i], '
+          + '[data-testid*="card" i], [data-testid*="thumbnail" i], uploader-file-preview, file-preview, ms-file-chip');
+        while (!match && walker.nextNode()) {
+          const value = walker.currentNode.nodeValue;
+          match = matchesName(value, expected, false, names) || (typeBadge && /^\s*PDF\s*$/i.test(value));
+        }
+        return match;
+      };
+      const isTray = node => {
+        const list = node.matches('[data-testid*="list" i], [class*="list" i], '
+          + '[data-testid*="container" i]:not([data-testid*="card" i])');
+        if (!list && !node.matches('[data-testid*="container" i], [class*="container" i]')) { return false; }
+        // Metadata and icons can match cardSelector several times on one card.
+        // Only descend into populated items, independently of the requested name.
+        const item = /(?:^|[\s/])(?:attachment(?:[-_]?(?:item|card|chip|preview))?|file[-_]?(?:item|card|chip|preview|pill)|upload-preview)(?:\s|$)/i;
+        const parts = [], names = new Set();
+        let items = 0;
+        for (const child of node.querySelectorAll(cardSelector)) {
+          if (parts.some(part => part.contains(child)) || !matchesCard(child, undefined, names)) { continue; }
+          if (list || names.size > 1) { return true; }
+          parts.push(child);
+          if (item.test([child.className, child.getAttribute('data-testid')].join(' '))
+            || child.matches('uploader-file-preview, file-preview, ms-file-chip, [role="listitem"]')) { items++; }
+        }
+        return items > 1 || (items === 1 && parts.length === 1);
       };
       const tiles = this.usesShortPdfName() ? this.draftPdfTiles(scope, editor) : [];
       const cards = [];
@@ -3336,21 +3500,9 @@
       for (const node of scope.querySelectorAll(selector)) {
         if (tiles.some(({ tile }) => tile.contains(node) || node.contains(tile))) { continue; }
         if (cards.some(card => card.contains(node)) || editor.contains(node) || node.contains(editor)
-          || node.matches('input, img, [data-testid*="list" i], [data-testid*="container" i]')
-          || (node.matches('[class*="list" i], [class*="container" i]') && node.querySelector(cardSelector))
+          || node.matches('input, img') || isTray(node)
           || node.closest(this.conversationTurnSelector() + ', [role="tooltip"], [role="alert"], [role="listbox"], [role="menu"]')) { continue; }
-        const labels = [node, ...node.querySelectorAll('[title], [aria-label], [data-file-name], [data-filename]')];
-        let match = labels.some(el => ['title', 'aria-label', 'data-file-name', 'data-filename', 'data-mime-type'].some(key =>
-          matchesName(el.getAttribute(key), (key === 'aria-label' || key === 'title') && el.matches('button, [role="button"]'))));
-        const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
-        // A truncated filename can still have a separate PDF type badge on a file card.
-        const typeBadge = name === undefined && node.matches('[class*="card" i], [class*="chip" i], [class*="preview" i], '
-          + '[data-testid*="card" i], [data-testid*="thumbnail" i], uploader-file-preview, file-preview, ms-file-chip');
-        while (!match && walker.nextNode()) {
-          const value = walker.currentNode.nodeValue;
-          match = matchesName(value) || (typeBadge && /^\s*PDF\s*$/i.test(value));
-        }
-        if (match) { cards.push(node); }
+        if (matchesCard(node, name)) { cards.push(node); }
       }
       // Count one component per file even when Gemini puts the name on a
       // descendant's tooltip and the progress indicator on its sibling.
@@ -3385,7 +3537,7 @@
       const name = file.name.normalize();
       // Empty slots and persistent trays are not files. Only snapshot actual cards.
       const existingNodes = new Set(this.pdfCards(scope, editor));
-      const beforeCount = this.pdfCards(scope, editor, name).length;
+      const beforeCount = this.pdfCards(scope, editor, name).filter(node => this.controlIsVisible(node)).length;
       const initialPreviews = new Set(this.geminiFilePreviews(scope));
       const seenUploading = new WeakSet();
       const tooltipReaders = new Map();
@@ -3437,7 +3589,7 @@
             return { pending: true, identifying: !this.draftTileMatches({ labels, text }, name) };
           }
           let revealed = '';
-          if (!values.some(value => /\.pdf$/i.test(value) || /^z[0-9a-f]{6}$/i.test(value))) {
+          if (!confirmedCard && !values.some(value => /\.pdf$/i.test(value) || /^z[0-9a-f]{6}$/i.test(value))) {
             if (!tooltipReaders.has(preview)) { tooltipReaders.set(preview, this.probeGeminiFilename(preview)); }
             revealed = tooltipReaders.get(preview).read();
             if (revealed) { labels.push(revealed); }
@@ -3517,6 +3669,7 @@
         channel = await this.deliverTransfer(transfer, editor, this.attachmentFileInput(scope, editor, file.type), confirmed, taskId, { pdf: true });
       } finally {
         for (const probe of tooltipReaders.values()) { probe.release(); }
+        tooltipReaders.clear();
       }
       if (!channel) { throw new Error('未确认与本轮文件名匹配的 PDF 附件，已停止投递。请先检查网页附件状态。'); }
       if (this.currentTaskId !== taskId) { throw new Error('PDF 任务已取消。'); }
@@ -3584,26 +3737,50 @@
       this.lastUpload = { startedAt: new Date().toISOString(), beforeCount: before.count, attempts: [] };
       const taskId = this.currentTaskId;
       const imageName = transfer.files[0].name;
-      const localPreviews = new Map();
+      const previews = new Map();
+      const cdnResource = src => {
+        let url;
+        try { url = new URL(src); } catch { return ''; }
+        // Signatures expire. Keep the path and all other parameters (including
+        // file IDs) so a different thumbnail cannot inherit this receipt.
+        for (const key of [...url.searchParams.keys()]) {
+          if (/^(?:sig|signature|token|expires|policy|key-pair-id|x-(?:amz|goog)-(?:signature|date|expires|credential|security-token))$/i.test(key)) {
+            url.searchParams.delete(key);
+          }
+        }
+        return url.href;
+      };
       const imageKeys = capture => new Set(this.newAttachments(before).filter(node => this.controlIsVisible(node)).map(node => {
         const src = node.matches('img') ? node.getAttribute('src')
           : node.style.backgroundImage.match(/url\(["']?([^"')]+)["']?\)/i)?.[1];
         if (/^(?:blob:|data:image\/)/i.test(src)) {
-          if (capture) { localPreviews.set(node, { src }); }
+          if (capture) { previews.set(node, { key: src }); }
           return src;
         }
-        // A local preview may be promoted to a CDN URL during a later PDF
-        // upload. Trust that transition only on the original screenshot node.
-        const original = localPreviews.get(node);
-        if (original && /^https:\/\//i.test(src)) {
+        if (/^https:\/\//i.test(src)) {
+          // The first preview can already be remote. Only bind a fresh node
+          // in this composer, never a URL refresh on an older attachment.
+          let original = previews.get(node);
+          if (!original && (!capture || before.nodes.has(node) || before.scope === document.body
+            || node.closest(this.conversationTurnSelector() + ', nav, aside, [role="menu"], [role="tooltip"]'))) { return null; }
           const editor = this.taskEditor();
           if (!editor || this.pdfCards(before.scope, editor).some(card => card.contains(node))) { return null; }
-          original.cdn ??= src;
-          return original.cdn === src ? original.src : null;
+          const cdn = cdnResource(src);
+          if (!cdn) { return null; }
+          if (!original) { original = { key: node }; previews.set(node, original); }
+          original.cdn ??= cdn;
+          return original.cdn === cdn ? original.key : null;
         }
         const labels = [node.textContent, node.getAttribute('aria-label'), node.title];
         return labels.some(label => label?.includes(imageName)) ? imageName : null;
       }).filter(Boolean));
+      let keys;
+      const captureKeys = () => {
+        const candidates = imageKeys(true);
+        // An unrelated icon can appear alongside the screenshot. Prefer the
+        // local preview or exact filename, and require a unique remote node.
+        return candidates.size > 1 ? new Set([...candidates].filter(key => typeof key === 'string')) : candidates;
+      };
       const confirmed = async (channel) => {
         const attempt = { channel, accepted: false, ready: false, newPreviews: 0 };
         this.lastUpload.attempts.push(attempt);
@@ -3614,7 +3791,7 @@
         if (this.currentTaskId !== taskId || (taskId && !this.isRunning)) { return null; }
         attempt.accepted = true;
         attempt.newPreviews = this.newAttachments(before).length;
-        if (requireReceipt) { imageKeys(true); }
+        if (requireReceipt) { keys = captureKeys(); }
         setStatus('图片已到网页，正在等待上传完成…');
         try { await this.waitAttachmentsReady(before, taskId); }
         catch (error) { attempt.error = String(error?.message || error); throw error; }
@@ -3627,9 +3804,10 @@
       const picker = this.pickFileInput(before.scope, input, Array.from(transfer.files, file => file.type));
       const channel = await this.deliverTransfer(transfer, input, picker, confirmed, taskId);
       if (!channel || !requireReceipt) { return channel; }
-      const keys = imageKeys(true);
-      if (!keys.size) { throw new Error('网页未显示可核对的本轮截图预览，请检查附件后重试。'); }
-      return () => [...imageKeys()].some(key => keys.has(key)) ? 'ready' : '截图附件已消失，请检查网页后重试。';
+      if (!keys?.size) { keys = captureKeys(); }
+      const present = () => [...imageKeys()].some(key => keys.has(key));
+      if (!present()) { throw new Error('网页未显示可核对的本轮截图预览，请检查附件后重试。'); }
+      return () => present() ? 'ready' : '截图附件已消失，请检查网页后重试。';
     }
 
     async deliverTransfer(transfer, input, fileInput, confirmed, taskId, { pdf = false } = {}) {
@@ -3941,14 +4119,16 @@
         if (!cards.length) { readySince = null; return null; }
         // Text cards include a paper excerpt. Read individual status labels
         // rather than searching the entire excerpt for words like "processing".
-        const failure = /upload failed|failed to upload|上传失败|上传出错|文件太大|file too large|unsupported file/i;
+        const failure = /upload failed|failed to upload|upload error|上传失败|上傳失敗|上传出错|上傳出錯|文件太大|檔案太大|file too large|unsupported file/i;
         const processing = /^(?:(?:uploading|processing|scanning)(?: (?:file|image|attachment))?|上传中|正在上传|处理中|正在处理)(?:[\s.…:：]|\d+%)*$/i;
         let failed = false, pending = false;
         const readStatus = (node, value) => {
           if (!value) { return; }
-          const status = value.trim().replace(/^(?:.+\.(?:png|jpe?g|webp|gif|txt)|pasted text|粘贴的文本)[\s:：·-]+/i, '');
+          // A filename is a leading token. A citation such as "See fig.png - ..."
+          // belongs to the paper excerpt and must not expose a new status prefix.
+          const status = value.trim().replace(/^(?:\S+\.(?:png|jpe?g|webp|gif|txt)|zotero-[\d-]*(?:…|\.{3})|pasted text|已?粘贴的文本|已?貼上的文字)[\s:：·-]+/i, '');
           const match = failure.exec(status);
-          if (match && (!match.index || /^(?:image |file |图片|文件)$/i.test(status.slice(0, match.index))
+          if (match && (/^(?:(?:error|warning|错误|錯誤|警告|提示|⚠\uFE0F?|!|×)[\s:：-]*)?(?:image |file |图片|圖片|文件|檔案)?$/i.test(status.slice(0, match.index))
             || node.closest('[role="alert"], [role="status"], [aria-live="assertive"]'))) {
             failed ||= this.controlIsVisible(node);
           }
@@ -4049,8 +4229,15 @@
       if (!baseline || !messages.length) { return null; }
       // Editing, expanding, or remounting an old question isn't a send.
       // Prefer the first turn after the old boundary, even if history grew above it.
-      const previous = messages.indexOf(baseline.last);
+      let previous = messages.indexOf(baseline.last);
       const grew = messages.length > baseline.count;
+      // Older turns can be prepended while the whole list is remounted.
+      // Recover the old boundary before interpreting the increased count.
+      if (previous < 0 && grew && baseline.last) {
+        const lastText = baseline.last.textContent.trim();
+        previous = messages.findIndex((node, i) => i >= baseline.count - 1 && (baseline.lastIdentity
+          ? this.messageIdentity(node) === baseline.lastIdentity : lastText && node.textContent.trim() === lastText));
+      }
       const next = previous >= 0 ? messages[previous + 1] : grew ? messages[baseline.count] : messages.at(-1);
       if (!next || baseline.users.has(next)) { return null; }
       const identity = this.messageIdentity(next);
@@ -4110,12 +4297,16 @@
       const generation = /\bstop(?:ping)? (?:generating|generation|streaming|response|responding)\b|\bcancel(?:l?ing)? (?:response|generation)\b|(?:停止|终止)(?:生成|回答|回复|响应|输出)/i;
       // Never click a control that has switched to dictation or screen sharing.
       // Its square stop icon is not evidence of an answer being generated.
-      const media = /\b(?:recording|listening|speaking|reading|aloud|sharing|dictation|voice|microphone|playback|audio)\b|语音|朗读|录音|录制|麦克风|共享|分享|播放|听写/i;
+      const media = /\b(?:recording|listening|speaking|reading|aloud|sharing|dictation|voice|microphone|playback|audio|video)\b|语音|朗读|录音|录制|麦克风|共享|分享|播放|听写|视频/i;
       if (labels.some(label => media.test(label))) { return 'media'; }
       if (nodes.some(node => node.matches('[data-testid="stop-button"]'))
         || labels.some(label => generation.test(label))) { return 'generation'; }
-      if (labels.some(label => /^(?:stop(?:ping)?|停止|终止)(?:…|\.{3})?$/i.test(label))
-        && nodes.some(node => node.matches(this.config.input.send))) { return 'generation'; }
+      if (labels.some(label => /^(?:stop(?:ping)?|停止|终止)(?:…|\.{3})?$/i.test(label))) {
+        return nodes.some(node => node.matches(this.config.input.send)) ? 'generation' : '';
+      }
+      // A different Stop action (e.g. "停止思考") must not be clicked either.
+      if (labels.some(label => /\b(?:stop|cancel)\b|停止|终止|取消/i.test(label))) { return 'other'; }
+      if (labels.some(label => /\b(?:send|submit)\b|发送|發送|傳送|提交/i.test(label))) { return ''; }
       // Material icons are usually aria-hidden even when visibly rendered.
       // Ignore only the icon's own ARIA flag, never hidden ancestors or CSS.
       const roots = [control, control.shadowRoot, inner.shadowRoot].filter(Boolean);
@@ -4168,11 +4359,13 @@
         else { this.assertComposerPdfs(this.taskEditor()); }
       };
       const taskId = this.currentTaskId;
-      const cancelled = () => this.currentTaskId !== taskId || (taskId && !this.isRunning);
+      const cancelled = () => this.transferError || this.currentTaskId !== taskId || (taskId && !this.isRunning);
+      if (cancelled()) { return false; }
       if (this.config.name === 'ChatGPT' && !this.chatGPTBaseline) { this.captureChatGPTTurn(); }
       const gemini = this.config.name === 'Gemini';
       const baseline = this.captureBaseline(gemini ? 'user-query, user-query-content' : messageSelector);
       const streamingBefore = this.composerStreaming();
+      const answerBefore = this.accumulatedText;
       const requestStarts = this.proxy?.requestStarts.get(taskId) || 0;
       this.killPoll();
       this.isSendingUpdate = true;
@@ -4194,26 +4387,28 @@
         }
         return inputWasNonEmpty;
       };
-      let clicked = false;
-      let buttonWasStreaming = false;
       const sendConfirmed = (button = null) => {
-        if (sendDiagnostic.acknowledgement || this.transferError) { return true; }
+        if (sendDiagnostic.acknowledgement) { return true; }
         const advanced = this.conversationAdvanced(baseline);
         const requestStarted = (this.proxy?.requestStarts.get(taskId) || 0) > requestStarts;
         const cleared = inputWasCleared();
         const composerStreaming = this.composerStreaming();
-        const transitioned = clicked && !buttonWasStreaming && this.controlIsVisible(button)
-          && this.sendButtonAccepted(button);
+        // A button is supplied only after dispatch starts. Some sites submit
+        // on mouse down or up, before a click can safely be attempted.
+        const activated = Boolean(button);
+        const transitioned = activated && this.controlIsVisible(button) && this.sendButtonAccepted(button);
         if (gemini && (composerStreaming || transitioned)) { this.geminiSawStop = true; }
         Object.assign(sendDiagnostic, { editorAfterChars: this.readText(document.querySelector(inputConfig.selector)).length,
           newUserTurn: advanced, responseRequestStarted: requestStarted, composerStreaming });
+        const networkAnswer = this.lastDataSource === 'network' && this.accumulatedText
+          && (activated || (this.accumulatedText !== answerBefore && (cleared || this.doneSignal)));
         const reason = gemini
           ? (advanced ? 'new-user-turn'
-            : clicked && this.lastDataSource === 'network' && this.accumulatedText ? 'network-answer'
+            : networkAnswer ? 'network-answer'
               : cleared && transitioned && composerStreaming ? 'composer-transition' : '')
           : (advanced ? 'new-user-turn' : this.accumulatedText ? 'answer'
-            : clicked && cleared ? 'editor-cleared'
-              : transitioned || (clicked && !streamingBefore && composerStreaming) ? 'generating-control' : '');
+            : activated && cleared ? 'editor-cleared'
+              : transitioned || (activated && !streamingBefore && composerStreaming) ? 'generating-control' : '');
         if (reason) { sendDiagnostic.acknowledgement = reason; }
         return Boolean(reason);
       };
@@ -4224,14 +4419,11 @@
           const scope = checkAttachments ? this.pdfScope(this.taskEditor())
             : gemini ? this.composerWatchScope() : form?.querySelector(send) ? form : document;
           if (!scope) { return null; }
-          if (!gemini) {
-            const button = this.findUsable(send, scope);
-            return button && !this.stopControlKind(button) ? button : null;
-          }
-          const buttons = this.geminiSendButtons(scope, send).filter(button => this.controlIsVisible(button));
+          const buttons = gemini ? this.geminiSendButtons(scope, send) : scope.querySelectorAll(send);
           const disabled = ':disabled, [disabled], [aria-disabled="true"]';
           let available = null;
           for (const button of buttons) {
+            if (!this.controlIsVisible(button)) { continue; }
             const kind = this.stopControlKind(button);
             if (kind === 'generation') { return null; }
             if (!kind && !available && !button.closest(disabled) && !button.getRootNode().host?.closest(disabled)
@@ -4246,12 +4438,15 @@
           return button ? { button } : null;
         }, SEND_BUTTON_WAIT_MS);
         if (cancelled()) { return false; }
-        if (ready?.manual) {
+        // The site may have consumed the draft between resolving the wait
+        // and resuming here, even when the wait returned a button or timed out.
+        if (ready?.manual || sendConfirmed()) {
           this.acknowledgeManualSend(sendDiagnostic.acknowledgement);
           if (this.config.output.assistant && !this.accumulatedText) { this.startDomWatcher(baseline); }
           return true;
         }
         checkDraft();
+        if (cancelled()) { return false; }
         const button = ready?.button;
         sentButton = button;
         if (!button) {
@@ -4263,30 +4458,32 @@
           this.notifySidebar('网页未找到发送按钮：请手动点击发送，或回到侧栏重新发送。');
           return true;
         }
-        // Wall-clock deadlines, not iteration counts: background tabs clamp
-        // setTimeout to >=1s, so a 25x100ms loop would stretch to 25s and the
-        // send would visibly fire only when the tab regains focus.
+        const checkButton = () => {
+          if (findButton() !== button) {
+            throw new Error(this.config.name + ' 发送按钮已切换或不可用，请检查网页中的本轮对话和草稿。');
+          }
+        };
         setStatus('正在输入并发送…');
-        buttonWasStreaming = this.sendButtonAccepted(button);
-        button.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, composed: gemini }));
-        button.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, composed: gemini }));
-        if (cancelled()) { return false; }
-        checkDraft();
-        if (findButton() !== button) {
+        for (const type of ['mousedown', 'mouseup']) {
+          checkButton();
+          button.dispatchEvent(new MouseEvent(type, { bubbles: true, composed: gemini }));
+          if (cancelled()) { return false; }
           if (sendConfirmed(button)) { return true; }
-          throw new Error(this.config.name + ' 发送按钮已切换或不可用，请检查网页中的本轮对话和草稿。');
         }
-        clicked = true;
+        checkDraft();
+        if (cancelled()) { return false; }
+        checkButton();
         Object.assign(sendDiagnostic, { clicked: true, clickedAt: new Date().toISOString(),
           buttonBefore: { tag: button.localName, testId: button.getAttribute('data-testid'),
             ariaLabel: button.getAttribute('aria-label'), disabled: Boolean(button.disabled) } });
         this.recordDiagnostic('send-click');
         button.click();
-        if (gemini && document.hidden && !cancelled() && !sendConfirmed(button)) {
+        if (cancelled()) { return false; }
+        if ((gemini || this.config.name === 'ChatGPT') && document.hidden && !sendConfirmed(button)) {
           // The turn can mount well after the click in a background tab.
           // Let the DOM watcher and relay wakes confirm without another click.
           this.manualBaseline = baseline;
-          setStatus('已点击发送，正在等待 Gemini 确认…');
+          setStatus('已点击发送，正在等待 ' + this.config.name + ' 确认…');
           return true;
         }
         await this.waitForValue(() => (cancelled() || sendConfirmed(button) ? true : null), 15000);
@@ -4348,10 +4545,9 @@
     captureChatGPTTurn() {
       const selector = '[data-message-author-role="assistant"]';
       const answers = Array.from(document.querySelectorAll(selector));
-      const users = Array.from(document.querySelectorAll('[data-message-author-role="user"]'));
       this.chatGPTBaseline = {
+        ...this.captureBaseline('[data-message-author-role="user"]'),
         answers: new Set(answers), answerIDs: new Set(answers.map(node => node.getAttribute('data-message-id')).filter(Boolean)),
-        users: new Set(users), userIDs: new Set(users.map(node => node.getAttribute('data-message-id')).filter(Boolean)),
       };
       this.chatGPTUser = null;
       this.chatGPTStableText = '';
@@ -4404,11 +4600,11 @@
         transportDone: Boolean(this.chatGPTTransportDone) };
       if (this.lastTask) { this.lastTask.dom = reading; }
       const follows = (node, before) => Boolean(before.compareDocumentPosition(node) & 4);
-      const users = Array.from(document.querySelectorAll('[data-message-author-role="user"]'));
+      const users = this.conversationUsers(baseline.selector);
       reading.users = users.length;
       if (!this.chatGPTUser || !this.chatGPTUser.isConnected) {
-        this.chatGPTUser = users.find(node => !baseline.users.has(node)
-          && !baseline.userIDs.has(node.getAttribute('data-message-id')));
+        this.chatGPTStableSince = null;
+        this.chatGPTUser = this.newUserTurn(baseline, users);
       }
       if (!this.chatGPTUser) { reading.waitingFor = 'new-user-boundary'; return; }
       if (this.manualBaseline) { this.acknowledgeManualSend('new-user-turn'); }
@@ -4418,11 +4614,11 @@
         !baseline.answers.has(node) && !baseline.answerIDs.has(node.getAttribute('data-message-id'))
         && follows(node, this.chatGPTUser) && (!nextUser || follows(nextUser, node)));
       reading.boundAnswers = answers.length;
-      if (!answers.length) { reading.waitingFor = 'new-answer-boundary'; return; }
+      if (!answers.length) { this.chatGPTStableSince = null; reading.waitingFor = 'new-answer-boundary'; return; }
       const text = answers.map(chatGPTAnswerMarkdown).filter(Boolean).join('\n\n');
       reading.textLength = text.length;
-      if (!text) { reading.waitingFor = 'answer-text'; return; }
-      if (text !== this.chatGPTStableText) {
+      if (!text) { this.chatGPTStableSince = null; reading.waitingFor = 'answer-text'; return; }
+      if (text !== this.chatGPTStableText || this.chatGPTStableSince === null) {
         this.chatGPTStableText = text;
         this.chatGPTStableSince = Date.now();
         this.onNewData(text, false, 'chatgpt-dom');
@@ -4436,8 +4632,9 @@
                 .test((control.getAttribute('aria-label') || '').trim()))));
       const active = (this.proxy?.activeStreams.get(this.currentTaskId) || 0)
         + (this.proxy?.activeRequests.get(this.currentTaskId) || 0);
-      const busy = this.composerWatchScope()?.matches('[aria-busy="true"]')
-        || this.composerWatchScope()?.querySelector('[aria-busy="true"]');
+      const scope = this.composerWatchScope();
+      const busy = scope && [scope, ...scope.querySelectorAll('[aria-busy="true"]')]
+        .some(node => node.matches('[aria-busy="true"]') && this.controlIsVisible(node));
       const streaming = this.taskEditor() ? this.composerStreaming() : this.hasStreamingControl();
       Object.assign(reading, { actions, busy: Boolean(busy), streaming });
       // A terminal response plus a settled current-turn DOM is completion

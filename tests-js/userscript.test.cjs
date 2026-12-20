@@ -82,6 +82,66 @@ test('failure wins over an in-flight snapshot, cancels completion and frees the 
   assert.equal(requests.at(-1).payload.action, 'poll');
 });
 
+for (const stage of ['fill', 'send', 'throw', 'image']) {
+  test('interrupt during ' + stage + ' releases the task exactly once and resumes polling', async t => {
+    const { connector: c, window } = setup();
+    t.after(() => window.close());
+    c.startConnection = () => {};
+    c.isRunning = c.isConnected = c.supportsHeartbeat = c.supportsOrderedUpdates = true;
+    c.hasLock = () => true;
+    const calls = [];
+    window.GM_xmlhttpRequest = req => {
+      const payload = JSON.parse(req.data);
+      calls.push(payload);
+      if (payload.action === 'update') { queueMicrotask(() => reply(req, { ok: true })); }
+      return { abort() {} };
+    };
+    const interrupt = () => {
+      c.proxy.interrupt(c.currentTaskId, c.captureEpoch);
+      if (stage === 'throw') { throw new Error('second failure'); }
+      return false;
+    };
+    const messages = [{ type: 'text', text: 'hello' }];
+    if (stage === 'image') { messages.push({ type: 'image', data: 'image' }); }
+    c.deliverImages = interrupt;
+    c.fillInput = stage === 'send' ? () => true : interrupt;
+    c.inputAccepts = () => true;
+    c.refillByReplace = () => false;
+    c.handleSend = interrupt;
+    await c.executeTask({ id: 'failed-' + stage, messages });
+    await settleBrowser();
+    const updates = calls.filter(p => p.action === 'update');
+    assert.equal(updates.length, 1);
+    assert.match(updates[0].failed, /中断/);
+    assert.equal(updates[0].isDone, true);
+    assert.equal(c.lastTask.sendAcknowledged, false);
+    assert.equal(c.currentTaskId, null);
+    assert.equal(c.isSendingUpdate, false);
+    assert.equal(calls.at(-1).action, 'poll');
+  });
+}
+
+test('a pending terminal update is sent instead of renewing its lease', async t => {
+  const { connector: c, window } = setup();
+  t.after(() => window.close());
+  c.startConnection = () => {};
+  c.isRunning = c.isConnected = c.supportsHeartbeat = c.isSendingUpdate = true;
+  c.currentTaskId = 'stalled';
+  const updates = [];
+  window.GM_xmlhttpRequest = req => {
+    updates.push(JSON.parse(req.data));
+    if (updates.at(-1).heartbeat) { queueMicrotask(() => reply(req, { ok: true })); }
+    return { abort() {} };
+  };
+  c.proxy.interrupt('stalled', c.captureEpoch);
+  await c.sendHeartbeat();
+  await c.sendHeartbeat();
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].isDone, true);
+  assert.match(updates[0].failed, /中断/);
+  c.resetTaskState();
+});
+
 test('empty polls and repeated offers yield to a cancellable delay', async t => {
   const { connector: c, window } = setup();
   t.after(() => window.close());
@@ -111,6 +171,7 @@ test('a permanent relay rejection ends the task without retrying the same invali
     t.after(() => window.close());
     c.isRunning = c.isConnected = c.supportsOrderedUpdates = true;
     c.currentTaskId = 'rejected';
+    c.updateSequence = 12;
     c.accumulatedText = 'received text';
     const payloads = [];
     window.GM_xmlhttpRequest = req => {
@@ -122,6 +183,7 @@ test('a permanent relay rejection ends the task without retrying the same invali
     await settleBrowser();
     assert.equal(c.currentTaskId, null);
     assert.ok(payloads.at(-1).failed);
+    if (error === 'INVALID_SEQUENCE') { assert.equal(payloads.at(-1).updateSequence, undefined); }
     assert.ok(payloads.length <= 2);
     assert.ok(!c.cancelUpdateRetry);
   }
@@ -162,6 +224,19 @@ test('ChatGPT DOM prefix cannot regress a network answer and a later network del
   c.onNewData('correct plus tentative content', false, 'chatgpt-dom');
   c.onNewData('cor', true, 'network');
   assert.equal(c.accumulatedText, 'cor', 'an authoritative final replace must win');
+});
+
+test('a short differently formatted ChatGPT DOM completion preserves the network formula and tail', t => {
+  const { connector: c, window } = setup('https://chatgpt.com/');
+  t.after(() => window.close());
+  c.isRunning = c.isSendingUpdate = true;
+  c.currentTaskId = 'latex';
+  const full = '推导 $\\frac{a}{b}$。\n\n最后的说明。';
+  c.onNewData(full, false, 'network');
+  c.onNewData('推导 a/b。', true, 'chatgpt-dom');
+  assert.equal(c.doneSignal, true);
+  assert.equal(c.accumulatedText, full);
+  assert.equal(c.lastDataSource, 'network');
 });
 
 test('an unacknowledged failure is never sent as success or retried as a second question', async t => {
@@ -263,6 +338,36 @@ test('ChatGPT DOM export preserves list starts, backticks and unique nested tabl
   assert.match(c.accumulatedText, /4\. one\n5\. two/);
   assert.ok(c.accumulatedText.includes('``a`b``'));
   assert.equal(c.accumulatedText.split('inner').length, 2);
+});
+
+test('ChatGPT ignores prepended history and hidden busy icons, restarting stability after blank text', t => {
+  const { connector: c, window } = setup('https://chatgpt.com/',
+    '<main><div data-message-author-role="user" data-message-id="old">old</div></main>'
+    + '<form><textarea id="prompt-textarea"></textarea><i hidden aria-busy="true"></i></form>');
+  t.after(() => window.close());
+  c.currentTaskId = 'chat';
+  c.isRunning = c.isSendingUpdate = true;
+  c.captureChatGPTTurn();
+  const main = window.document.querySelector('main');
+  c.composerWatchScope = () => window.document.querySelector('form');
+  main.insertAdjacentHTML('afterbegin', '<div data-message-author-role="user">earlier</div>'
+    + '<div data-message-author-role="assistant">ignore</div>');
+  c.sampleChatGPTAnswer();
+  assert.equal(c.accumulatedText, '');
+  main.insertAdjacentHTML('beforeend', '<div data-message-author-role="user">question</div>'
+    + '<article><div data-message-author-role="assistant" id="reply">new</div><button aria-label="Copy"></button></article>');
+  c.sampleChatGPTAnswer();
+  assert.equal(c.accumulatedText, 'new');
+  c.chatGPTStableSince -= 2000;
+  const answer = main.querySelector('#reply');
+  answer.textContent = '';
+  c.sampleChatGPTAnswer();
+  answer.textContent = 'new';
+  c.sampleChatGPTAnswer();
+  assert.equal(c.doneSignal, false);
+  c.chatGPTStableSince -= 2000;
+  c.sampleChatGPTAnswer();
+  assert.equal(c.doneSignal, true);
 });
 
 test('ChatGPT final DOM is bound to the new turn and preserves math without duplicated glyphs', async (t) => {
@@ -1620,6 +1725,56 @@ test('a pairing challenge is shown until local approval without exposing device 
   assert.equal(h.dom.window.document.body.textContent.includes(token), false);
 });
 
+test('a rejected browser stops retrying and releases the lease for another tab', async t => {
+  const h = browserHarness({ respond(req) {
+    reply(req, req.payload.action === 'connect' ? { error: 'PAIRING_REJECTED' } : { ok: true });
+  } });
+  t.after(() => h.dom.window.close());
+  await settleBrowser();
+  const c = h.dom.window.__ZRA_TEST__.connector;
+  assert.equal(c.isRunning, false);
+  assert.equal(c.hasLock(), false);
+  assert.equal(c.reconnectTimer, null);
+  assert.equal(c.lockTimer, null);
+  assert.equal(c.routeTimer, null);
+  assert.match(h.dom.window.document.querySelector('#zra-relay-status').textContent, /已拒绝/);
+});
+
+test('a required pairing clears stale work and malformed challenges never display busy', async t => {
+  const h = browserHarness({ respond(req) {
+    if (req.payload.action === 'connect') reply(req, { error: 'PAIRING_REQUIRED', code: 'invalid' });
+  } });
+  t.after(() => h.dom.window.close());
+  await settleBrowser();
+  const c = h.dom.window.__ZRA_TEST__.connector;
+  c.currentTaskId = 'old';
+  c.hasPendingData = true;
+  await c.handshake();
+  assert.equal(c.currentTaskId, null);
+  assert.equal(c.hasPendingData, false);
+  assert.match(h.dom.window.document.querySelector('#zra-relay-status').textContent, /配对码.*无效/);
+});
+
+test('pairing retries keep one device token if the script manager silently drops it', async t => {
+  const { connector: c, window } = setup();
+  t.after(() => window.close());
+  c.startConnection = () => {};
+  c.isRunning = true;
+  c.hasLock = () => true;
+  const tokens = [];
+  window.GM_xmlhttpRequest = req => {
+    tokens.push(JSON.parse(req.data).pairingToken);
+    queueMicrotask(() => reply(req, { error: 'PAIRING_REQUIRED', code: 'A3C7B841' }));
+    return { abort() {} };
+  };
+  await c.handshake();
+  await c.handshake();
+  assert.equal(tokens.length, 2);
+  assert.equal(tokens[0], tokens[1]);
+  window.GM_setValue = () => { throw new Error('storage disabled'); };
+  assert.equal(c.forceLock(), false);
+});
+
 test('an expired lock cannot claim work, and a cancelled navigation keeps the page connected', async t => {
   const h = browserHarness({ respond(req) {
     if (req.payload.action === 'connect') reply(req, { status: 'connected' });
@@ -1646,7 +1801,7 @@ test('diagnostics evict earlier runtimes first when the combined snapshot is too
   assert.equal(c.traceStorageAvailable, true);
 });
 
-test('a thinking-only stream keeps the manual DOM fallback available', () => {
+test('a thinking-only stream keeps the manual DOM fallback available and preserves the thought', () => {
   const { connector: c } = setup('https://chat.deepseek.com/');
   c.currentTaskId = 'deepseek';
   c.isRunning = c.isSendingUpdate = true;
@@ -1655,7 +1810,33 @@ test('a thinking-only stream keeps the manual DOM fallback available', () => {
   c.onNewData('<think>still reasoning</think>', false, 'network');
   assert.equal(c.domWatchInterval, 999);
   c.onNewData('final answer', true, 'dom');
-  assert.equal(c.accumulatedText, 'final answer');
+  assert.equal(c.accumulatedText, '<think>still reasoning</think>\nfinal answer');
+});
+
+test('a terminal reasoning frame can complete an existing fallback answer without losing it', t => {
+  const { connector: c, window } = setup('https://claude.ai/');
+  t.after(() => window.close());
+  c.currentTaskId = 'claude';
+  c.isRunning = c.isSendingUpdate = true;
+  c.onNewData('answer', false, 'dom');
+  c.onNewData('<think>thought', false, 'network');
+  c.onNewData('answer with tail', false, 'dom');
+  c.onNewData('<think>thought continues</think>', true, 'network');
+  assert.equal(c.accumulatedText, '<think>thought continues</think>\nanswer with tail');
+  assert.equal(c.doneSignal, true);
+});
+
+test('capture setup is idempotent and tolerates pages without XHR', t => {
+  const { connector: c, window } = setup('https://chatgpt.com/', undefined, win => { win.fetch = async () => ({}); });
+  t.after(() => window.close());
+  const { fetch } = window, { open } = window.XMLHttpRequest.prototype;
+  c.proxy.setupFetch();
+  c.proxy.setupXHR();
+  assert.equal(window.fetch, fetch);
+  assert.equal(window.XMLHttpRequest.prototype.open, open);
+  const bare = setup('https://chatgpt.com/', undefined, win => { delete win.XMLHttpRequest; });
+  t.after(() => bare.window.close());
+  assert.ok(bare.connector.proxy);
 });
 
 test('automatic browser handshake passes the Zotero 10 request gate', async (t) => {
@@ -2128,14 +2309,42 @@ test('mixed upload follows the same local screenshot to a CDN, never a replaceme
   t.after(() => window.close());
   const editor = window.document.querySelector('textarea');
   const img = window.document.createElement('img');
-  editor.addEventListener('paste', () => { img.src = 'blob:screenshot'; editor.after(img); });
+  editor.addEventListener('paste', () => {
+    img.src = 'blob:screenshot'; editor.after(img);
+    editor.insertAdjacentHTML('afterend', '<img src="https://cdn.example/profile.png">');
+  });
   c.waitAttachmentsReady = async () => {};
   const receipt = await c.deliverImages([{ data: 'aQ==', mediaType: 'image/png' }], true);
-  img.src = 'https://cdn.example/screenshot.png';
+  img.src = 'https://cdn.example/screenshot.png?sig=first';
   assert.equal(receipt(), 'ready');
+  img.src = 'https://cdn.example/screenshot.png?sig=renewed';
+  assert.equal(receipt(), 'ready');
+  img.src = 'https://cdn.example/other.png?sig=renewed';
+  assert.match(receipt(), /截图附件已消失/);
   const replacement = img.cloneNode();
   replacement.src = 'https://cdn.example/pdf.png';
   img.replaceWith(replacement);
+  assert.match(receipt(), /截图附件已消失/);
+});
+
+test('an initial CDN screenshot receipt stays bound to the new node and resource', async t => {
+  const { connector: c, window } = setup('https://chatgpt.com/', '<form><textarea id="prompt-textarea"></textarea></form>');
+  t.after(() => window.close());
+  const editor = window.document.querySelector('textarea');
+  const img = window.document.createElement('img');
+  img.src = 'https://cdn.example/preview?id=1&sig=first';
+  editor.addEventListener('paste', () => editor.after(img));
+  c.waitAttachmentsReady = async () => {};
+  const receipt = await c.deliverImages([{ data: 'aQ==', mediaType: 'image/png' }], true);
+  img.src = 'https://cdn.example/preview?id=1&sig=second';
+  assert.equal(receipt(), 'ready');
+  img.src = 'https://cdn.example/preview?id=2&sig=second';
+  assert.match(receipt(), /截图附件已消失/);
+  img.src = 'https://cdn.example/preview?id=1&sig=second';
+  editor.insertAdjacentHTML('afterend', '<div class="file-card">paper.pdf</div>');
+  editor.nextElementSibling.append(img);
+  assert.match(receipt(), /截图附件已消失/);
+  editor.after(img.cloneNode());
   assert.match(receipt(), /截图附件已消失/);
 });
 
@@ -2145,6 +2354,7 @@ test('image readiness checks visible upload status, not paper excerpts or hidden
   const before = c.attachmentSnapshot();
   window.document.querySelector('form').insertAdjacentHTML('beforeend', '<div class="attachment">'
     + '<span>Signal processing and scanning</span><span>论文提到了上传失败的原因</span>'
+    + '<span>See fig.png - upload failed is rare</span>'
     + '<progress hidden></progress><div style="display:none"><span role="progressbar"></span></div></div>');
   let now = 1000;
   window.Date.now = () => now;
@@ -2154,6 +2364,15 @@ test('image readiness checks visible upload status, not paper excerpts or hidden
   await assert.rejects(c.waitAttachmentsReady(before, c.currentTaskId), /仍未完成/);
   window.document.querySelector('progress').outerHTML = '<span role="alert">Image upload failed. Try again.</span>';
   await assert.rejects(c.waitAttachmentsReady(before, c.currentTaskId), /上传失败/);
+  const status = before.scope.querySelector('[role="alert"]');
+  status.removeAttribute('role');
+  for (const error of ['错误：上传失败', '提示：文件太大', '⚠ Upload failed', 'Warning: failed to upload',
+    '已粘贴的文本：上传失败', '已貼上的文字：上傳失敗', 'zotero-… 上传失败']) {
+    status.textContent = error;
+    await assert.rejects(c.waitAttachmentsReady(before, c.currentTaskId), /上传失败/, error);
+  }
+  status.hidden = true;
+  await c.waitAttachmentsReady(before, c.currentTaskId);
 });
 
 test('图片确认忽略 body 和 composer 的 class 动画变动', async () => {
@@ -2289,6 +2508,35 @@ test('disabled send control alone does not count as sent and never retries into 
   t.after(() => api.window.close());
 });
 
+test('a site that submits on mousedown never receives a second click', async t => {
+  const { connector: c, document, editor, log } = pdfFixture(t);
+  c.currentTaskId = 'press'; c.lastTask = {};
+  editor.value = 'question';
+  document.querySelector('button').onmousedown = () => { editor.value = ''; };
+  await c.handleSend(c.config.input.send, c.config.input.message);
+  assert.equal(log.sends, 0);
+  assert.equal(c.lastTask.send.acknowledgement, 'editor-cleared');
+});
+
+test('ChatGPT skips a media control and awaits a late hidden-tab acknowledgement without requesting another send', async t => {
+  const { connector: c, document, editor, log } = pdfFixture(t, 'https://chatgpt.com/');
+  Object.defineProperty(document, 'hidden', { value: true });
+  editor.id = 'prompt-textarea';
+  const send = document.querySelector('button');
+  send.id = 'composer-submit-button';
+  send.insertAdjacentHTML('beforebegin', '<button type="submit" aria-label="Stop recording"></button>');
+  c.currentTaskId = 'background'; c.lastTask = {};
+  c.waitForValue = async check => check();
+  await c.handleSend(c.config.input.send, c.config.input.message);
+  assert.equal(log.sends, 1);
+  assert.deepEqual(log.notices, []);
+  assert.ok(c.manualBaseline);
+  assert.equal(c.awaitingManualSend, false);
+  document.querySelector('main').innerHTML = '<div data-message-author-role="user">question</div>';
+  c.sampleChatGPTAnswer();
+  assert.equal(c.lastTask.sendAcknowledged, true);
+});
+
 for (const effect of ['outside-stop-before', 'outside-stop-after', 'input-cleared', 'history-remount', 'request-before', 'request-after']) {
   test(`Gemini does not acknowledge an unsent prompt from ${effect}`, async (t) => {
     const api = setup('https://gemini.google.com/app', '<body><main><user-query><user-query-content><div class="user-query-container">旧问题</div></user-query-content></user-query></main>'
@@ -2357,7 +2605,59 @@ test('Gemini send baseline counts each nested user turn once', (t) => {
   api.window.document.querySelector('user-query-content').replaceWith(api.window.document.createElement('user-query-content'));
   api.window.document.querySelector('user-query-content').textContent = '旧问题';
   assert.equal(c.conversationAdvanced(baseline), false, 'remounting a nested content node is not a new turn');
+  const main = api.window.document.querySelector('main');
+  main.innerHTML = '<user-query>更早的问题</user-query>' + main.innerHTML;
+  assert.equal(c.conversationAdvanced(baseline), false, 'prepending older turns during a remount is not a send');
+  main.insertAdjacentHTML('beforeend', '<user-query>新问题</user-query>');
+  assert.equal(c.newUserTurn(baseline, c.geminiUserNodes()), main.lastElementChild);
 });
+
+for (const phase of ['waiting', 'click']) {
+  test('a transfer error during ' + phase + ' ends handleSend without acknowledgement', async t => {
+    const { connector: c, window, document } = geminiPaperTile(t);
+    c.currentTaskId = 'interrupted'; c.isRunning = true; c.lastTask = { sendAcknowledged: false };
+    window.Element.prototype.getBoundingClientRect = () => ({ width: 80, height: 30 });
+    c.waitForValue = async check => { if (phase === 'waiting') c.transferError = 'interrupted'; return check(); };
+    document.querySelector('button').onclick = () => { c.transferError = 'interrupted'; };
+    assert.equal(await c.handleSend(c.config.input.send, c.config.input.message), false);
+    assert.equal(c.lastTask.send.clicked, phase === 'click');
+    assert.equal(c.lastTask.sendAcknowledged, false);
+    assert.ok(!c.lastTask.send.acknowledgement);
+    assert.equal(c.awaitingManualSend, false);
+  });
+}
+
+for (const phase of ['waiting', 'before-mousedown', 'mouseup']) {
+  test('Gemini recognises submission during ' + phase + ' before rechecking the consumed PDF draft', async t => {
+    const { connector: c, window, document, editor } = geminiPaperTile(t);
+    c.currentTaskId = 'manual'; c.isRunning = true; c.lastTask = {};
+    window.Element.prototype.getBoundingClientRect = () => ({ width: 80, height: 30 });
+    const button = document.querySelector('button');
+    editor.textContent = 'question';
+    let clicks = 0;
+    button.onclick = () => clicks++;
+    c.waitForCondition = async check => {
+      if (phase === 'waiting') {
+        button.disabled = true;
+        assert.equal(check(), null);
+        editor.textContent = '';
+        c.onNewData('answer', true, 'network');
+      }
+      const ready = check();
+      if (phase === 'before-mousedown') {
+        editor.textContent = '';
+        document.body.insertAdjacentHTML('beforeend', '<user-query>question</user-query>');
+      }
+      return ready;
+    };
+    if (phase === 'mouseup') button.onmouseup = () => { editor.textContent = ''; button.setAttribute('aria-label', 'Stop generating'); };
+    const checkDraft = () => { if (!editor.textContent) throw new Error('draft consumed'); };
+    assert.equal(await c.handleSend(c.config.input.send, c.config.input.message, checkDraft), true);
+    assert.ok(c.lastTask.send.acknowledgement);
+    assert.equal(clicks, 0);
+    assert.equal(c.awaitingManualSend, false);
+  });
+}
 
 test('hidden Gemini click waits for the late user turn without asking for a second send', async t => {
   const api = setup(undefined, '<main><user-query>历史</user-query></main><form><rich-textarea>'
@@ -3239,8 +3539,15 @@ test('generation controls exclude speech, read-aloud and sharing even when the e
   }
   button.setAttribute('aria-label', 'Stop');
   assert.equal(c.hasStreamingControl(), false);
+  button.innerHTML = '<mat-icon aria-hidden="true" fonticon="stop"></mat-icon>';
+  for (const label of ['Send message', 'Stop video', '停止思考', 'Stop']) {
+    button.setAttribute('aria-label', label);
+    assert.equal(c.hasStreamingControl(), false, label);
+  }
   button.className = 'send-button';
   assert.equal(c.hasStreamingControl(), true);
+  button.setAttribute('aria-label', 'Send message');
+  assert.equal(c.stopControlKind(button), '');
 });
 
 test('Gemini sees a decorative stop glyph through a labelled shadow host, respecting CSS visibility', t => {
@@ -3580,6 +3887,30 @@ test('PDF matching counts the populated cards inside a persistent container, exc
   placeholder.textContent = paper.name;
   const second = h.card();
   assert.deepEqual(cards(), [placeholder, second]);
+  h.cards.className = '';
+  h.cards.dataset.testid = 'attachment-container';
+  for (const node of [placeholder, second]) {
+    node.className = '';
+    node.dataset.filename = paper.name;
+  }
+  assert.deepEqual(cards(), [placeholder, second]);
+});
+
+test('a single PDF card container owns its label, metadata and icon', t => {
+  const h = pdfFixture(t, 'https://chatgpt.com/');
+  const card = h.card('');
+  card.className = 'file-card-container';
+  card.innerHTML = '<span>' + paper.name + '</span><span class="file-card-icon"></span>';
+  const cards = name => [...h.connector.pdfCards(h.editor.form, h.editor, name)];
+  assert.deepEqual(cards(paper.name), [card]);
+  card.innerHTML = '<span class="file-info">' + paper.name + '</span><span data-filename="' + paper.name + '"></span>';
+  assert.deepEqual(cards(), [card]);
+  assert.deepEqual(cards(paper.name), [card]);
+  card.lastElementChild.className = 'file-preview';
+  assert.deepEqual(cards(paper.name), [card]);
+  assert.deepEqual(cards('other.pdf'), []);
+  card.lastElementChild.dataset.filename = 'other.pdf';
+  assert.throws(() => h.connector.assertComposerPdfs(h.editor, [paper]), /手动移除/);
 });
 
 test('PDF upload tolerates a transient editor gap only inside the original composer', async t => {
@@ -3592,6 +3923,17 @@ test('PDF upload tolerates a transient editor gap only inside the original compo
   await h.connector.executeTask({ id: 'remount', messages: [paper] });
   assert.deepEqual(h.log.errors, []);
   assert.equal(h.log.deliveries, 1);
+  assert.equal(h.log.sends, 1);
+});
+
+test('a hidden same-name PDF cannot mask a newly uploaded visible card', async t => {
+  const h = pdfFixture(t, 'https://chatgpt.com/');
+  h.editor.id = 'prompt-textarea';
+  h.document.querySelector('button').id = 'composer-submit-button';
+  h.card().hidden = true;
+  h.fileInput.addEventListener('change', () => h.card());
+  await h.execute();
+  assert.deepEqual(h.log.errors, []);
   assert.equal(h.log.sends, 1);
 });
 
@@ -3823,12 +4165,33 @@ test('two Gemini preview components retain independent receipts for the same tas
 test('PDF actions can prefix a filename without hiding conflicting labels', t => {
   const h = geminiPaperTile(t);
   const tile = h.addCard();
-  for (const prefix of ['预览文件：', '下载 ', 'Preview file: ', 'Download ']) {
+  for (const prefix of ['预览文件：', '下载 ', 'Preview file: ', 'Download ', 'Uploading PDF: ', 'Open ', 'View file ',
+    'Close PDF ', '上传文件：', '已上传 PDF：', '打开附件：', '关闭文件：']) {
     tile.setAttribute('aria-label', prefix + h.name);
     assert.deepEqual([...h.connector.pdfCards(h.scope, h.editor, h.name)], [tile], prefix);
   }
   tile.title = 'Preview other.pdf';
   assert.deepEqual([...h.connector.pdfCards(h.scope, h.editor, h.name)], []);
+});
+
+test('a confirmed Gemini hover receipt does not read or reopen the released tooltip', async t => {
+  const h = geminiPaperTile(t), c = h.connector;
+  c.currentTaskId = 'pdf'; c.isRunning = true; c.notifySidebar = async () => {};
+  let now = 1000, probes = 0, releases = 0;
+  h.window.Date.now = () => now;
+  c.waitForValue = async check => { const first = check(); now += 1000; return first || check(); };
+  h.editor.addEventListener('paste', () => h.document.querySelector('.tray')
+    .insertAdjacentHTML('beforeend', '<uploader-file-preview>PDF</uploader-file-preview>'));
+  c.probeGeminiFilename = () => {
+    probes++;
+    return { read() { assert.equal(releases, 0); return h.name; }, release() { releases++; } };
+  };
+  const file = new h.window.File(['%PDF'], h.name, { type: 'application/pdf' });
+  const receipt = await c.deliverPdf(file, 'pdf', []);
+  assert.equal(receipt(), 'ready');
+  assert.deepEqual([probes, releases], [1, 1]);
+  h.document.querySelector('uploader-file-preview').title = 'other.pdf';
+  assert.notEqual(receipt(), 'ready');
 });
 
 test('Gemini ties the filename to the draft PDF tile, including a linked tooltip outside the composer', t => {
@@ -3921,6 +4284,41 @@ test('wire: ChatGPT deltas are literal, patch lists have local paths and snapsho
   assert.equal(parseChatGPT('data: ' + deep + '\n\n' + sseFrames(first)).text, '200');
 });
 
+test('wire: ChatGPT keeps an independent anonymous snapshot and resets nested patch paths', t => {
+  const { parseChatGPT } = networkFixture(t, 'https://chatgpt.com/');
+  const first = { message: { content: { content_type: 'text', parts: ['one'] } } };
+  const second = { message: { id: 'two', content: { content_type: 'text', parts: ['two'] } } };
+  const third = { message: { content: { content_type: 'text', parts: ['three'] } } };
+  assert.equal(parseChatGPT(sseFrames(first, second, third)).text, 'one\n\ntwo\n\nthree');
+  const patch = { o: 'patch', v: [{ v: second }, { v: 'stale' }] };
+  assert.equal(parseChatGPT(sseFrames(first, { p: '/message/content/parts/0', v: '!' },
+    patch, { v: 'stale' })).text, 'one!\n\ntwo');
+});
+
+test('wire: ChatGPT never inherits a deletion for a subsequent value', t => {
+  const { parseChatGPT } = networkFixture(t, 'https://chatgpt.com/');
+  const parts = '/message/content/parts';
+  for (const op of ['remove', 'delete']) {
+    const raw = sseFrames({ p: parts, v: ['drop', 'keep'] }, { path: parts + '/0', op }, { value: '!' });
+    assert.equal(parseChatGPT(raw).text, 'keep!');
+  }
+});
+
+test('wire: ChatGPT recognizes stream completion but errors and truncated SSE veto success', t => {
+  const { parseChatGPT } = networkFixture(t, 'https://chatgpt.com/');
+  const prefix = sseFrames({ p: '/message/content/parts/0', v: 'answer' });
+  assert.equal(parseChatGPT(prefix + sseFrames({ type: 'message_stream_complete' })).done, true);
+  const failed = parseChatGPT(prefix + sseFrames({ error: { message: 'lost' } }) + 'data: [DONE]\n\n');
+  assert.equal(failed.text, 'answer');
+  assert.equal(failed.failed, true);
+  assert.equal(failed.done || failed.streamDone, false);
+  for (const tail of ['event: done\n', 'data: {"v":"cut']) {
+    const partial = parseChatGPT(prefix + tail);
+    assert.equal(partial.incomplete, true);
+    assert.equal(partial.done, false);
+  }
+});
+
 test('wire: Claude reads multiline SSE, event names, thinking, errors and stop events', t => {
   const { parseClaude } = networkFixture(t, 'https://claude.ai/');
   const raw = 'event: content_block_delta\r\ndata: {"delta":\r\ndata: {"type":"thinking_delta","thinking":"why"}}\r\n\r\n'
@@ -3929,6 +4327,18 @@ test('wire: Claude reads multiline SSE, event names, thinking, errors and stop e
   assert.equal(parseClaude(raw).done, true);
   assert.equal(parseClaude(raw + 'event: error\ndata: {}\n\n').done, false);
   assert.equal(parseClaude(sseFrames({ type: 'completion', completion: 'ok' }) + 'data: [DONE]\n\n').done, true);
+});
+
+test('wire: Claude splits adjacent multiline JSON records and waits for a pending event', t => {
+  const { parseClaude } = networkFixture(t, 'https://claude.ai/');
+  const raw = 'event: content_block_delta\ndata: {"delta":\ndata: {"text":"one"}\ndata: , "meta": {}\ndata: }\n'
+    + 'data: {"type":"completion","completion":"two"}\n';
+  assert.equal(parseClaude(raw + 'data: [DONE]\n').text, 'onetwo');
+  for (const event of ['content_block_delta', 'message_stop', 'done']) {
+    const partial = parseClaude(raw + 'event: ' + event + '\n');
+    assert.equal(partial.incomplete, true);
+    assert.equal(partial.done, false);
+  }
 });
 
 test('wire: DeepSeek keeps the content path across metadata and recognizes terminal records', t => {
@@ -3941,6 +4351,36 @@ test('wire: DeepSeek keeps the content path across metadata and recognizes termi
     assert.equal(parseDeepSeek(raw + end).done, true);
   }
   assert.equal(parseDeepSeek(raw + sseFrames({ metadata: { done: true } })).done, false);
+});
+
+test('wire: DeepSeek clears an inherited batch on an explicit non-batch path', t => {
+  const { parseDeepSeek } = networkFixture(t, 'https://chat.deepseek.com/');
+  const raw = sseFrames({ p: 'response', o: 'BATCH', v: [{ p: 'content', v: 'one' }] },
+    { p: 'response/content', v: 'two' }, { v: [{ p: 'content', v: 'discard' }] });
+  assert.equal(parseDeepSeek(raw).text, 'onetwo');
+});
+
+test('wire: DeepSeek search failure is local, answer and parent failures still win', t => {
+  const { parseDeepSeek } = networkFixture(t, 'https://chat.deepseek.com/');
+  const raw = sseFrames({ v: { response: { fragments: [
+    { type: 'SEARCH', status: 'FAILED' }, { type: 'RESPONSE', content: 'answer' },
+  ] } } }, { p: 'response/fragments/0/status', v: 'FAILED' });
+  const result = parseDeepSeek(raw + 'data: [DONE]\n\n');
+  assert.equal(result.text, 'answer');
+  assert.equal(result.done, true);
+  for (const p of ['response/fragments/-1/status', 'response/status']) {
+    assert.equal(parseDeepSeek(raw + sseFrames({ p, v: 'FAILED' })).failed, true);
+  }
+});
+
+test('wire: DeepSeek keeps a complete last delta at EOF without accepting a cut-off event', t => {
+  const { parseDeepSeek } = networkFixture(t, 'https://chat.deepseek.com/');
+  const head = sseFrames({ p: 'response/content', v: 'first' }) + 'event: SSE_REPLY_END\n';
+  const full = parseDeepSeek(head + 'data: {"v":"-tail"}\n');
+  assert.equal(full.text, 'first-tail');
+  assert.equal(full.incomplete, false);
+  assert.equal(parseDeepSeek(head + 'data: {"v":"-tail"').incomplete, true);
+  assert.equal(parseDeepSeek(head + 'data: {"error":1}').failed, true);
 });
 
 test('wire: nested DeepSeek failure outranks a later DONE and keeps the prefix', async t => {
@@ -3967,6 +4407,17 @@ test('wire: AI Studio bounds partial array parsing and rejects malformed content
   assert.equal(api.parseAIStudio(good + '\n\ndata: [DONE]\n\n').done, true);
 });
 
+test('wire: AI Studio handles the Google prefix, top-level errors and trailing SSE boundaries', t => {
+  const { parseAIStudio } = networkFixture(t, 'https://aistudio.google.com/');
+  const prefix = ")]}'\n";
+  const raw = prefix + JSON.stringify([[[[[[[[null, 'answer']]]]]]]]) + '\n';
+  assert.equal(parseAIStudio(raw).text, 'answer');
+  assert.equal(parseAIStudio(raw + 'event: done\n').incomplete, true);
+  assert.equal(parseAIStudio(raw + 'event: done\n').done, false);
+  assert.equal(parseAIStudio(raw + 'event: done\n\n').done, true);
+  assert.equal(parseAIStudio(prefix + '{"error":{"code":429,"details":[]}}').failed, true);
+});
+
 function kimiFrame(data, flags = 0, size) {
   const json = JSON.stringify(data);
   const payload = Buffer.from(json + ' '.repeat((size ?? Buffer.byteLength(json)) - Buffer.byteLength(json)));
@@ -3980,6 +4431,32 @@ test('wire: Kimi partial outer objects cannot expose nested protocol records', t
   const { parseKimi } = networkFixture(t, 'https://www.kimi.com/');
   assert.equal(parseKimi('{"block":{"text":{"content":"unfinished"}},"meta":{"done":true}').done, false);
   assert.equal(parseKimi('{"block":{"text":{"content":"unfinished"}}').text, '');
+});
+
+test('wire: Kimi accepts empty keepalives and trailers but rejects unknown flags and invalid UTF-8', t => {
+  const { parseKimi } = networkFixture(t, 'https://www.kimi.com/');
+  const empty = flags => Buffer.from([flags, 0, 0, 0, 0]);
+  const good = kimiFrame({ block: { text: { content: 'ok' } } });
+  assert.equal(parseKimi(empty(0)).done, false);
+  const complete = parseKimi(Buffer.concat([empty(0), good, empty(2)]));
+  assert.equal(complete.text, 'ok');
+  assert.equal(complete.done, true);
+  assert.equal(parseKimi(empty(1)).failed, true);
+  const bad = kimiFrame({ block: { text: { content: 'broken' } } });
+  bad[bad.indexOf('broken')] = 0xff;
+  const corrupt = parseKimi(Buffer.concat([good, bad, empty(2)]));
+  assert.equal(corrupt.text, 'ok');
+  assert.equal(corrupt.failed, true);
+  assert.equal(corrupt.done, false);
+});
+
+test('wire: Kimi ignores shorter legacy prefixes but honors explicit deltas and replacements', t => {
+  const { parseKimi } = networkFixture(t, 'https://www.kimi.com/');
+  const block = content => ({ block: { text: { content } } });
+  const raw = sseFrames(block('answer'), block('ans'));
+  assert.equal(parseKimi(raw).text, 'answer');
+  assert.equal(parseKimi(raw + sseFrames({ ...block('ans'), mask: 'block.text' })).text, 'answerans');
+  assert.equal(parseKimi(raw + sseFrames({ ...block('ans'), op: 'set' })).text, 'ans');
 });
 
 test('wire: Kimi splits binary envelopes by byte count and appends real deltas verbatim', async t => {

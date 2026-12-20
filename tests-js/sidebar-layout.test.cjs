@@ -54,9 +54,13 @@ test('narrow sidebar keeps long formulas and wide tables inside readable dark-mo
     '- **早期浅层网络**：1990 年代起采用多层感知机进行地震波震相识别与拾取。',
     '- **卷积神经网络（ConvNets）**：用于震相分类、检测和定位。',
     '',
-    '| ' + 'longword'.repeat(12) + ' | B | C | D | E | F | G | H | I | J | K | L | M | N | O | P |',
-    '|' + ' --- |'.repeat(16),
-    '|' + ' data |'.repeat(16),
+    '行内 $\\dfrac{a^{m^n}}{b_{n_i}}$ 和 $' + 'a_{i_j}^{n^2}+'.repeat(16) + 'x$。',
+    '',
+    '| ' + 'longword'.repeat(12) + ' | B | C | D | E | F | G |',
+    '|' + ' --- |'.repeat(7),
+    '|' + ' 数据样本 |'.repeat(7),
+    '',
+    'A | B\n--- | ---\none | two',
   ].join('\n');
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'zrp-layout-profile-'));
   const htmlPath = path.join(os.tmpdir(), `zrp-layout-${process.pid}.html`);
@@ -109,7 +113,10 @@ test('narrow sidebar keeps long formulas and wide tables inside readable dark-mo
     const messages = document.querySelector('.zrp-chat-messages');
     const content = document.querySelector('.zrp-message-content');
     root.dataset.size = 'xl';
+    root.style.height = '390px';
     const tableBox = content.querySelector('table').parentElement;
+    const smallTable = content.querySelectorAll('.zrp-md-table-wrap')[1];
+    const [fraction, wide] = content.querySelectorAll('.zrp-math-inline');
     const style = selector => getComputedStyle(root.querySelector(selector));
     const viewport = viewportNode.clientWidth;
     const metrics = {
@@ -128,6 +135,12 @@ test('narrow sidebar keeps long formulas and wide tables inside readable dark-mo
       contentClient: content.clientWidth,
       contentScroll: content.scrollWidth,
       tableScrolls: getComputedStyle(tableBox).overflowX === 'auto' && tableBox.scrollWidth > tableBox.clientWidth,
+      smallTableFits: smallTable.scrollWidth <= smallTable.clientWidth + 1,
+      inlineScrolls: wide.scrollWidth > wide.clientWidth,
+      fractionFits: !!fraction.querySelector('mfrac') && fraction.scrollHeight <= fraction.clientHeight + 1,
+      panelOverflow: root.scrollHeight - root.clientHeight,
+      answersScroll: messages.scrollHeight > messages.clientHeight && messages.clientHeight >= 80,
+      inputVisible: root.querySelector('textarea').getBoundingClientRect().bottom <= root.getBoundingClientRect().bottom,
       headerWrap: style('th').overflowWrap,
       whiteSpace: getComputedStyle(content).whiteSpace,
       headingSize: parseFloat(style('h2.zrp-md-h').fontSize),
@@ -154,7 +167,7 @@ test('narrow sidebar keeps long formulas and wide tables inside readable dark-mo
   try {
     const run = spawnSync(browser, [
       '--headless=new', '--disable-gpu', '--hide-scrollbars', '--allow-file-access-from-files',
-      '--window-size=800,800', '--force-device-scale-factor=1', '--force-dark-mode',
+      '--window-size=800,500', '--force-device-scale-factor=1', '--force-dark-mode',
       `--user-data-dir=${profile}`, '--virtual-time-budget=3000', '--dump-dom',
       pathToFileURL(htmlPath).href,
     ], { encoding: 'utf8', timeout: 15000 });
@@ -164,6 +177,10 @@ test('narrow sidebar keeps long formulas and wide tables inside readable dark-mo
     assert.match(result[1], /^PASS /, result[1]);
     const metrics = JSON.parse(result[1].slice(5));
     assert.ok(metrics.tableScrolls, 'only the table area should scroll horizontally');
+    assert.ok(metrics.smallTableFits, 'a narrow table should not need scrolling');
+    assert.ok(metrics.inlineScrolls && metrics.fractionFits, 'inline MathML must scroll only horizontally');
+    assert.ok(metrics.panelOverflow <= 1 && metrics.answersScroll && metrics.inputVisible,
+      'a short window should scroll the answers while keeping the input visible');
     assert.equal(metrics.headerWrap, 'anywhere');
     assert.equal(metrics.whiteSpace, 'normal');
     assert.ok(metrics.headingSize > metrics.bodySize);

@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { spawnSync } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
+const { once } = require('node:events');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -42,15 +43,20 @@ test('Chrome relay launcher check mode never starts the browser', { skip: proces
   assert.match(result.stdout, /CanStart/);
 });
 
+const cmd = 'start_chrome_relay.cmd';
+function mockRelayScript(t, script) {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'relay launcher-'));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  fs.copyFileSync(path.join(path.dirname(launcher), cmd), path.join(cwd, cmd));
+  fs.writeFileSync(path.join(cwd, 'start_chrome_relay.ps1'), script);
+  return cwd;
+}
+
 test('CMD passes CheckOnly to the local script under a restricted default policy', {
   skip: process.platform !== 'win32',
 }, t => {
-  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'relay launcher-'));
-  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
-  const cmd = 'start_chrome_relay.cmd';
-  fs.copyFileSync(path.join(path.dirname(launcher), cmd), path.join(cwd, cmd));
   // A missing switch must never launch the real browser, even on a broken wrapper.
-  fs.writeFileSync(path.join(cwd, 'start_chrome_relay.ps1'), [
+  const cwd = mockRelayScript(t, [
     'param([switch]$CheckOnly)',
     'if (-not $CheckOnly) { exit 3 }',
     'Write-Output "checked"',
@@ -62,4 +68,13 @@ test('CMD passes CheckOnly to the local script under a restricted default policy
   });
   assert.match(result.stdout, /checked/, result.stderr);
   assert.equal(result.status, 7);
+});
+
+test('CMD returns the failure code without waiting on an open stdin pipe', {
+  skip: process.platform !== 'win32',
+}, async t => {
+  const cwd = mockRelayScript(t, 'exit 7');
+  const child = spawn('cmd.exe', ['/d', '/c', cmd], { cwd, windowsHide: true, timeout: 6000 });
+  const [code] = await once(child, 'close');
+  assert.equal(code, 7);
 });

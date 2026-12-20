@@ -8,6 +8,7 @@ from typing import TypeVar
 import httpx
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
+from pydantic import StrictInt
 
 from .analysis import AnalysisTask, PaperAnalysis
 from .config import Settings, build_service
@@ -198,7 +199,7 @@ def create_mcp_server(*, service: ResearchService) -> FastMCP[None]:
         annotations=_READ_ONLY,
         structured_output=True,
     )
-    def locate_quote(attachment_key: str, page: int, quote: str) -> QuoteLocation:
+    def locate_quote(attachment_key: str, page: StrictInt, quote: str) -> QuoteLocation:
         return _safe_content_call(
             lambda: service.locate_quote(attachment_key, page=page, quote=quote)
         )

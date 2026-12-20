@@ -4,6 +4,7 @@ import asyncio
 import os
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -66,6 +67,15 @@ def test_mcp_reports_safe_request_errors_and_hides_untrusted_value_errors() -> N
     with pytest.raises(ToolError) as caught:
         asyncio.run(server.call_tool("search_items", {"query": "test"}))
     assert "SECRET" not in str(caught.value)
+
+
+def test_locate_quote_does_not_coerce_true_to_page_one() -> None:
+    service = Mock(spec=ResearchService)
+    server = create_mcp_server(service=service)
+    args = {"attachment_key": "PDFKEY23", "page": True, "quote": "text"}
+    with pytest.raises(ToolError, match="page"):
+        asyncio.run(server.call_tool("locate_quote", args))
+    service.locate_quote.assert_not_called()
 
 
 @pytest.mark.parametrize("entrypoint", ["python-module", "installed-script"])

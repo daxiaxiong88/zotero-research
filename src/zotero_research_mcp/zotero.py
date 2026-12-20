@@ -246,12 +246,22 @@ class ZoteroLocalClient:
                 location = location[1:]
         if not location or "\x00" in location:
             raise ValueError("Zotero returned an invalid attachment location")
-        path = Path(location)
+        path = _attachment_path(location)
         _validate_local_pdf(path)
         _check_windows_links(path)
         resolved = path.resolve()
         _validate_local_pdf(resolved)
         return resolved
+
+
+def _attachment_path(location: str) -> Path:
+    if sys.platform == "win32":
+        # Extended paths bypass Win32 normalization. Check the original spelling
+        # before pathlib drops "." or normpath removes a link followed by "..".
+        raw = location.replace("/", "\\")
+        if raw.startswith("\\\\?\\") and {".", ".."}.intersection(raw.split("\\")):
+            raise ValueError("Extended attachment paths cannot contain dot segments")
+    return Path(location)
 
 
 def _validate_local_pdf(path: Path) -> None:
@@ -288,7 +298,9 @@ def _check_windows_links(path: Path) -> None:
             except FileNotFoundError:
                 return  # The extractor reports missing files separately.
             if tag in (stat.IO_REPARSE_TAG_SYMLINK, stat.IO_REPARSE_TAG_MOUNT_POINT):
-                path = current.parent.joinpath(current.readlink(), *path.parts[index + 1 :])
+                path = _attachment_path(
+                    os.path.join(current.parent, os.readlink(current), *path.parts[index + 1 :])
+                )
                 _validate_local_pdf(path)
                 break
         else:

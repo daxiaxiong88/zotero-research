@@ -59,6 +59,23 @@ test('timeline previews use the real Zotero question, render text safely, and sa
   rail.destroy();
 });
 
+test('timeline stars only on a fresh S outside shortcuts and IME composition', t => {
+  const h = fixture(t);
+  const stars = [];
+  const rail = h.api.mount(h.host, { scrollRoot: h.scroll, onStar: (...args) => stars.push(args) });
+  rail.update(h.entries);
+  const dot = h.host.shadowRoot.querySelector('[data-entry-id]');
+  const press = opts => dot.dispatchEvent(new h.dom.window.KeyboardEvent('keydown',
+    { key: 's', bubbles: true, cancelable: true, ...opts }));
+  for (const flag of ['ctrlKey', 'metaKey', 'altKey', 'repeat', 'isComposing']) {
+    assert.equal(press({ [flag]: true }), true, flag);
+  }
+  assert.deepEqual(stars, []);
+  assert.equal(press({ key: 'S', shiftKey: true }), false);
+  assert.deepEqual(stars, [['0', true]]);
+  rail.destroy();
+});
+
 test('timeline keeps every marker reachable in a long conversation and supports collapse', t => {
   const h = fixture(t);
   let enabled;
@@ -81,7 +98,10 @@ test('long press stars once without navigating, and cannot cross a conversation 
   const dot = h.host.shadowRoot.querySelectorAll('[data-entry-id]')[1];
   dot.dispatchEvent(new h.dom.window.MouseEvent('pointerdown', { button: 0, bubbles: true }));
   await new Promise(resolve => setTimeout(resolve, 590));
-  dot.dispatchEvent(new h.dom.window.MouseEvent('pointerup', { button: 0, bubbles: true })); dot.click();
+  dot.dispatchEvent(new h.dom.window.MouseEvent('pointerup', { button: 0, bubbles: true }));
+  // Touch releases leave the element before synthesizing a click.
+  dot.dispatchEvent(Object.assign(new h.dom.window.MouseEvent('pointerleave'), { pointerType: 'touch' }));
+  dot.click();
   assert.deepEqual(stars, [['1', true]]);
   assert.equal(h.scroll.scrollTop, 0, 'long press must not also jump');
   dot.dispatchEvent(new h.dom.window.MouseEvent('pointerdown', { button: 0, bubbles: true }));
@@ -103,17 +123,19 @@ test('leaving one marker for another cancels its pending star', async t => {
   rail.destroy();
 });
 
-test('a canceled long press cannot swallow the next keyboard activation', async t => {
+test('a canceled or abandoned long press cannot swallow the next activation', async t => {
   const h = fixture(t);
   const rail = h.api.mount(h.host, { scrollRoot: h.scroll });
   rail.update(h.entries);
-  const dot = h.host.shadowRoot.querySelector('[data-entry-id="1"]');
-  dot.dispatchEvent(new h.dom.window.MouseEvent('pointerdown', { button: 0, bubbles: true }));
-  await new Promise(resolve => setTimeout(resolve, 590));
-  assert.equal(dot.getAttribute('aria-pressed'), 'true');
-  dot.dispatchEvent(new h.dom.window.MouseEvent('pointercancel', { bubbles: true }));
-  dot.click();
-  assert.equal(h.scroll.scrollTop, 500);
+  for (const [event, id] of [['pointercancel', 1], ['pointerleave', 2]]) {
+    const dot = h.host.shadowRoot.querySelector('[data-entry-id="' + id + '"]');
+    dot.dispatchEvent(new h.dom.window.MouseEvent('pointerdown', { button: 0, bubbles: true }));
+    await new Promise(resolve => setTimeout(resolve, 590));
+    assert.equal(dot.getAttribute('aria-pressed'), 'true');
+    dot.dispatchEvent(new h.dom.window.MouseEvent(event, { bubbles: true }));
+    dot.click();
+    assert.equal(h.scroll.scrollTop, id * 500, event);
+  }
   rail.destroy();
 });
 

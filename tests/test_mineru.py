@@ -8,7 +8,8 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pymupdf as fitz
 import pytest
@@ -39,6 +40,10 @@ def test_blank_model_setting_does_not_enable_mineru(
         service.close()
 
 
+def test_empty_path_object_does_not_select_the_working_directory() -> None:
+    assert Settings(mineru_model_path=Path("")).mineru_model_path is None
+
+
 def test_dotenv_must_be_selected_explicitly(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -64,7 +69,7 @@ def test_executable_paths_are_bound_before_switching_working_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, executable: str
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    parser = MinerUParser(model_path=tmp_path, executable=executable)
+    parser = MinerUParser(model_path=tmp_path, executable=f"  {executable}  ")
     pdf = tmp_path / "sample.pdf"
     _save_blank_pdf(pdf)
     monkeypatch.chdir(tmp_path.parent)
@@ -83,8 +88,9 @@ def test_content_list_uses_the_literal_document_name(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows executable search")
+@pytest.mark.parametrize("path_key", ["PATH", "Path"])
 def test_bare_windows_command_uses_path_without_implicitly_searching_cwd(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path_key: str
 ) -> None:
     import _winapi
 
@@ -96,11 +102,26 @@ def test_bare_windows_command_uses_path_without_implicitly_searching_cwd(
     installed.parent.mkdir()
     installed.touch()
     with patch.object(_winapi, "CreateProcess", return_value=(1, 2, 3, 4)) as create:
-        _mineru_windows._create_suspended(["mineru"], tmp_path, {"PATH": str(installed.parent)})
+        _mineru_windows._create_suspended(["mineru"], tmp_path, {path_key: str(installed.parent)})
         assert create.call_args.args[0] == str(installed)
         with pytest.raises(FileNotFoundError):
             _mineru_windows._create_suspended(["mineru.exe"], tmp_path, {"PATH": ""})
         create.assert_called_once()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Win32 wait uses DWORD milliseconds")
+@pytest.mark.parametrize("timeout", [4294967.295, 4294967.296, 1e307])
+def test_windows_rejects_infinite_or_wrapping_wait_before_launch(
+    tmp_path: Path, timeout: float
+) -> None:
+    from zotero_research_mcp import _mineru_windows
+
+    with (
+        patch.object(_mineru_windows, "_create_suspended") as launch,
+        pytest.raises(ValueError, match="timeout"),
+    ):
+        _mineru_windows.run_in_job(["mineru"], cwd=tmp_path, env={}, timeout=timeout)
+    launch.assert_not_called()
 
 
 def test_mineru_parser_runs_fixed_local_cli_and_reads_structured_content(
@@ -191,11 +212,10 @@ def test_mineru_parser_requires_an_existing_explicit_offline_model_path(tmp_path
     with pytest.raises(MinerUParserError, match="offline model path is required"):
         MinerUParser().extract_pages(pdf_path)
 
-    with (
-        patch.object(mineru, "_run_cli", side_effect=AssertionError("unexpected CLI launch")),
-        pytest.raises(MinerUParserError, match="offline model path is required"),
-    ):
-        MinerUParser(model_path="  ").extract_pages(pdf_path)
+    with patch.object(mineru, "_run_cli", side_effect=AssertionError("unexpected CLI launch")):
+        for blank in ("  ", Path("")):
+            with pytest.raises(MinerUParserError, match="offline model path is required"):
+                MinerUParser(model_path=blank).extract_pages(pdf_path)
 
     with pytest.raises(MinerUParserError, match="does not exist"):
         MinerUParser(model_path=tmp_path / "missing").extract_pages(pdf_path)
@@ -290,7 +310,10 @@ def _assert_worker_stopped(marker: Path) -> None:
                 time.sleep(0.01)
 
 
-@pytest.mark.skipif(sys.platform not in ("win32", "linux"), reason="Windows job or Linux group")
+@pytest.mark.skipif(
+    sys.platform != "win32" and not (hasattr(os, "waitid") and hasattr(os, "WNOWAIT")),
+    reason="requires a Windows job or non-reaping waitid",
+)
 @pytest.mark.parametrize("exit_code", [0, 17])
 def test_cli_exit_releases_worker_files_and_preserves_exit_code(exit_code: int) -> None:
     worker = """
@@ -322,11 +345,40 @@ sys.exit(int(sys.argv[2]))
             timeout=5,
         )
         assert result == exit_code
-        if sys.platform == "linux":
+        if os.name == "posix":
             _assert_worker_stopped(output / "worker")
         else:
             assert (output / "worker").read_bytes() == b"ready"
     assert not output.exists()
+
+
+@pytest.mark.parametrize("observation", ["owned", "unavailable", "reaped", "unsupported", "other"])
+def test_non_linux_group_cleanup_requires_a_waitable_leader(
+    tmp_path: Path, observation: str
+) -> None:
+    child = Mock(pid=123, returncode=None)
+    child.wait.return_value = 17
+    posix = SimpleNamespace(P_PID=1, WEXITED=2, WNOWAIT=4, WNOHANG=8, killpg=Mock())
+    if observation != "unavailable":
+        pid = child.pid + 1 if observation == "other" else child.pid
+        posix.waitid = Mock(return_value=SimpleNamespace(si_pid=pid))
+        if observation == "reaped":
+            posix.waitid.side_effect = ChildProcessError
+        if observation == "unsupported":
+            posix.waitid.side_effect = OSError
+    with (
+        patch.object(mineru, "sys", SimpleNamespace(platform="darwin")),
+        patch.object(mineru, "os", posix),
+        patch.object(mineru, "signal", SimpleNamespace(SIGKILL=9)),
+        patch.object(subprocess, "Popen", return_value=child),
+    ):
+        assert mineru._run_cli(["mineru"], cwd=tmp_path, env={}, timeout=5) == 17
+    if observation == "owned":
+        flags = posix.WEXITED | posix.WNOWAIT | posix.WNOHANG
+        posix.waitid.assert_called_once_with(posix.P_PID, child.pid, flags)
+        posix.killpg.assert_called_once_with(child.pid, 9)
+    else:
+        posix.killpg.assert_not_called()
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux process group ownership")

@@ -75,10 +75,69 @@ test('a local pairing must be confirmed once, cannot be approved by connect, and
   store.destroy();
   const next = makeStore({ pairing }).store;
   assert.equal(next.connect(payload).status, 'connected');
-  next.forgetPairings();
+  assert.equal(next.forgetPairings(), true);
+  assert.equal(trusted, '[]');
   assert.equal((await next.poll(payload, 0)).error, 'SESSION_EXPIRED');
   assert.equal(next.connect(payload).error, 'PAIRING_REQUIRED');
   next.destroy();
+});
+
+test('a local rejection frees the slot for other browsers but blocks retries of the rejected token', () => {
+  let serial = 10000000;
+  const { store, tick } = makeStore({ pairing: {
+    hash: token => 'digest-' + token, code: () => String(serial++),
+    read: () => '[]', write: () => assert.fail('a rejection must not grant or revoke trust'),
+  } });
+  const request = token => store.connect({ sessionSecret: SECRET, pairingToken: token.repeat(64) });
+  const { code } = request('a');
+  assert.deepEqual(request('b'), { error: 'PAIRING_BUSY' });
+  assert.equal(store.rejectPairing('00000000'), false);
+  assert.equal(store.rejectPairing(code), true);
+  assert.equal(store.state().pairingCode, undefined);
+  const other = request('b');
+  assert.equal(other.error, 'PAIRING_REQUIRED');
+  assert.equal(store.approvePairing(code), false);
+  assert.equal(store.rejectPairing(code), false);
+  assert.deepEqual(request('a'), { error: 'PAIRING_REJECTED' });
+  assert.equal(store.rejectPairing(other.code), true);
+  tick(119999);
+  assert.deepEqual(request('a'), { error: 'PAIRING_REJECTED' });
+  tick(1);
+  assert.equal(request('a').error, 'PAIRING_REQUIRED');
+  const expired = store.state().pairingCode;
+  tick(120000);
+  assert.equal(store.rejectPairing(expired), false);
+});
+
+test('forgetting trust reports write and readback failures and stops old credentials for this run', async () => {
+  const payload = { sessionSecret: SECRET, pairingToken: 'b'.repeat(64) };
+  for (const failure of ['throw', 'silent', 'false', 'read', 'corrupt']) {
+    let saved = '["old"]', fail = false;
+    const pairing = {
+      hash: () => 'old', code: () => 'ABCD1234',
+      read() {
+        if (fail && failure === 'read') throw new Error('read failed');
+        return fail && failure === 'corrupt' ? 'invalid' : saved;
+      },
+      write(value) {
+        if (fail && failure === 'throw') throw new Error('write failed');
+        if (fail && failure === 'false') return false;
+        if (!fail) saved = value;
+      },
+    };
+    const { store } = makeStore({ pairing });
+    assert.equal(store.connect(payload).status, 'connected');
+    const id = store.enqueueTask({ messages: [{ text: 'queued' }] });
+    fail = true;
+    assert.equal(store.forgetPairings(), false, failure);
+    fail = false;
+    assert.equal((await store.poll(payload, 0)).error, 'SESSION_EXPIRED');
+    assert.ok(store.completedAnswer(id).error);
+    assert.equal(store.connect(payload).error, 'PAIRING_REQUIRED');
+    assert.equal(store.forgetPairings(), true);
+    assert.equal(saved, '[]');
+    assert.equal(store.state().pairingCode, undefined);
+  }
 });
 
 test('route spelling changes cannot discard ownership or trigger a false switch', async () => {
@@ -216,6 +275,18 @@ test('new page launch, ownership, cancellation, and transition to a saved thread
   assert.match(answer.error, /切换对话/);
 });
 
+test('an update cannot bind an overlong conversation path or store it as the answer URL', async () => {
+  const { store } = makeStore();
+  const auth = { sessionSecret: SECRET, url: 'https://gemini.google.com/app' };
+  store.connect({ ...auth, ai: 'Gemini', capabilities: ['paper-session-v1'] });
+  const id = store.enqueueTask({ messages: [{ text: 'q' }], meta: { provider: 'gemini', conversation: { owner: 'A' } } });
+  await store.poll({ ...auth, claimId: id }, 0);
+  const url = auth.url + '/' + 'a'.repeat(500);
+  assert.equal(store.update({ ...auth, id, sent: true, url, text: 'wrong' }).error, 'TASK_CLOSED');
+  assert.equal(store.state().url, auth.url);
+  assert.equal(store.completedAnswer(id).meta.answerUrl, undefined);
+});
+
 test('overview materials contain all short-paper text, independent of query language', () => {
   const result = relay.overviewMaterial([
     { number: 1, text: 'Abstract and methods.' },
@@ -306,6 +377,24 @@ test('DOM wake shares one wait per claimed task and returns its current status',
   waits.shift()();
   assert.deepEqual(await last, { ok: true, complete: true });
   store.destroy();
+});
+
+test('closing a task or disconnecting retires in-flight DOM waits without a timer tick', async () => {
+  for (const action of ['cancel', 'deliver', 'disconnect']) {
+    const { store, timers } = timedStore();
+    connect(store);
+    const id = store.enqueueTask({ messages: [{ text: 'q' }] });
+    const auth = { sessionSecret: SECRET, id };
+    await store.poll(auth, 0);
+    const pending = store.domWake(auth);
+    if (action === 'disconnect') store.disconnect(auth);
+    else if (action === 'cancel') store.cancelTask(id);
+    else store.update({ ...auth, text: 'done', isDone: true });
+    assert.equal(timers.size, 0, action);
+    const expected = action === 'disconnect' ? { error: 'SESSION_EXPIRED' } : { ok: true, complete: true };
+    assert.deepEqual(await pending, expected);
+    assert.deepEqual(await store.domWake(auth), expected);
+  }
 });
 
 test('waiting poll resolves when a task is enqueued later', async () => {

@@ -4,8 +4,9 @@
   <groupbox>
     <html:h2>Zotero AI 科研阅读助手</html:h2>
     <html:p>侧边栏把当前 Zotero PDF 的问题、选文和证据发送到已打开的网页 AI（Gemini、DeepSeek、ChatGPT、Kimi、Claude、AI Studio）。无需 API key。</html:p>
-    <html:p>安装配套油猴脚本后首次连接时，核对网页与科研助手侧栏的配对码，在侧栏点击确认。请勿确认陌生的配对请求。</html:p>
+    <html:p>安装配套油猴脚本后首次连接时，核对网页与科研助手侧栏的配对码。两处相同时点击确认，遇到陌生请求请点击拒绝。</html:p>
     <html:button id="zra-forget-pairings" type="button">取消所有浏览器配对</html:button>
+    <html:p id="zra-pairing-status" role="status"></html:p>
   </groupbox>
   <groupbox>
     <html:h2>网页 AI 浏览器</html:h2>
@@ -31,17 +32,17 @@
   <groupbox>
     <html:h2>API 直连（可选）</html:h2>
     <html:p>在侧栏提供方中选择“API 直连”后，问题直接发送到下面配置的模型接口，不经过网页。密钥只保存在本机 Zotero 配置中。</html:p>
-    <html:label>接口协议</html:label>
+    <html:label for="zra-api-protocol">接口协议</html:label>
     <html:select id="zra-api-protocol">
       <html:option value="auto">自动（按地址判断）</html:option>
       <html:option value="anthropic">Anthropic 兼容（/v1/messages）</html:option>
       <html:option value="openai">OpenAI 兼容（/v1/chat/completions）</html:option>
     </html:select>
-    <html:label>Base URL（例如 https://api.deepseek.com/anthropic）</html:label>
+    <html:label for="zra-api-base">Base URL（例如 https://api.deepseek.com/anthropic）</html:label>
     <html:input id="zra-api-base" type="text" placeholder="https://api.example.com" />
-    <html:label>模型名称</html:label>
+    <html:label for="zra-api-model">模型名称</html:label>
     <html:input id="zra-api-model" type="text" placeholder="例如 deepseek-v4-pro[1m]" />
-    <html:label>API Key</html:label>
+    <html:label for="zra-api-key">API Key</html:label>
     <html:input id="zra-api-key" type="password" placeholder="sk-..." />
     <html:div class="zra-button-row">
       <html:button id="zra-api-import" type="button">从 CC Switch 导入</html:button>
@@ -53,9 +54,9 @@
   <groupbox>
     <html:h2>MinerU 深度解析（可选）</html:h2>
     <html:p>手动触发：侧栏快捷命令「深度解析」用本地 MinerU 模型重新提取全文（含公式 LaTeX 与表格），结果按文件缓存在本机；之后该文献的所有提问自动使用解析结果。需已安装 mineru 与 CUDA 版 torch。</html:p>
-    <html:label>mineru 可执行文件路径</html:label>
+    <html:label for="zra-mineru-executable">mineru 可执行文件路径</html:label>
     <html:input id="zra-mineru-executable" type="text" placeholder="例如 D:\Research\ChatGPT\.venv\Scripts\mineru.exe" />
-    <html:label>本地模型目录（MinerU2.5 VLM 权重）</html:label>
+    <html:label for="zra-mineru-model">本地模型目录（MinerU2.5 VLM 权重）</html:label>
     <html:input id="zra-mineru-model" type="text" placeholder="例如 D:\Zotero\MinerU" />
     <html:div><html:button id="zra-mineru-save" type="button">保存 MinerU 设置</html:button></html:div>
     <html:p id="zra-mineru-status" role="status"></html:p>

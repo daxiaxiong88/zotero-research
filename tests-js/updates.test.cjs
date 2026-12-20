@@ -49,6 +49,22 @@ test('web updates link to a published userscript rather than a development file'
   assert.equal(result.url, repo + '/releases/download/v0.9.2/zotero-research-webai.user.js');
   assert.equal(result.notesUrl, repo + '/releases/tag/v0.9.2');
 });
+test('notices open only release links for this repository, including a script with a separate tag', async t => {
+  const { JSDOM } = require('jsdom');
+  const dom = new JSDOM('<div></div>');
+  t.after(() => dom.window.close());
+  const host = dom.window.document.querySelector('div'), opened = [];
+  const h = harness({ kind: 'userscript', currentVersion: '1.1.1' });
+  const script = await h.checker.check();
+  const options = { kind: 'userscript', open: href => opened.push(href) };
+  h.api.showNotice(host, script, options);
+  for (const link of host.shadowRoot.querySelectorAll('a')) link.click();
+  assert.deepEqual(opened, [script.url, script.notesUrl]);
+  for (const bad of [{ url: 'javascript:void(0)' }, { notesUrl: repo + '-fork/releases/tag/v0.9.2' }]) {
+    h.api.showNotice(host, { ...script, ...bad }, options);
+    assert.equal(host.shadowRoot.querySelectorAll('a').length, 0);
+  }
+});
 test('numeric version comparison never downgrades or treats 1.1.10 as older than 1.1.9', async () => {
   const h = harness({ kind: 'userscript', currentVersion: '1.1.9', fetchCatalog: async () => ({ userscript: { version: '1.1.10', release: '0.9.2' } }) });
   assert.equal((await h.checker.check()).status, 'available');
@@ -94,6 +110,35 @@ test('failed writes keep in-memory backoff and notices despite stale readable st
   offline.advance(3600000);
   await offline.checker.check();
   assert.equal(attempts, 2);
+});
+
+test('offline retries back off from the failure time, cap at a day and reset on manual success', async () => {
+  const hour = 3600000;
+  let calls = 0, offline = true;
+  const h = harness({ fetchCatalog: async () => {
+    calls++;
+    h.advance(7000);
+    if (offline) throw new Error('offline');
+    return catalog();
+  } });
+  await h.checker.check();
+  for (const delay of [1, 2, 4, 8, 16, 24, 24]) {
+    const previous = calls;
+    h.advance(delay * hour - 1);
+    await h.checker.check();
+    assert.equal(calls, previous);
+    h.advance(1);
+    await h.checker.check();
+    assert.equal(calls, previous + 1);
+  }
+  offline = false;
+  assert.equal((await h.checker.check(true)).status, 'available');
+  offline = true;
+  await h.checker.check(true);
+  const previous = calls;
+  h.advance(hour);
+  await h.checker.check();
+  assert.equal(calls, previous + 1);
 });
 
 test('corrupt future timestamps cannot disable automatic checking', async () => {

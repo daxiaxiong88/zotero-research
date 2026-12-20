@@ -52,18 +52,19 @@ async function validAPIResponse(response, protocol) {
       const frames = json ? [buffer] : buffer.split(/\r\n\r\n|\n\n|\r\r/);
       if (!done) buffer = frames.pop();
       for (const frame of frames) {
+        if (!json && /^event:[ \t]*error[ \t]*$/m.test(frame)) return false;
         const payload = json ? frame : frame.split(/[\r\n]+/).filter(line => line.startsWith('data:'))
           .map(line => line.slice(5)).join('\n').trim();
         if (!payload) continue;
         if (payload === '[DONE]') return false;
         const data = JSON.parse(payload);
         if (data?.error || data?.type === 'error') return false;
+        // Skip metadata or usage frames until the first model event.
         if (data?.type === 'ping') continue;
         if (protocol === 'anthropic') {
-          return data?.type === 'message_start' || data?.type === 'content_block_delta'
-            || (Array.isArray(data?.content) && data.content.length > 0);
-        }
-        return Array.isArray(data?.choices) && data.choices.length > 0;
+          if (data?.type === 'message_start' || data?.type === 'content_block_delta'
+            || (Array.isArray(data?.content) && data.content.length > 0)) return true;
+        } else if (Array.isArray(data?.choices) && data.choices.length > 0) return true;
       }
       if (done) break;
     }
@@ -84,12 +85,7 @@ var ZoteroResearchPreferences = {
     if (this._controlsBound) return;
     const actions = {
       'zra-reconnect': () => this.reconnect(),
-      'zra-forget-pairings': () => {
-        if (!window.confirm('取消所有浏览器配对并断开当前网页？等待中的网页任务将停止。')) return;
-        Services.obs.notifyObservers(null, 'zotero-research:reconnect', 'forget-pairings');
-        const status = this.field('zra-settings-status');
-        if (status) status.textContent = '已取消浏览器配对。下次连接请在侧栏重新确认。';
-      },
+      'zra-forget-pairings': () => this.forgetPairings(),
       'zra-api-import': () => this.importFromCCSwitch(),
       'zra-api-test': () => this.testAPI(),
       'zra-api-save': () => this.save(),
@@ -153,6 +149,20 @@ var ZoteroResearchPreferences = {
     if (custom) custom.hidden = this.field('zra-browser-mode')?.value !== 'custom';
   },
 
+  forgetPairings() {
+    if (!window.confirm('取消所有浏览器配对并断开当前网页？等待中的网页任务将停止。')) return;
+    const status = this.field('zra-pairing-status');
+    // Gecko observers run synchronously. Missing or failed observers cannot
+    // confirm that the relay has revoked trust and verified the preference.
+    const result = { ok: false };
+    try {
+      Services.obs.notifyObservers({ wrappedJSObject: result }, 'zotero-research:reconnect', 'forget-pairings');
+    } catch (_) { result.ok = false; }
+    if (status) status.textContent = result.ok === true
+      ? '已取消浏览器配对。下次连接请在侧栏重新确认。'
+      : '未能确认取消配对，旧配对可能仍有效。请检查 Zotero 偏好设置并重试。';
+  },
+
   saveBrowser() {
     const status = this.field('zra-browser-status');
     try {
@@ -166,8 +176,9 @@ var ZoteroResearchPreferences = {
         file.initWithPath(executable);
         if (!file.exists() || !file.isFile() || !file.isExecutable()) throw new Error('浏览器路径不存在或不是可执行文件。');
       }
-      Zotero.Prefs.set('researchAssistant.browserExecutable', executable);
-      Zotero.Prefs.set('researchAssistant.browserMode', mode);
+      if (!writePreferences({ browserExecutable: executable, browserMode: mode })) {
+        throw new Error('浏览器设置保存失败，请检查 Zotero 偏好设置。');
+      }
       if (status) status.textContent = '已保存，下次打开网页时生效，无需重启 Zotero。若要切换当前已连接的浏览器，请先在原网页的油猴菜单中断开连接。';
     } catch (error) {
       if (status) status.textContent = '未保存：' + String(error?.message || error);

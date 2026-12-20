@@ -5,7 +5,7 @@ from pathlib import Path
 import pymupdf as fitz
 import pytest
 
-from zotero_research_mcp.pdf_geometry import PdfQuoteLocator
+from zotero_research_mcp.pdf_geometry import PdfQuoteLocator, _sort_index
 
 
 def _save_two_line_pdf(path: Path, *, crop: bool = False, rotation: int = 0) -> None:
@@ -40,6 +40,30 @@ def test_locator_returns_unique_multiline_native_pdf_rects(tmp_path: Path) -> No
     assert location.rects[0][1] > location.rects[1][1]
     assert location.rects[0][3] > location.rects[0][1]
     assert location.sort_index == "00000|000000|00088"
+
+
+@pytest.mark.parametrize(
+    ("page", "quote", "reason"),
+    [(True, "First line", "page"), (1, " \x00 ", "quote")],
+)
+def test_invalid_quote_requests_are_rejected_before_reading_the_file(
+    tmp_path: Path, page: int, quote: str, reason: str
+) -> None:
+    result = PdfQuoteLocator().locate(tmp_path / "missing.pdf", page=page, quote=quote)
+    assert result.status == "unsupported"
+    assert result.reason.startswith(reason)
+
+
+@pytest.mark.parametrize(
+    ("page_index", "offset", "top"),
+    [(100000, 0, 0), (0, 1000000, 0), (0, 0, 100000)],
+)
+def test_sort_index_refuses_positions_that_cannot_fit_zotero_fields(
+    page_index: int, offset: int, top: int
+) -> None:
+    assert _sort_index(
+        page_index=page_index, offset=offset, rects=[[0, 0, 1, 1]], page_top=top + 1
+    ) is None
 
 
 def test_locator_uses_asymmetric_crop_box_for_native_coordinates(tmp_path: Path) -> None:

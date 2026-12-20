@@ -87,6 +87,16 @@ test('escaped backticks cannot start a code span or consume real code', () => {
   assert.equal(result.querySelector('annotation')?.textContent, 'y');
 });
 
+test('a trailing backslash in code does not escape the closing run or mask adjacent text', () => {
+  const paths = '`C:\\` | ``D:\\``';
+  const table = render('C | D\n--- | ---\n' + paths);
+  assert.deepEqual(Array.from(table.querySelectorAll('td code'), el => el.textContent), ['C:\\', 'D:\\']);
+  assert.deepEqual(markdown.splitThinking('`C:\\`<think>real</think>`D:\\`'),
+    { think: 'real', answer: '`C:\\``D:\\`' });
+  const literal = '``a\\`<think>code</think>``';
+  assert.deepEqual(markdown.splitThinking(literal), { think: '', answer: literal });
+});
+
 test('renders markdown tables', () => {
   const container = render('| 方法 | Acc |\n| --- | --- |\n| A | 0.9 |\n| B | 0.8 |');
   const table = container.querySelector('.zrp-md-table');
@@ -218,6 +228,24 @@ test('lists respect indentation, ordered starts and changes of type', () => {
   assert.equal(result.querySelectorAll(':scope > ol > li > ul > li').length, 2);
   assert.equal(result.querySelectorAll(':scope > ol > li').length, 2);
   assert.equal(result.querySelector(':scope > ul > li')?.textContent, '无序');
+});
+
+test('tab continuations stay in the list but indented fences keep code and line breaks', () => {
+  const result = render('- first\n\tmore **text**\n  ```js\n  x = "$a$";\n    y();\n  ```\n- next');
+  assert.equal(result.querySelector('li strong')?.textContent, 'text');
+  assert.equal(result.querySelector('li pre code')?.textContent, 'x = "$a$";\n  y();');
+  assert.equal(result.querySelector('math'), null);
+  assert.equal(result.querySelector('li + li')?.textContent, 'next');
+  const unfinished = render('- first\n  ```md\n  - **literal**\n- next');
+  assert.equal(unfinished.querySelector('li pre code')?.textContent, '- **literal**');
+  assert.equal(unfinished.querySelector('li + li')?.textContent, 'next');
+});
+
+test('indented list code starts after a blank line, ordinary continuations still format', () => {
+  const result = render('- first\n    **more**\n\n      x = "$a$";\n        y();\n- next');
+  assert.equal(result.querySelector('li strong')?.textContent, 'more');
+  assert.equal(result.querySelector('li pre code')?.textContent, 'x = "$a$";\n  y();');
+  assert.equal(result.querySelector('li + li')?.textContent, 'next');
 });
 
 test('ordered lists, quotes and rules', () => {

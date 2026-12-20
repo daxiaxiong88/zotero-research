@@ -83,6 +83,8 @@ _kernel.QueryInformationJobObject.argtypes = [
 _kernel.QueryInformationJobObject.restype = wintypes.BOOL
 _kernel.ResumeThread.argtypes = [wintypes.HANDLE]
 _kernel.ResumeThread.restype = wintypes.DWORD
+_kernel.GetProcessId.argtypes = [wintypes.HANDLE]
+_kernel.GetProcessId.restype = wintypes.DWORD
 
 
 def _application_name(executable: str, env: dict[str, str]) -> str | None:
@@ -92,7 +94,8 @@ def _application_name(executable: str, env: dict[str, str]) -> str | None:
     # Both CreateProcess and Python 3.11's shutil.which implicitly search the
     # host's working directory before PATH. Only use configured PATH entries.
     name = executable if Path(executable).suffix else f"{executable}.exe"
-    for directory in env.get("PATH", "").split(os.pathsep):
+    search_path = next((value for key, value in env.items() if key.upper() == "PATH"), "")
+    for directory in search_path.split(os.pathsep):
         candidate = Path(directory.strip('"')) / name
         if candidate.is_absolute() and candidate.is_file():
             return str(candidate)
@@ -150,6 +153,9 @@ def _terminate_job(job: int) -> None:
 
 
 def run_in_job(command: list[str], *, cwd: Path, env: dict[str, str], timeout: float) -> int:
+    # The DWORD value 0xFFFFFFFF means INFINITE and larger values can wrap to zero.
+    if not 0 < timeout <= (_winapi.INFINITE - 1) / 1000:
+        raise ValueError("MinerU timeout must fit a finite Windows wait interval")
     with ExitStack() as handles:
         job = _kernel.CreateJobObjectW(None, None)
         if not job:

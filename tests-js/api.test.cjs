@@ -240,6 +240,28 @@ test('inline reasoning responses preserve the distinction between absent and emp
   }
 });
 
+test('Anthropic streams and JSON distinguish missing thinking from an explicit empty block', async t => {
+  const text = 'Intro\n<think>inner</think>answer';
+  const stream = (...events) => streamResponse([...events, { type: 'message_stop' }]
+    .map(event => 'data: ' + JSON.stringify(event) + '\n\n'));
+  const json = content => ({ ok: true, json: async () => ({ content }) });
+  const delta = { type: 'content_block_delta', delta: { type: 'text_delta', text } };
+  const empty = { type: 'thinking', thinking: '' };
+  for (const [response, thinking] of [
+    [stream(delta), undefined],
+    [json([{ type: 'text', text }]), undefined],
+    [stream({ type: 'content_block_start', content_block: empty }, delta), ''],
+    [stream({ type: 'content_block_delta', delta: { thinking: '', text } }), ''],
+    [json([empty, { type: 'text', text }]), ''],
+  ]) {
+    const h = runtime({ protocol: 'anthropic', fetchImpl: async () => response });
+    t.after(() => h.stop());
+    const result = await (await h.start()).callModelAPI({ messages: [] });
+    assert.equal(result.thinking, thinking);
+    assert.equal(result.text, text);
+  }
+});
+
 test('SSE keeps a CRLF split across chunks and joins multi-line data fields', async () => {
   const response = streamResponse([
     'data: {"choices":[\r',
@@ -461,6 +483,20 @@ test('cancellation handles late read, text and json rejections without unhandled
     await new Promise(resolve => setImmediate(resolve));
     await h.stop();
   }
+});
+
+test('aborting during cleanup before the first SSE read preserves the setup error without an unhandled rejection', async t => {
+  const controller = new AbortController();
+  const body = {
+    getReader() { throw new Error('stream locked'); },
+    cancel() { controller.abort(); },
+  };
+  const h = runtime({ fetchImpl: async () => ({ ok: true, body }) });
+  t.after(() => h.stop());
+  const adapter = await h.start();
+  await assert.rejects(adapter.callModelAPI({ messages: [], signal: controller.signal }), /stream locked/);
+  assert.equal(controller.signal.aborted, true);
+  await new Promise(resolve => setImmediate(resolve));
 });
 
 test('the internal timeout aborts a stalled stream and reports a timeout', async () => {

@@ -473,6 +473,20 @@
   }
 }
 
+/* Keep the composer in view on short windows. Leave the panel scrollable
+ * when expanded controls really cannot fit. */
+@media (max-height: 520px) {
+  .zrp-panel { padding-block: 4px; }
+  .zrp-header { padding-bottom: 2px; }
+  .zrp-paper-title { -webkit-line-clamp: 1; }
+  .zrp-quick-section { margin-bottom: 3px; }
+  .zrp-quick-button { padding: 3px 5px; }
+  .zrp-chat-card { padding: 5px; }
+  .zrp-chat-header { padding-bottom: 3px; }
+  .zrp-chat-messages { min-height: 80px; margin-block: 4px; }
+  .zrp-chat-input { min-height: 42px; padding-block: 4px; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .zrp-panel * {
     scroll-behavior: auto !important;
@@ -520,6 +534,8 @@
 
 /* Markdown answer rendering and the separated thinking block */
 .zrp-message-content.zrp-md {
+  /* Long inline MathML must not set the minimum width of the flex pane. */
+  contain: inline-size;
   font-size: 12px;
   line-height: 1.55;
   white-space: normal;
@@ -581,6 +597,7 @@
 
 .zrp-md .zrp-md-th,
 .zrp-md .zrp-md-td {
+  min-width: 5em;
   padding: 3px 6px;
   border: 1px solid var(--zrp-line, #d8dfea);
   text-align: left;
@@ -689,7 +706,9 @@
 .zrp-math-rendered.zrp-math-inline {
   display: inline-block;
   max-width: 100%;
-  padding: 0 2px;
+  /* Allow for glyphs above and below the MathML box without widening line spacing. */
+  padding: 0.3em 2px;
+  margin-block: -0.3em;
   background: transparent;
   overflow-x: auto;
   overflow-y: hidden;
